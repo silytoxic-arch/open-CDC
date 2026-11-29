@@ -76,8 +76,17 @@ function(opencdc_cli_test name expected_rc expected_regex)
 endfunction()
 
 opencdc_cli_test(version 0 "opencdc ${PROJECT_VERSION}" --version)
+add_test(NAME cli.strict_cdc_check
+    COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:opencdc>"
+        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/strict_cdc_check"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cli/RunAcceptance.cmake")
 opencdc_cli_test(analyze_smoke 0 "Top     : top.*Instances: 8.*CDC     : 7 crossing path.*Rules   : 0 error violation.*1 path\\(s\\) at potential risk, 4 path\\(s\\) need review"
     analyze ${_smoke_project})
+opencdc_cli_test(analyze_strict_review 5 "Strict CDC check: failed.*paths-need-review: 4.*paths-at-risk: 1"
+    analyze ${_smoke_project} --require-clean --quiet)
+opencdc_cli_test(analyze_strict_violations 3 "Strict CDC check: failed.*unknown-clock-crossings: 1.*violating-paths: 7"
+    analyze ${PROJECT_SOURCE_DIR}/examples/cdc_rules/cdc_rules.ocdc.json --require-clean --quiet)
 opencdc_cli_test(analyze_json 0 "JSON    : "
     analyze ${_smoke_project} --quiet --json ${CMAKE_CURRENT_BINARY_DIR}/smoke_result.json)
 opencdc_cli_test(analyze_cdc_rules 3

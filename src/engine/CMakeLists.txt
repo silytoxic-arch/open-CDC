@@ -1,4 +1,6 @@
 add_library(opencdc_engine STATIC
+    Acceptance.cpp
+    Acceptance.h
     AnalysisSession.cpp
     AnalysisSession.h
     FileList.cpp

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/silytoxic-arch/open-CDC/actions/workflows/ci.yml/badge.svg)](https://github.com/silytoxic-arch/open-CDC/actions/workflows/ci.yml)
 
-FPGA clock-domain-crossing (CDC) static analysis tool for Verilog, VHDL and mixed designs. Current version is **0.95.0**, adding Gowin DVI TX clock-domain analysis for the Tang Nano 20K HDMI example. Version 0.94.0 added Gowin camera/FIFO/PLL coverage, Intel Native PHY RX domains and conservative resolved-net dependencies. Validation evidence and model limits are recorded in the [release checklist](docs/release-checklist.md), [stage 95 report](docs/progress/stage-95.md) and [development plan](docs/development-plan.md).
+FPGA clock-domain-crossing (CDC) static analysis tool for Verilog, VHDL and mixed designs. The **0.96.0** development version adds an opt-in strict CDC check for CI. Version 0.95.0 added Gowin DVI TX clock-domain analysis for the Tang Nano 20K HDMI example. Version 0.94.0 added Gowin camera/FIFO/PLL coverage, Intel Native PHY RX domains and conservative resolved-net dependencies. Validation evidence and model limits are recorded in the [release checklist](docs/release-checklist.md), [stage 95 report](docs/progress/stage-95.md) and [development plan](docs/development-plan.md).
 
 The architecture is described in [docs/architecture.md](docs/architecture.md).
 
@@ -215,6 +215,17 @@ The CLI exit codes are:
 * 2: usage or project-file problems.
 * 3: error-severity CDC rule violations were found that are not waived.
 * 4: `opencdc waivers --fail-on …`: a waiver is in one of the given states.
+* 5: `opencdc analyze --require-clean` found blockers and no higher-priority usage error, analysis error, or error-severity CDC violation.
+
+Use the strict check in CI when warnings, paths that need review, or known analysis coverage gaps must fail the build.
+
+```sh
+opencdc analyze project.ocdc.json --require-clean --json result.json --quiet
+```
+
+The check rejects analysis warnings and incomplete stages, missing clocks or CDC results, unsupported RTL, unresolved register clocks, omitted primitive connections or parameters, unmatched constraint targets, assumed clock relations, excluded connections or sources, combinational loops, and unresolved CDC findings. Active waivers still apply to the rule hits they cover. Unknown clock relations and analysis coverage gaps remain independent blockers.
+
+With `--require-clean`, the JSON report adds `acceptance` with `policyVersion`, `passed`, and `blockers`. Each blocker has a stable `code`, a `count`, and a human-readable `message`. CI can use the exit code and archive the report even when the check fails. A pass means that this analysis reported none of the listed blockers. Hardware signoff still requires evidence for the applicable protocols, constraints, and device implementation.
 
 In the HTML report, a design with more than 5000 paths lists only the paths that need attention: those with rule hits, or a status other than safe. The CSV and JSON outputs always contain every path.
 

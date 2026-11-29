@@ -87,3 +87,8 @@ ctest --test-dir build/macos-cli --parallel 8 --output-on-failure --no-tests=err
 ## 阶段 95
 
 选择了上一轮因受保护 DVI TX IP 而无法完成分析的 Tang Nano 20K HDMI 工程。0.95.0 按公开接口和原始 IPC 建模，保留原始 SDC 的时钟关系与上游诊断。新增固定提交的 HDMI 语料检查和独立时钟反例。对应证据见 [阶段 95](progress/stage-95.md)。后续仍按可取得的工程和配置分别评估 Arria 10 RX、Gowin FIFO 的其他模式以及 nEXO 整板缺失 IP。
+
+
+## 商业交付
+
+进入 0.96.0 后按 [商业交付与定价验证](commercial-readiness.md) 推进。先解决会造成客户 CI 误放行的分析验收问题，补齐分发材料与独立参考验证，再用有授权的客户项目验证交付和报价。兼容性功能继续按真实项目的缺口排序。

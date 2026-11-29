@@ -3,7 +3,7 @@
 //   opencdc --version
 //   opencdc analyze <project.ocdc.json> [--json <out.json>] [--dump-ir <out.txt>]
 //                   [--schematic-dir <dir>] [--html <report.html>] [--csv <dir>] [--suggest-sdc <file>]
-//                   [--vivado-clocks <report_clocks.txt>]... [--quiet]
+//                   [--vivado-clocks <report_clocks.txt>]... [--require-clean] [--quiet]
 //   opencdc analyze <project.xpr> ...            (a Vivado project, imported)
 //   opencdc analyze <project.qpf|.qsf> ...       (a Quartus project, imported)
 //   opencdc analyze <project.gprj> ...           (a Gowin project, imported)
@@ -14,12 +14,14 @@
 // Exit codes: 0 = ran, no errors and no error-severity CDC violations;
 //             1 = ran, errors reported (HDL/constraint errors);
 //             2 = usage or project error;
-//             3 = ran, error-severity CDC rule violations found.
+//             3 = ran, error-severity CDC rule violations found;
+//             5 = the opt-in strict CDC check found blockers.
 
 #include "core/Diagnostic.h"
 #include "core/PathUtil.h"
 #include "core/Progress.h"
 #include "core/Version.h"
+#include "engine/Acceptance.h"
 #include "engine/AnalysisSession.h"
 #include "engine/ClockPairs.h"
 #include "engine/FuseSocProject.h"
@@ -43,6 +45,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -59,6 +62,7 @@ constexpr int kExitOk = 0;
 constexpr int kExitAnalysisErrors = 1;
 constexpr int kExitUsage = 2;
 constexpr int kExitViolations = 3;
+constexpr int kExitAcceptance = 5;
 constexpr int kExitWaiverAudit = 4; ///< opencdc waivers --fail-on: a waiver is in one of the given states
 
 void printTree(const frontend::InstanceInfo& inst, const std::string& indent, std::ostream& os) {
@@ -75,6 +79,7 @@ struct Outputs {
     std::string csvDir;
     std::string suggestSdc;
     std::vector<std::string> vivadoClocks; ///< extra Vivado report_clocks outputs to compare with
+    bool requireClean = false;
     bool blackBoxUnknown = false;          ///< --blackbox-unknown
     std::string coreTarget;                ///< --target (FuseSoC core)
 };
@@ -282,14 +287,27 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
         os << "CDC analysis: not run (see stages and diagnostics).\n";
     }
 
+    std::optional<engine::AcceptanceResult> acceptance;
+    if (outs.requireClean) {
+        acceptance = engine::evaluateAcceptance(*result);
+        os << "Strict CDC check: " << (acceptance->passed() ? "passed" : "failed") << '\n';
+        for (const auto& finding : acceptance->blockers)
+            os << "  " << finding.code << ": " << finding.count << " (" << finding.message << ")\n";
+    }
+
     if (!jsonOut.empty()) {
         std::ofstream out(fromUtf8(jsonOut), std::ios::binary);
         if (!out) {
             std::cerr << "error: cannot write JSON output '" << jsonOut << "'\n";
             return kExitUsage;
         }
-        engine::writeJson(*result, out);
+        engine::writeJson(*result, out, 2, acceptance ? &*acceptance : nullptr);
         out << '\n';
+        out.close();
+        if (!out) {
+            std::cerr << "error: cannot finish writing JSON output '" << jsonOut << "'\n";
+            return kExitUsage;
+        }
         os << "JSON    : " << jsonOut << "\n";
     }
 
@@ -363,7 +381,9 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
 
     if (result->hasErrors())
         return kExitAnalysisErrors;
-    return result->violations(Severity::Error) > 0 ? kExitViolations : kExitOk;
+    if (result->violations(Severity::Error) > 0)
+        return kExitViolations;
+    return acceptance && !acceptance->passed() ? kExitAcceptance : kExitOk;
 }
 
 struct WaiveArgs {
@@ -609,6 +629,8 @@ int main(int argc, char** argv) {
                         "Compare the clock periods with a Vivado 'report_clocks' output (repeatable)");
     analyze->add_option("--schematic-dir", outs.schematicDir,
                         "Write the CDC schematic of every path as path-<id>.svg into this directory");
+    analyze->add_flag("--require-clean", outs.requireClean,
+                      "Fail the strict CDC check on findings, analysis warnings, or known coverage gaps");
     analyze->add_flag("-q,--quiet", quiet, "Print only the summary");
 
     AuditArgs audit;
