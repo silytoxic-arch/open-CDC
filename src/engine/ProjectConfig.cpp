@@ -318,8 +318,11 @@ Result<ProjectConfig> parseProjectJson(std::string_view jsonText, const std::fil
                 c = cfg.sources[i].lexically_normal();
             if (!seenSources.insert(c).second)
                 continue;
-            cfg.sources[out] = std::move(cfg.sources[i]);
-            cfg.sourceLibraries[out] = std::move(cfg.sourceLibraries[i]);
+            // Self-move may clear a path/string (notably with Apple libc++).
+            if (out != i) {
+                cfg.sources[out] = std::move(cfg.sources[i]);
+                cfg.sourceLibraries[out] = std::move(cfg.sourceLibraries[i]);
+            }
             ++out;
         }
         cfg.sources.resize(out);

@@ -26,6 +26,7 @@ set -euo pipefail
 BIN=$(cd "$1" && pwd)
 WORK=${2:-$(mktemp -d)}
 mkdir -p "$WORK"
+WORK=$(cd "$WORK" && pwd)
 cd "$WORK"
 
 fetch() { # name url commit

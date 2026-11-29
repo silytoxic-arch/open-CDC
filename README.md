@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/silytoxic-arch/open-CDC/actions/workflows/ci.yml/badge.svg)](https://github.com/silytoxic-arch/open-CDC/actions/workflows/ci.yml)
 
-FPGA clock-domain-crossing (CDC) static analysis tool for Verilog, VHDL and mixed designs. Current status is **stage 60, Quartus projects (`.qpf`/`.qsf`) analyzed directly or imported, Quartus' leniencies, Cyclone V HPS**.
+FPGA clock-domain-crossing (CDC) static analysis tool for Verilog, VHDL and mixed designs. Current version is **0.94.0 (stages 92–94)**, adding Gowin camera/FIFO/PLL coverage, Intel Native PHY RX domains and conservative resolved-net dependencies. Validation evidence and model limits are recorded in the [release checklist](docs/release-checklist.md), [stage 94 report](docs/progress/stage-94.md) and [development plan](docs/development-plan.md).
 
 The architecture is described in [docs/architecture.md](docs/architecture.md).
 
-## What works today (stages 1–60)
+## What works today (stages 1–91)
 
 | Feature | Status |
 |---|---|
@@ -14,7 +14,7 @@ The architecture is described in [docs/architecture.md](docs/architecture.md).
 | Quartus projects (`.qpf`, `.qsf`): analyzed directly or imported (`opencdc import`): the revision's settings evaluated as Quartus does (sourced scripts, IP file lists `.qip` with `$::quartus(qip_path)`, Platform Designer systems by their generated `.qip`), design files with their VHDL libraries, include directories, macros, top parameters, SystemVerilog mode, SDC files; what is not read is reported. Constructs that are errors in (System)Verilog but that Quartus accepts are read as Quartus does, with a warning each: nets assigned in procedural blocks, names of a generate block used in its module, `always` blocks without an event control (combinational, as synthesis tools read them). Verified with the MiSTer framework (Template_MiSTer: Cyclone V with its HPS, three PLLs, 414 crossings) and a whole core on it (NES_MiSTer: SystemVerilog and VHDL, 457 instances, 3754 registers, 523 crossings) | ✅ |
 | FuseSoC cores (`.core`, CAPI2): analyzed directly or imported: a target (`--target`, default `synth`, else `default`) with its filesets and their conditions (`tool_vivado ? (...)`), the dependency cores found below the core's directory (first), include files, `xdc`/`sdc` constraints, `vlogdefine`/`vlogparam`/`generic` parameters, `SYNTHESIS` defined for synthesis tools; lowRISC's `primgen` and the `icepll` generator written by OpenCDC, other generators reported. Verified with the lowRISC ibex demo system (Arty A7) and SERV's servant SoC on boards of every vendor | ✅ |
 | Lattice Diamond projects (`.ldf`): analyzed directly or imported: the default implementation's design files, IPexpress modules by their generated HDL, preference files (`.lpf`: `FREQUENCY`/`PERIOD` clocks, `BLOCK PATH` between clock nets) and Synplify constraints, the top. Verified with the f32c SoC (ULX3S, ECP5) | ✅ |
-| Gowin EDA projects (`.gprj`): analyzed directly or imported: the enabled design and SDC files, the top module, Verilog standard and include directories of the synthesis settings (`impl/*process_config.json`); without a top module, the root with the deepest hierarchy; Gowin cells (`CLKDIV`, `OSER4/8/10`, `IDES4/8/10`, LVDS buffers) modelled in Gowin projects. Verified with NESTang (Tang Nano 20K) | ✅ |
+| Gowin EDA projects (`.gprj`): analyzed directly or imported: the enabled design and SDC files, the top module, Verilog standard and include directories of the synthesis settings (`impl/*process_config.json`); without a top module, the root with the deepest hierarchy; Gowin cells (`CLKDIV`, `OSER4/8/10`, `IDES4/8/10`, LVDS buffers) modelled in Gowin projects. Verified with NESTang/RGB LCD (Tang Nano 20K), PicoTiny (Tang Nano 9K) and OV5640 DVP/RGB (Tang Mega 138K) | ✅ |
 | Vivado projects (`.xpr`): analyzed directly (CLI, GUI) or imported into an OpenCDC project (`opencdc import`): the sources, IP and block designs, VHDL libraries, Verilog headers, defines, generics, top and constraints (with their module scopes) of the current synthesis run; disabled, simulation-only, missing and unreadable files reported. Verified with the Vivado projects of ArtyS7-RPU-SoC, the Loongson chiplab SoC, the Fuxi SoC and five Zynq-7000 block design projects (same results as their hand-written projects) | ✅ |
 | Verilog-2001/2005 parsing, preprocessing (`include/`define/`ifdef), elaboration (parameters, generate, instance arrays) via slang | ✅ |
 | SystemVerilog interfaces: interface instances (with their own logic), modport/generic interface ports, interface arrays, ports passed down the hierarchy; verified on PULP `axi_cdc_intf` | ✅ |
@@ -63,7 +63,7 @@ The architecture is described in [docs/architecture.md](docs/architecture.md).
 | Crossings summarized by clock pair (paths, synchronized, violations, risk, review) in the CLI, the GUI run report, the HTML report and the JSON result (`clockPairs`) | ✅ |
 | Reports: self-contained HTML (summary, stages, clocks, rules, every path with its schematic, structures, waivers with their state (active, expiring, unused, expired), diagnostics, unanalyzed constructs), CSV (paths, rule hits, waivers with their state, output crossings), JSON (streamed) — from the CLI and the GUI | ✅ |
 | Scale: 10⁶ registers analyzed in ~19 s / 2.6 GB on 2 vCPUs; GUI tables are model/view ([docs/benchmarks.md](docs/benchmarks.md)) | ✅ |
-| Install rules and packages: Windows ZIP + NSIS installer with the Qt and MSVC runtimes bundled, Linux TGZ/DEB; built and tested by CI on Windows (MSVC `/W4 /WX`) and Linux (GCC, Clang, sanitizers) | ✅ |
+| Install rules and packages: Windows ZIP + NSIS installer with the Qt and MSVC runtimes bundled, Linux TGZ/DEB; CI checks Windows GUI/CLI (MSVC `/W4 /WX`) and Linux/macOS CLI and core tests (warnings as errors); Clang and sanitizer presets are also available for local validation | ✅ |
 
 Constructs that can't be modelled are listed as `IR-UNSUPPORTED-*` diagnostics and in the report's "not analyzed" table. They are never silently dropped.
 
@@ -87,7 +87,7 @@ With the Xcode command line tools (`xcode-select --install`) and [Homebrew](http
 bash tools/macos/build-macos.sh            # add --quick to skip the corpora
 ```
 
-The logs go to `build-logs/` (`macos-summary.txt` is the short version), the packages to `dist/`: `OpenCDC-<version>-macos-<arch>.dmg` with `OpenCDC.app` (Qt deployed into the bundle by macdeployqt), the CLI `bin/opencdc` and `share/opencdc/` (docs, examples), and the same as a `.tar.gz`. By hand: `cmake --preset macos -DCMAKE_PREFIX_PATH=$(brew --prefix qt)`, then `cmake --build build/macos --config Release` and `ctest --test-dir build/macos -C Release`.
+The logs go to `build-logs/` (`macos-summary.txt` is the short version), the packages to `dist/`: `OpenCDC-<version>-macos-<arch>.dmg` with `OpenCDC.app` (Qt deployed into the bundle by macdeployqt), the CLI `bin/opencdc` and `share/opencdc/` (docs, examples), and the same as a `.tar.gz`. By hand: `cmake --preset macos -DCMAKE_PREFIX_PATH=$(brew --prefix qt)`, then `cmake --build --preset macos-release` and `ctest --preset macos-release`. Add `-DOPENCDC_BUILD_GUI=OFF` at configure time for CLI/core development without Qt.
 
 ### Windows x64 / Visual Studio 2022
 
@@ -294,7 +294,7 @@ A Quartus project (`.qpf`: its first revision; or a revision's `.qsf`) can be gi
 * include directories (`SEARCH_PATH`, the directories of `VERILOG_INCLUDE_FILE`s), macros (`VERILOG_MACRO`), top-level parameters (`set_parameter` without `-to`), the top (`TOP_LEVEL_ENTITY`); SystemVerilog mode when a file is read as SystemVerilog (`SYSTEMVERILOG_FILE`, also for a `.v` file) or `VERILOG_INPUT_VERSION` says so;
 * the timing constraints (`SDC_FILE`).
 
-The Transceiver Native PHY (Arria V, Cyclone V) and Transceiver Reconfiguration Controller variations are analyzed with built-in models of their cores: the files their `.qip` lists below the variation's own directory (the generated `altera_xcvr_native_av` and its device atoms) are not read (`PRJ-IP-MODEL`); the TX parallel clock `tx_std_clkout` is derived from the selected reference clock at the data rate over the PCS-PMA width, with Quartus' name `…|txpmalocalclk` (see [docs/primitives.md](docs/primitives.md)).
+The Transceiver Native PHY (Arria V, Cyclone V) and Transceiver Reconfiguration Controller variations are analyzed with built-in models of their cores: the files their `.qip` lists below the variation's own directory (the generated `altera_xcvr_native_av` and its device atoms) are not read (`PRJ-IP-MODEL`); the TX parallel clock `tx_std_clkout` is derived from the selected reference clock at the data rate over the PCS-PMA width, with Quartus' name `…|txpmalocalclk` (see [docs/primitives.md](docs/primitives.md)). Standard PCS RX channels each have an independent recovered clock; RX parallel data belongs to the connected `rx_std_coreclkin` domain. The reference clock does not make RX synchronous. Nonstandard datapaths retain unknown data domains; serial decoding and CDR lock modes are not simulated.
 
 Reported: missing files (`PRJ-QSF-MISSING`), AHDL, schematics and netlists (`PRJ-QSF-UNSUPPORTED-FILE`), memory initialization and other files (`PRJ-QSF-SKIPPED`), Tcl commands not evaluated (`PRJ-QSF-TCL`), a script run before compilation that may generate files (`PRJ-QSF-PRE-FLOW`, e.g. MiSTer's `build_id.v`: compile once in Quartus, or run the script, before the analysis), the other revisions (`PRJ-QSF-REVISION`).
 
@@ -310,9 +310,11 @@ Quartus accepts some constructs that (System)Verilog does not; OpenCDC reads the
 
 A Gowin EDA project (`.gprj`) can be given wherever a project is expected, as a Vivado or Quartus project; `opencdc import` writes it as an OpenCDC project. The import takes:
 * the enabled design files of the file list (`file.verilog`: `.v` and `.sv`; `file.vhdl`) in order, and the timing constraints (`file.sdc`);
-* from the synthesis settings in the project's `impl` directory (`impl/<project>_process_config.json`, or `impl/project_process_config.json` of older Gowin EDA versions): the top module (`TopModule`), the Verilog standard (`Verilog_Standard`: `Vlg_Std_Sysv2017` reads every Verilog file as SystemVerilog 2017, `.v` files included), the include directories (`IncludePath`);
+* from the synthesis settings in the project's `impl` directory (`impl/<project>_process_config.json`, or `impl/project_process_config.json` of older Gowin EDA versions): the top module (`TopModule`), the Verilog standard (`Verilog_Standard`: `Vlg_Std_Sysv2017` reads every Verilog file as SystemVerilog 2017, `.v` files included; `Vlg_Std_2001` reads Verilog 2001), the include directories (`IncludePath`);
 * without a top module, Gowin EDA chooses the top itself: OpenCDC analyzes the root module with the deepest hierarchy (`options.topSelection: deepest`, `FE-AUTO-TOP`);
 * the Gowin cell models (`options.gowinPrimitives`).
+
+Gowin models include `SP` RAM and a restricted static GW5 PLL configuration. An encrypted Gowin FIFO may use its adjacent `.ipc` only when its standard equal-width, independent-clock configuration is fully recognized; unsupported options produce diagnostics. These are CDC interface models. See [primitive limits](docs/primitives.md) and [stage 92 evidence](docs/progress/stage-92.md).
 
 Reported: missing files (`PRJ-GPRJ-MISSING`), disabled files, physical constraints (`.cst`), analyzer configurations (`.gao`) and other files (`PRJ-GPRJ-SKIPPED`), unreadable settings (`PRJ-GPRJ-CONFIG`). In Gowin SDC files, `//` starts a comment, also after a command; `report_timing` and the other reporting commands are ignored.
 
@@ -394,6 +396,10 @@ VHDL code reaches them through `library unisim; use unisim.vcomponents.all;`, `l
 #### SystemVerilog interfaces
 
 An interface instance becomes part of the module that declares it (its signals are named `ia.data`, its own `always` blocks and ports are analyzed there). A module with an interface port gets one port per interface member it uses (`b.data`), in the direction of the modport, or — for generic `interface` ports — in the direction of its use. Interface arrays (`bus_if b[2]`) and interface ports passed on to submodules work the same way. Project files with `.sv` sources default to SystemVerilog. Functions declared in interfaces (also through modport `import`) and modport expressions (`input .g(gray)`) work. Not modelled: clocking blocks, virtual interfaces.
+
+#### Resolved internal nets
+
+Internal explicitly resolved Verilog nets (`tri`, `tri0`, `tri1`, `wand`, `wor`, `triand`, `trior`) preserve the corresponding bit from every potential driver for CDC. Child `inout` input connections remain on the shared net. This conservative dependency model does not simulate drive strength, pull values, contention, or mutually exclusive enables; see [stage 94](docs/progress/stage-94.md).
 
 #### Editing projects in the GUI
 

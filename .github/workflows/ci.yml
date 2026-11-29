@@ -1,14 +1,19 @@
 name: CI
 
-# Only the Windows version is built here (on each push to main, or when started by hand).
+# Check pull requests before merging; also validate main and manual runs.
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 # a newer push cancels the run still in progress
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -28,6 +33,17 @@ jobs:
           version: '6.8.3'
           arch: 'win64_msvc2022_64'
           cache: true
+
+      - name: Identify Windows runner image
+        id: windows-image
+        shell: pwsh
+        run: '"key=$env:ImageVersion" >> $env:GITHUB_OUTPUT'
+
+      - name: Cache Windows dependency sources and objects
+        uses: actions/cache@v4
+        with:
+          path: build/windows-msvc-ci/_deps
+          key: deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.config }}-${{ steps.windows-image.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'third_party/patches/**') }}
 
       - name: Configure
         # the dependencies are downloaded here (FetchContent): a dropped download
@@ -67,3 +83,84 @@ jobs:
           path: |
             dist/*.zip
             dist/*.exe
+
+  core-unix:
+    name: Core / ${{ matrix.os }} / Release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            preset: linux-gcc-ci
+          - os: macos-15
+            preset: macos-ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Identify toolchain for dependency cache
+        id: toolchain
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, os, subprocess
+          data = subprocess.check_output(['c++', '--version']) + subprocess.check_output(['cmake', '--version'])
+          data += os.environ.get('ImageVersion', '').encode()
+          print('key=' + hashlib.sha256(data).hexdigest())
+          PY
+
+      - name: Cache pinned dependency sources and objects
+        uses: actions/cache@v4
+        with:
+          path: build/${{ matrix.preset }}/_deps
+          key: deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ steps.toolchain.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'third_party/patches/**') }}
+
+      - name: Configure (CLI and tests, warnings as errors)
+        run: cmake --preset ${{ matrix.preset }} -DOPENCDC_BUILD_GUI=OFF
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}-release --parallel 3
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }}-release --parallel 3 --no-tests=error
+
+      - name: Intel RX wrapper integration
+        run: bash tools/ci/intel-rx-corpus.sh build/${{ matrix.preset }}/bin/Release build/intel-rx-corpus
+
+      - name: Reproduce NES corpus baseline
+        run: bash tools/ci/nes-repro.sh build/${{ matrix.preset }}/bin/Release build/nes-repro
+
+      - name: Upload NES baseline evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nes-baseline-${{ matrix.os }}
+          path: |
+            build/nes-repro/summary.json
+            build/nes-repro/nes.json
+            build/nes-repro/nes.ir
+            build/nes-repro/analysis.log
+
+      - name: Upload test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.os }}
+          path: build/${{ matrix.preset }}/Testing/Temporary/
+
+  nes-portability:
+    name: NES CDC results agree across platforms
+    needs: core-unix
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: nes-baseline-macos-15
+          path: nes/macos
+      - uses: actions/download-artifact@v4
+        with:
+          name: nes-baseline-ubuntu-24.04
+          path: nes/linux
+      - name: Compare CDC semantics
+        run: python3 tools/ci/compare-nes.py nes/linux/nes.json nes/macos/nes.json

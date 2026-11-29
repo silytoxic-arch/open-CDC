@@ -279,3 +279,79 @@ TEST_CASE("Quartus project: the Transceiver Native PHY's core is the built-in mo
     CHECK(names(plain.value().sources) == std::vector<std::string>{"top.v", "tmds_tx_phy.v", "altera_xcvr_native_av.sv"});
     CHECK_FALSE(hasNote(plain.value(), "PRJ-IP-MODEL"));
 }
+
+TEST_CASE("Intel Native PHY RX clocks are independent of their reference", "[engine][quartus][xcvr][rx]") {
+    for (const auto* primitive : {"altera_xcvr_native_av", "altera_xcvr_native_cv"}) {
+        INFO(primitive);
+        test::TempDir dir;
+        auto source = std::string(R"(
+module top(input refclk, input [1:0] serial, output reg [127:0] q);
+wire [1:0] recovered;
+wire [127:0] data;
+)") + primitive + R"( #(.tx_enable(0), .channels(2), .rx_enable(1)) phy (
+.rx_cdr_refclk(refclk), .rx_serial_data(serial), .rx_std_clkout(recovered),
+.rx_std_coreclkin(recovered), .rx_parallel_data(data), .rx_digitalreset(2'b0));
+always @(posedge refclk) q <= data;
+endmodule
+)";
+        const auto file = dir.write("top.v", source);
+        ProjectConfig cfg;
+        cfg.top = "top";
+        cfg.sources = {file};
+        cfg.constraints = {dir.write("ref.sdc", "create_clock -name refclk -period 10 [get_ports refclk]\n")};
+        AnalysisSession session;
+        NullProgressSink progress;
+        CancellationToken cancel;
+        auto result = session.run(cfg, progress, cancel);
+        for (const auto& d : result->diagnostics) UNSCOPED_INFO(format(d));
+        REQUIRE_FALSE(result->hasErrors());
+        REQUIRE(result->clocks);
+        REQUIRE(result->cdc);
+        CHECK(result->clocks->unresolvedRegisters() == 0);
+        CHECK(result->cdc->stats.paths == 2);
+        CHECK(result->cdc->stats.unknownRelation == 2);
+        for (const auto& c : result->clocks->clocks)
+            if (c.name != "refclk") CHECK_FALSE(c.periodNs.has_value());
+        // Even equal constrained periods do not establish phase/frequency relation.
+        dir.write("ref.sdc", "create_clock -name refclk -period 10 [get_ports refclk]\n"
+                            "create_clock -name r0 -period 10 [get_pins {phy/rx_std_clkout[0]}]\n"
+                            "create_clock -name r1 -period 10 [get_pins {phy/rx_std_clkout[1]}]\n"
+                            "set_clock_groups -asynchronous -group refclk -group r0 -group r1\n");
+        result = session.run(cfg, progress, cancel);
+        for (const auto& d : result->diagnostics) UNSCOPED_INFO(format(d));
+        REQUIRE_FALSE(result->hasErrors());
+        CHECK(std::ranges::none_of(result->diagnostics, [](const Diagnostic& d) { return d.code == "CON-UNMATCHED"; }));
+        REQUIRE(result->cdc);
+        CHECK(result->cdc->stats.paths == 2);
+        CHECK(result->cdc->stats.unknownRelation == 0);
+        CHECK(result->cdc->stats.unsynchronized == 2);
+        // The parallel output follows the actual core clock supplied by the user,
+        // not automatically the recovered output or the reference clock.
+        source.replace(source.find(".rx_std_coreclkin(recovered)"), std::string(".rx_std_coreclkin(recovered)").size(),
+                       ".rx_std_coreclkin({2{refclk}})");
+        dir.write("top.v", source);
+        cfg.constraints.clear();
+        result = session.run(cfg, progress, cancel);
+        REQUIRE_FALSE(result->hasErrors());
+        REQUIRE(result->cdc);
+        CHECK(result->cdc->stats.paths == 0);
+        // Unsupported PCS modes keep an unknown source domain, explicitly
+        // reported rather than silently assuming the standard core clock.
+        source.replace(source.find(".rx_enable(1)"), std::string(".rx_enable(1)").size(),
+                       ".rx_enable(1), .enable_std(0)");
+        dir.write("top.v", source);
+        result = session.run(cfg, progress, cancel);
+        REQUIRE_FALSE(result->hasErrors());
+        REQUIRE(result->cdc);
+        CHECK(result->cdc->stats.excludedNoDomainSources >= 2);
+        CHECK(std::ranges::any_of(result->diagnostics, [](const Diagnostic& d) { return d.code == "CDC-NO-DOMAIN"; }));
+        // A disabled RX is not a recovered clock or a live data interface.
+        source.replace(source.find(".rx_enable(1)"), std::string(".rx_enable(1)").size(), ".rx_enable(0)");
+        dir.write("top.v", source);
+        cfg.constraints.clear();
+        result = session.run(cfg, progress, cancel);
+        REQUIRE_FALSE(result->hasErrors());
+        REQUIRE(result->cdc);
+        CHECK(result->cdc->stats.paths == 0);
+    }
+}

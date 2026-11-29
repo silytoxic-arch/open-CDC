@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <locale>
 
 using namespace opencdc;
 
@@ -119,4 +120,49 @@ TEST_CASE("nextpnr files: clocks on the physical nets", "[constraints][nextpnr]"
     bad.constraints = {dir.write("b.py", "ctx.addClock(\"no_such_net\", 50)\n")};
     auto b = run(bad);
     CHECK(count(*b, "CON-UNMATCHED") == 1);
+}
+
+TEST_CASE("nextpnr files: frequency tokens must be finite positive decimal numbers", "[constraints][nextpnr]") {
+    using namespace constraints;
+    CollectingDiagnosticSink sink;
+    const auto valid = pcfToSdc("set_frequency clk 2.5e1\nset_frequency fast .5E+3\n", "valid.pcf", sink);
+    CHECK(valid.find("-name {clk} -period 40 ") != std::string::npos);
+    CHECK(valid.find("-name {fast} -period 2 ") != std::string::npos);
+    CHECK(sink.take().empty());
+
+    for (const auto* token : {"nan", "inf", "-inf", "1e9999", "1e-9999", "25MHz", "1,5", "0", "-2", "+25", "1e"}) {
+        INFO(token);
+        const auto invalid = pcfToSdc(std::string("set_frequency clk ") + token + "\n", "bad.pcf", sink);
+        CHECK(invalid.find("create_clock") == std::string::npos);
+        const auto diagnostics = sink.take();
+        REQUIRE(diagnostics.size() == 1);
+        CHECK(diagnostics[0].code == "CON-NEXTPNR-PARSE");
+        CHECK(diagnostics[0].location.line == 1);
+    }
+    // The Python reader uses the same parser for numeric literals.
+    const auto py = nextpnrScriptToSdc("ctx.addClock('clk', 2.5e1)\nctx.addClock('bad', 1e9999)\n", "c.py", sink);
+    CHECK(py.find("-name {clk} -period 40 ") != std::string::npos);
+    CHECK(py.find("-name {bad}") == std::string::npos);
+    const auto diagnostics = sink.take();
+    REQUIRE(diagnostics.size() == 1);
+    CHECK(diagnostics[0].location.line == 2);
+}
+
+TEST_CASE("nextpnr files: decimal clocks are independent of the process locale", "[constraints][nextpnr]") {
+    struct CommaDecimal : std::numpunct<char> {
+        char do_decimal_point() const override { return ','; }
+    };
+    struct RestoreLocale {
+        std::locale previous = std::locale();
+        ~RestoreLocale() { std::locale::global(previous); }
+    };
+    CollectingDiagnosticSink sink;
+    std::string sdc;
+    {
+        RestoreLocale restore;
+        std::locale::global(std::locale(std::locale::classic(), new CommaDecimal));
+        sdc = constraints::pcfToSdc("set_frequency clk 12.8\n", "clock.pcf", sink);
+    }
+    CHECK(sdc.find("-period 78.125 ") != std::string::npos);
+    CHECK(sink.take().empty());
 }

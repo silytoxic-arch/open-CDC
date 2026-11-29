@@ -8,6 +8,7 @@
 #include "engine/GowinProject.h"
 #include "engine/ProjectConfig.h"
 #include "frontend/Primitives.h"
+#include "frontend/XciModels.h"
 
 #include "../TestUtil.h"
 
@@ -306,4 +307,138 @@ TEST_CASE("Gowin project: the internal oscillator OSC", "[engine][gowin]") {
     CHECK(*osc->periodNs == 40.0); // 250 MHz / 10
     REQUIRE(r->cdc);
     CHECK(r->cdc->stats.unsynchronized == 1);
+}
+
+TEST_CASE("Gowin projects accept the shipped Vlg_Std_2001 spelling", "[engine][gowin]") {
+    test::TempDir dir;
+    const auto file = dir.write("video.gprj", gprj("        <File path=\"top.v\" type=\"file.verilog\" enable=\"1\"/>\n"));
+    dir.write("top.v", "module top(input clk, output reg q); always @(posedge clk) q <= ~q; endmodule\n");
+    for (const auto* standard : {"Vlg_Std_2001", "Vlg_Std_V2001", "unknown_standard"}) {
+        INFO(standard);
+        dir.write("impl/project_process_config.json", std::string("{\"Verilog_Standard\":\"") + standard + "\"}");
+        const auto result = projectFromGprjFile(file);
+        REQUIRE(result.ok());
+        CHECK(result.value().language == frontend::LanguageStd::Verilog2001);
+        CHECK_FALSE(result.value().verilogFilesSystemVerilog);
+        CHECK(hasNote(result.value(), "PRJ-GPRJ-CONFIG", "not known") == (std::string(standard) == "unknown_standard"));
+    }
+}
+
+TEST_CASE("Gowin SP RAM retains asynchronous data crossings and clocked outputs", "[engine][gowin][primitives]") {
+    test::TempDir dir;
+    const auto source = dir.write("top.v", R"(
+module top(input a, b, input [7:0] d, input [13:0] addr, input rst, wre, output [31:0] q);
+reg [7:0] src;
+always @(posedge b) src <= d;
+SP #(.BIT_WIDTH(8), .READ_MODE(1), .RESET_MODE("ASYNC")) ram (
+.CLK(a), .CE(1'b1), .OCE(1'b1), .RESET(rst), .WRE(wre), .BLKSEL(3'b000), .AD(addr), .DI({24'b0,src}), .DO(q));
+endmodule
+)");
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.sources = {source};
+    cfg.options.gowinPrimitives = true;
+    cfg.constraints = {dir.write("clocks.sdc", "create_clock -name a -period 10 [get_ports a]\n"
+                                            "create_clock -name b -period 15 [get_ports b]\n"
+                                            "set_clock_groups -asynchronous -group a -group b\n")};
+    const auto result = run(cfg);
+    REQUIRE_FALSE(result->hasErrors());
+    REQUIRE(result->cdc);
+    CHECK(count(*result, "FE-UNKNOWN-MODULE") == 0);
+    REQUIRE(result->clocks);
+    CHECK(result->clocks->unresolvedRegisters() == 0);
+    CHECK(std::ranges::any_of(result->cdc->paths, [](const auto& p) {
+        return p.srcName.find("src") != std::string::npos && p.srcClockName == "b" && p.dstClockName == "a";
+    }));
+    // Outside Gowin projects, SP must remain an error rather than a guessed RAM.
+    cfg.options.gowinPrimitives = false;
+    const auto unknown = run(cfg);
+    CHECK(unknown->hasErrors());
+    CHECK(std::ranges::any_of(unknown->diagnostics, [](const Diagnostic& d) {
+        return d.isError() && d.message.find("SP") != std::string::npos;
+    }));
+}
+
+TEST_CASE("Gowin encrypted FIFO uses IPC and rejects unsupported configurations", "[engine][gowin][fifo]") {
+    test::TempDir dir;
+    const std::string config = "[General]\nmodule=video_fifo\ntype=fifo\nversion=3.0\n[Config]\n"
+        "DEPTH_R=4\nDEPTH_W=4\nSIZE_W=8\nSTANDARD_FIFO=true\nFWFT=false\nOUTPUT_REG=false\n"
+        "RDEN_CTRL=false\nRESET=true\nRESET_SYNC=true\nCOUNT_R=false\nCOUNT_W=false\nECC=false\n"
+        "EN_ALEMPTY=false\nEN_ALFULL=false\nRead_Write_Check_on_RAM=true\n";
+    dir.write("video_fifo.ipc", config);
+    dir.write("video_fifo.v", "`pragma protect begin_protected\n`pragma protect end_protected\nmodule video_fifo; missing_encrypted_core u(); endmodule\n");
+    const auto top = dir.write("top.v", R"(
+module top(input a,b,rst, input [7:0] d, input we,re, output [7:0] q, output full,empty);
+video_fifo u(.WrClk(a),.RdClk(b),.Reset(rst),.Data(d),.WrEn(we),.RdEn(re),.Q(q),.Full(full),.Empty(empty));
+endmodule
+)");
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.sources = {top, dir.path() / "video_fifo.v"};
+    cfg.options.gowinPrimitives = true;
+    cfg.constraints = {dir.write("clocks.sdc", "create_clock -name a -period 10 [get_ports a]\n"
+                                            "create_clock -name b -period 15 [get_ports b]\n"
+                                            "set_clock_groups -asynchronous -group a -group b\n")};
+    auto result = run(cfg);
+    REQUIRE_FALSE(result->hasErrors());
+    CHECK(count(*result, "FE-GOWIN-IP-MODEL") == 1);
+    REQUIRE(result->cdc);
+    CHECK(result->cdc->stats.synchronized > 0);
+    // An unsupported mode must never silently receive the standard model.
+    auto unsupported = config;
+    unsupported.replace(unsupported.find("OUTPUT_REG=false"), std::string("OUTPUT_REG=false").size(), "OUTPUT_REG=true");
+    dir.write("video_fifo.ipc", unsupported);
+    result = run(cfg);
+    CHECK(result->hasErrors());
+    CHECK(count(*result, "FE-GOWIN-IP") == 1);
+    CHECK(count(*result, "FE-GOWIN-IP-MODEL") == 0);
+    // Clear HDL with an IPC sidecar is analyzed as supplied, without replacement.
+    dir.write("video_fifo.ipc", config);
+    dir.write("video_fifo.v", "module video_fifo; missing_user_core u(); endmodule\n");
+    result = run(cfg);
+    CHECK(result->hasErrors());
+    CHECK(count(*result, "FE-GOWIN-IP-MODEL") == 0);
+    // Without Gowin mode the encrypted source remains unresolved as well.
+    cfg.options.gowinPrimitives = false;
+    result = run(cfg);
+    CHECK(result->hasErrors());
+}
+
+TEST_CASE("Gowin and Microchip PLL models remain distinct", "[engine][gowin][primitives]") {
+    const auto& library = frontend::PrimitiveLibrary::instance();
+    const auto gowin = library.verilogModel("PLL", true);
+    const auto microchip = library.verilogModel("PLL", false);
+    CHECK(gowin.find("parameter integer MDIV_SEL") != std::string::npos);
+    CHECK(gowin.find("VCOFREQUENCY") == std::string::npos);
+    CHECK(microchip.find("VCOFREQUENCY") != std::string::npos);
+    CHECK(microchip.find("MDIV_SEL") == std::string::npos);
+    CHECK_FALSE(library.gowinOnly("PLL")); // both vendors own this name
+    test::TempDir dir;
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.options.gowinPrimitives = true;
+    cfg.sources = {dir.write("top.v", R"(
+module top(input clk, input d, output reg a,b);
+wire p0,p1;
+PLL #(.FCLKIN("50"), .IDIV_SEL(1), .FBDIV_SEL(1), .MDIV_SEL(18),
+      .ODIV0_SEL(100), .ODIV1_SEL(50), .CLKOUT1_EN("TRUE")) u (
+.CLKIN(clk), .CLKOUT0(p0), .CLKOUT1(p1));
+always @(posedge p0) a <= d;
+always @(posedge p1) b <= a;
+endmodule
+)")};
+    const auto result = run(cfg);
+    REQUIRE_FALSE(result->hasErrors());
+    REQUIRE(result->clocks);
+    CHECK(result->clocks->unresolvedRegisters() == 0);
+    bool found9 = false, found18 = false;
+    for (const auto& clock : result->clocks->clocks) {
+        if (!clock.periodNs) continue;
+        if (clock.name.ends_with("CLKOUT0")) { CHECK(*clock.periodNs > 111.11); CHECK(*clock.periodNs < 111.12); found9 = true; }
+        if (clock.name.ends_with("CLKOUT1")) { CHECK(*clock.periodNs > 55.55); CHECK(*clock.periodNs < 55.56); found18 = true; }
+    }
+    CHECK(found9);
+    CHECK(found18);
+    REQUIRE(result->cdc);
+    CHECK(result->cdc->stats.paths == 0); // outputs from the same PLL are related
 }

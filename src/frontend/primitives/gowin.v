@@ -128,3 +128,164 @@ module OSC #(parameter integer FREQ_DIV = 100, parameter DEVICE = "GW1N-4") (out
     opencdc_async_source u_osc (osc);
     assign OSCOUT = osc;
 endmodule
+
+// Gowin UG285, single-port 16 kbit BSRAM. Only enabled for Gowin projects:
+// the generic name SP must not hide missing user modules in other designs.
+module SP #(parameter READ_MODE = 1'b0, parameter WRITE_MODE = 2'b00,
+            parameter integer BIT_WIDTH = 32, parameter BLK_SEL = 3'b000,
+            parameter RESET_MODE = "SYNC")
+           (output [31:0] DO, input CLK, input OCE, input CE, input RESET,
+            input WRE, input [2:0] BLKSEL, input [13:0] AD, input [31:0] DI);
+    localparam integer SHIFT = $clog2(BIT_WIDTH);
+    reg [BIT_WIDTH-1:0] mem [0:(16384 / BIT_WIDTH)-1];
+    reg [BIT_WIDTH-1:0] q, pipe_q;
+    wire selected = CE && (BLKSEL == BLK_SEL);
+    always @(posedge CLK) if (selected && WRE) mem[AD[13:SHIFT]] <= DI[BIT_WIDTH-1:0];
+    generate if (RESET_MODE == "ASYNC") begin
+        always @(posedge CLK or posedge RESET)
+            if (RESET) q <= 0;
+            else if (selected) begin
+                if (!WRE || WRITE_MODE == 2'b10) q <= mem[AD[13:SHIFT]];
+                else if (WRITE_MODE == 2'b01) q <= DI[BIT_WIDTH-1:0];
+            end
+        always @(posedge CLK or posedge RESET)
+            if (RESET) pipe_q <= 0;
+            else if (OCE) pipe_q <= q;
+    end else begin
+        always @(posedge CLK)
+            if (RESET) q <= 0;
+            else if (selected) begin
+                if (!WRE || WRITE_MODE == 2'b10) q <= mem[AD[13:SHIFT]];
+                else if (WRITE_MODE == 2'b01) q <= DI[BIT_WIDTH-1:0];
+            end
+        always @(posedge CLK)
+            if (RESET) pipe_q <= 0;
+            else if (OCE) pipe_q <= q;
+    end endgenerate
+    assign DO = READ_MODE ? pipe_q : q;
+endmodule
+
+// Arora V PLL, UG306 section 5.1. Distinct from Microchip PolarFire PLL.
+module PLL #(
+    parameter FCLKIN = "100.0",
+    parameter integer IDIV_SEL = 1,
+    parameter integer FBDIV_SEL = 1,
+    parameter integer MDIV_SEL = 8,
+    parameter integer MDIV_FRAC_SEL = 0,
+    parameter CLKFB_SEL = "INTERNAL",
+    parameter DYN_IDIV_SEL = "FALSE",
+    parameter DYN_FBDIV_SEL = "FALSE",
+    parameter DYN_MDIV_SEL = "FALSE",
+    parameter DYN_ODIV0_SEL = "FALSE",
+    parameter DYN_ODIV1_SEL = "FALSE",
+    parameter DYN_ODIV2_SEL = "FALSE",
+    parameter DYN_ODIV3_SEL = "FALSE",
+    parameter DYN_ODIV4_SEL = "FALSE",
+    parameter DYN_ODIV5_SEL = "FALSE",
+    parameter DYN_ODIV6_SEL = "FALSE",
+    parameter integer ODIV0_SEL = 8,
+    parameter CLKOUT0_EN = "TRUE",
+    parameter CLK0_IN_SEL = 0,
+    parameter CLK0_OUT_SEL = 0,
+    parameter integer ODIV1_SEL = 8,
+    parameter CLKOUT1_EN = "FALSE",
+    parameter CLK1_IN_SEL = 0,
+    parameter CLK1_OUT_SEL = 0,
+    parameter integer ODIV2_SEL = 8,
+    parameter CLKOUT2_EN = "FALSE",
+    parameter CLK2_IN_SEL = 0,
+    parameter CLK2_OUT_SEL = 0,
+    parameter integer ODIV3_SEL = 8,
+    parameter CLKOUT3_EN = "FALSE",
+    parameter CLK3_IN_SEL = 0,
+    parameter CLK3_OUT_SEL = 0,
+    parameter integer ODIV4_SEL = 8,
+    parameter CLKOUT4_EN = "FALSE",
+    parameter CLK4_IN_SEL = 0,
+    parameter CLK4_OUT_SEL = 0,
+    parameter integer ODIV5_SEL = 8,
+    parameter CLKOUT5_EN = "FALSE",
+    parameter CLK5_IN_SEL = 0,
+    parameter CLK5_OUT_SEL = 0,
+    parameter integer ODIV6_SEL = 8,
+    parameter CLKOUT6_EN = "FALSE",
+    parameter CLK6_IN_SEL = 0,
+    parameter CLK6_OUT_SEL = 0,
+    parameter integer ODIV0_FRAC_SEL = 0)
+    (input CLKIN, input CLKFB, input RESET, input PLLPWD, input RESET_I, input RESET_O,
+     output LOCK, output CLKFBOUT, output CLKOUT0, output CLKOUT1, output CLKOUT2, output CLKOUT3, output CLKOUT4, output CLKOUT5, output CLKOUT6);
+    localparam real MULT = FBDIV_SEL * (MDIV_SEL + MDIV_FRAC_SEL / 8.0);
+    localparam STATIC = CLKFB_SEL == "INTERNAL" && DYN_IDIV_SEL == "FALSE" && DYN_FBDIV_SEL == "FALSE" && DYN_MDIV_SEL == "FALSE";
+    generate if (CLKOUT0_EN != "TRUE") begin
+        assign CLKOUT0 = 1'b0;
+    end else if (STATIC && DYN_ODIV0_SEL == "FALSE" && CLK0_IN_SEL == 0 && CLK0_OUT_SEL == 0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT0", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV0_SEL + ODIV0_FRAC_SEL / 8.0) / MULT,
+           OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
+        always @(posedge CLKIN) q <= ~q;
+        assign CLKOUT0 = q;
+    end else begin
+        opencdc_async_source u_dynamic(CLKOUT0);
+    end endgenerate
+    generate if (CLKOUT1_EN != "TRUE") begin
+        assign CLKOUT1 = 1'b0;
+    end else if (STATIC && DYN_ODIV1_SEL == "FALSE" && CLK1_IN_SEL == 0 && CLK1_OUT_SEL == 0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT1", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV1_SEL) / MULT,
+           OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
+        always @(posedge CLKIN) q <= ~q;
+        assign CLKOUT1 = q;
+    end else begin
+        opencdc_async_source u_dynamic(CLKOUT1);
+    end endgenerate
+    generate if (CLKOUT2_EN != "TRUE") begin
+        assign CLKOUT2 = 1'b0;
+    end else if (STATIC && DYN_ODIV2_SEL == "FALSE" && CLK2_IN_SEL == 0 && CLK2_OUT_SEL == 0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT2", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV2_SEL) / MULT,
+           OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
+        always @(posedge CLKIN) q <= ~q;
+        assign CLKOUT2 = q;
+    end else begin
+        opencdc_async_source u_dynamic(CLKOUT2);
+    end endgenerate
+    generate if (CLKOUT3_EN != "TRUE") begin
+        assign CLKOUT3 = 1'b0;
+    end else if (STATIC && DYN_ODIV3_SEL == "FALSE" && CLK3_IN_SEL == 0 && CLK3_OUT_SEL == 0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT3", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV3_SEL) / MULT,
+           OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
+        always @(posedge CLKIN) q <= ~q;
+        assign CLKOUT3 = q;
+    end else begin
+        opencdc_async_source u_dynamic(CLKOUT3);
+    end endgenerate
+    generate if (CLKOUT4_EN != "TRUE") begin
+        assign CLKOUT4 = 1'b0;
+    end else if (STATIC && DYN_ODIV4_SEL == "FALSE" && CLK4_IN_SEL == 0 && CLK4_OUT_SEL == 0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT4", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV4_SEL) / MULT,
+           OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
+        always @(posedge CLKIN) q <= ~q;
+        assign CLKOUT4 = q;
+    end else begin
+        opencdc_async_source u_dynamic(CLKOUT4);
+    end endgenerate
+    generate if (CLKOUT5_EN != "TRUE") begin
+        assign CLKOUT5 = 1'b0;
+    end else if (STATIC && DYN_ODIV5_SEL == "FALSE" && CLK5_IN_SEL == 0 && CLK5_OUT_SEL == 0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT5", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV5_SEL) / MULT,
+           OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
+        always @(posedge CLKIN) q <= ~q;
+        assign CLKOUT5 = q;
+    end else begin
+        opencdc_async_source u_dynamic(CLKOUT5);
+    end endgenerate
+    generate if (CLKOUT6_EN != "TRUE") begin
+        assign CLKOUT6 = 1'b0;
+    end else if (STATIC && DYN_ODIV6_SEL == "FALSE" && CLK6_IN_SEL == 0 && CLK6_OUT_SEL == 0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT6", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV6_SEL) / MULT,
+           OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
+        always @(posedge CLKIN) q <= ~q;
+        assign CLKOUT6 = q;
+    end else begin
+        opencdc_async_source u_dynamic(CLKOUT6);
+    end endgenerate
+    opencdc_async_source u_lock(LOCK);
+    opencdc_async_source u_feedback(CLKFBOUT);
+endmodule

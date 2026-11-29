@@ -1,4 +1,5 @@
 #include "CdcTestUtil.h"
+#include <catch2/generators/catch_generators.hpp>
 
 using namespace opencdc;
 using namespace opencdc::cdc;
@@ -1119,4 +1120,128 @@ TEST_CASE("Memory writes: the data and index cone is shared by the bits of the w
     // negative: nothing from clk_a reaches the memory written with a constant index
     CHECK_FALSE(r.hasPath("top.dr", "top.cmem"));
     CHECK_FALSE(r.hasPath("top.ar", "top.cmem"));
+}
+
+TEST_CASE("Initialized wire ROM preserves address and gating CDC sources", "[cdc][seqgraph][rom]") {
+    std::string rtl = R"(
+module top(input clk_a, clk_b, input [5:0] d, input en, output reg [7:0] q);
+reg [5:0] address;
+reg gate;
+always @(posedge clk_a) begin address <= d; gate <= en; end
+wire [7:0] value = gate ? lut[address] : 8'b0;
+always @(posedge clk_b) q <= value;
+wire [7:0] lut [0:31] = '{
+)";
+    for (unsigned i = 0; i < 32; ++i)
+        rtl += (i ? "," : "") + std::string("8'd") + std::to_string((i * i) % 256);
+    rtl += "};\nendmodule\n";
+    const auto variable = analyze(rtl);
+    CHECK(variable.hasPath("top.address", "top.q"));
+    CHECK(variable.hasPath("top.gate", "top.q"));
+    CHECK(variable.cdc->stats.paths == 2);
+    // A literal address must not create a crossing from the unused address register.
+    rtl.replace(rtl.find("lut[address]"), std::string("lut[address]").size(), "lut[3]");
+    const auto literal = analyze(rtl);
+    CHECK_FALSE(literal.hasPath("top.address", "top.q"));
+    CHECK(literal.hasPath("top.gate", "top.q"));
+    CHECK(literal.cdc->stats.paths == 1);
+}
+
+TEST_CASE("Resolved internal tri bus retains every child driver", "[cdc][seqgraph][tristate]") {
+    std::string source = R"(
+module source(input clk, input d, input en, output bus);
+  reg a;
+  always @(posedge clk) a <= d;
+  assign bus = en ? a : 1'bz;
+endmodule
+module top(input clk_a, clk_b, input [23:0] d, en, output reg q);
+  tri0 bus;
+)";
+    if (GENERATE(false, true))
+        source.replace(source.find("output bus"), std::string("output bus").size(), "inout bus");
+    for (unsigned i = 0; i < 24; ++i)
+        source += "source s" + std::to_string(i) + "(clk_a, d[" + std::to_string(i) + "], en[" +
+                  std::to_string(i) + "], bus);\n";
+    source += "always @(posedge clk_b) q <= bus;\nendmodule\n";
+    auto a = analyze(source);
+    CHECK(a.countCode("IR-MULTIDRIVER") == 0);
+    REQUIRE(a.cdc->paths.size() == 24);
+    for (unsigned i = 0; i < 24; ++i)
+        CHECK(a.hasPath("top.s" + std::to_string(i) + ".a", "top.q"));
+}
+
+
+TEST_CASE("Resolved bus overlaps preserve bit positions and ignore constant-only bits", "[cdc][seqgraph][tristate]") {
+    auto b = test::buildDesign(R"(
+module top(input clk_a, clk_b, input [1:0] da, db, output reg [3:0] q);
+  reg [1:0] a, b;
+  always @(posedge clk_a) begin a <= da; b <= db; end
+  tri1 [3:0] bus;
+  assign bus = 4'b000z;
+  assign bus[1:0] = a;
+  assign bus[2:1] = b;
+  always @(posedge clk_b) q <= bus;
+endmodule
+)", "top");
+    graph::DesignView view(*b.design);
+    CollectingDiagnosticSink sink;
+    SeqGraph sg(view, sink);
+    auto reg = [&](std::string_view name) {
+        const auto [inst, r] = test::findRegister(*b.design, name);
+        return view.globalRegister(inst, r);
+    };
+    const auto a = SeqGraph::registerNode(reg("top.a"));
+    const auto bb = SeqGraph::registerNode(reg("top.b"));
+    const auto q = sg.pinBits(reg("top.q"), Pin::Data);
+    REQUIRE(q.size() == 4);
+    ConeEntry scratch;
+    const auto bit0 = sg.entries(q[0], scratch);
+    REQUIRE(bit0.size() == 1);
+    CHECK(bit0[0].node == a);
+    CHECK(bit0[0].lo == 0);
+    CHECK(bit0[0].hi == 0);
+    const auto bit1 = sg.entries(q[1], scratch);
+    REQUIRE(bit1.size() == 2);
+    for (const auto& e : bit1) {
+        CHECK((e.node == a || e.node == bb));
+        CHECK(e.lo == (e.node == a ? 1u : 0u));
+        CHECK(e.hi == e.lo);
+    }
+    const auto bit2 = sg.entries(q[2], scratch);
+    REQUIRE(bit2.size() == 1);
+    CHECK(bit2[0].node == bb);
+    CHECK(bit2[0].lo == 1);
+    CHECK(bit2[0].hi == 1);
+    CHECK(sg.entries(q[3], scratch).empty());
+}
+
+
+TEST_CASE("Resolved child inout keeps its undriven input bits connected", "[cdc][seqgraph][tristate]") {
+    const auto a = analyze(R"(
+module reader(input clk_a, clk_b, d, inout [2:0] bus, output reg q);
+  reg a;
+  always @(posedge clk_a) a <= d;
+  assign bus[0] = a;
+  always @(posedge clk_b) q <= bus[2];
+endmodule
+module driver(input clk, d, inout [2:0] bus);
+  reg b;
+  always @(posedge clk) b <= d;
+  assign bus[1] = b;
+endmodule
+module top(input clk_a, clk_b, input [2:0] d, output q);
+  tri0 [2:0] bus;
+  reg c;
+  always @(posedge clk_a) c <= d[2];
+  assign bus[2] = c;
+  reader r(clk_a, clk_b, d[0], bus, q);
+  driver s(clk_a, d[1], bus);
+endmodule
+)");
+    CHECK(a.countCode("IR-MULTIDRIVER") == 0);
+    CHECK(a.cdc->stats.combLoops == 0);
+    REQUIRE(a.cdc->paths.size() == 1);
+    CHECK(a.hasPath("top.c", "top.r.q"));
+    CHECK_FALSE(a.hasPath("top.r.a", "top.r.q"));
+    CHECK_FALSE(a.hasPath("top.s.b", "top.r.q"));
 }

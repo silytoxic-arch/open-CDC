@@ -12,7 +12,7 @@
 // - the timing constraints: file.sdc;
 // - from the settings: the top module (TopModule; empty: found by OpenCDC),
 //   the Verilog standard (Verilog_Standard: Vlg_Std_V1995, Vlg_Std_V2001,
-//   Vlg_Std_Sysv2017) and the include directories (IncludePath).
+//   Vlg_Std_2001, Vlg_Std_Sysv2017) and the include directories (IncludePath).
 // What is not read is reported (PRJ-GPRJ-*): missing files, physical
 // constraints (file.cst), analyzer configurations (file.gao), other files.
 

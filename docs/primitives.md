@@ -103,7 +103,7 @@ Sources:
 | `fiftyfivenm_io_clock_divider` | `clkout` is a clock derived from `clk`, divided by 2 |
 | `fiftyfivenm_io_obuf`, `fiftyfivenm_io_ibuf`, `fiftyfivenm_pseudo_diff_out` | I/O buffers (wires; `obar` inverted) |
 | `altera_pll` | `outclk[n]` derived from `refclk`; period ratio = `reference_clock_frequency` / `output_clock_frequencyN` (strings such as `"125.000000 MHz"`); `locked` has no clock domain. Each clock also has Quartus' name (`derive_pll_clocks`) `<instance path>|general[n].gpll~PLL_OUTPUT_COUNTER|divclk` and `<instance path>|cyclonev_pll|counter[n].output_counter|divclk` (Quartus versions name them differently), the path below the top with `|`, so SDC such as `get_clocks {*|pll|pll_inst|altera_pll_i|*[*].*|divclk}` matches |
-| `altera_xcvr_native_av`, `altera_xcvr_native_cv` | The core of a Transceiver Native PHY variation (Arria V, Cyclone V; in a Quartus project the `.qip`'s generated files are not read, `PRJ-IP-MODEL`): every channel's `tx_std_clkout` is derived from the reference clock `tx_pll_refclk[pll_refclk_select]`, frequency = `data_rate` (`"1250 Mbps"`) / `std_pcs_pma_width` (/ 2 with the byte serializer), the input frequency from `pll_refclk_freq` (a list, one entry per reference clock); Quartus' name `<instance path>|txpmalocalclk`. `tx_parallel_data` (44 bits per channel) is registered on `tx_std_coreclkin`; `pll_locked` and `tx_cal_busy` have no clock domain. Not modelled: the serial side, the RX path and the reconfiguration interface |
+| `altera_xcvr_native_av`, `altera_xcvr_native_cv` | The core of a Transceiver Native PHY variation (Arria V, Cyclone V; in a Quartus project the `.qip`'s generated files are not read, `PRJ-IP-MODEL`): every channel's `tx_std_clkout` is derived from the reference clock `tx_pll_refclk[pll_refclk_select]`, frequency = `data_rate` (`"1250 Mbps"`) / `std_pcs_pma_width` (/ 2 with the byte serializer), the input frequency from `pll_refclk_freq` (a list, one entry per reference clock); Quartus' name `<instance path>|txpmalocalclk`. `tx_parallel_data` (44 bits per channel) is registered on `tx_std_coreclkin`; `pll_locked` and `tx_cal_busy` have no clock domain. RX: each `rx_std_clkout` is an independent recovered source (no period or relationship to `rx_cdr_refclk` is guessed). In the standard PCS datapath, the 64-bit/channel `rx_parallel_data` is registered on the supplied `rx_std_coreclkin`. RX calibration/lock/signal-detect status is asynchronous; disabled TX/RX interfaces are constant. Nonstandard RX datapaths retain an unknown data domain. Not modelled: serial decoding, CDR lock-to-reference relationships, RX PMA ports and the reconfiguration interface |
 | `alt_xcvr_reconfig` | The core of a Transceiver Reconfiguration Controller variation: the Avalon-MM slave and its outputs (`reconfig_busy`, `reconfig_to_xcvr`, `tx_cal_busy`) are registers on `mgmt_clk_clk`; `reconfig_from_xcvr` is registered on it. Not modelled: calibration, the MIF interface |
 | `cyclonev_clkselect` | Clock multiplexer (`inclk[3:0]`, `clkselect`): the output carries every input clock |
 | `cyclonev_lcell_comb`, `lcell`, `soft`, `carry`, `carry_sum`, `cascade`, `opndrn`, `alt_inbuf`, `alt_outbuf`, `alt_outbuf_tri`, `alt_iobuf` | Combinational, buffers |
@@ -146,6 +146,8 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 
 | Primitive (Gowin projects only) | Model |
 |---|---|
+| `PLL` | GW5 static internal-feedback PLL, seven outputs; MDIV/ODIV0 fractional settings. In Gowin mode this replaces the unrelated Microchip `PLL` model. Dynamic division/external feedback/special mux modes remain independent clock sources; feedback-output timing is not modelled. |
+| `SP` | Single-port 16 kbit RAM, configurable 1/2/4/8/16/32-bit data, memory and output on `CLK`; optional output pipeline on `OCE`, synchronous/asynchronous output reset. Initial contents are not modelled (reported as ignored parameters). See [Gowin UG285](https://cdn.gowinsemi.com.cn/UG285E.pdf). |
 | `CLKDIV` | `CLKOUT` derived from `HCLKIN`, divided by `DIV_MODE` (`"2"`, `"3.5"`, `"4"`, `"5"`, `"8"`) |
 | `CLKDIV2` | `CLKOUT` = `HCLKIN` / 2 |
 | `DHCEN` | Clock enable of a high-speed clock: `CLKOUT` is `CLKIN` |
@@ -172,7 +174,7 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 These primitives are still reported as `FE-UNKNOWN-MODULE`:
 - Xilinx: `PCIE*`, `CMAC*`, `HBM*`;
 - Intel: transceiver IP other than the Arria V / Cyclone V Native PHY (Arria 10 and later, PHY IP such as the 10GBASE-R PHY), `altlvds`, `altiobuf`;
-- Lattice: SERDES (`DCUA`), gearing DDR (`IDDRX2F`, `ODDRX2F`, …), `PDPW16KD`; Gowin: `IDDR`/`ODDR` (name clash with Xilinx), `SP`, `pROM`, SERDES; Microchip: `CCC` and the PolarFire transceivers and I/O cells.
+- Lattice: SERDES (`DCUA`), gearing DDR (`IDDRX2F`, `ODDRX2F`, …), `PDPW16KD`; Gowin: `IDDR`/`ODDR` (name clash with Xilinx), `SPX9`, `pROM`, SERDES; Microchip: `CCC` and the PolarFire transceivers and I/O cells.
 
 For each one you can:
 - provide your own behavioral model in the sources (it replaces the built-in lookup), or

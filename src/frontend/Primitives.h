@@ -22,7 +22,7 @@ public:
     /// Exact module name for `name` (case-insensitive), if it is modelled.
     [[nodiscard]] std::optional<std::string> find(const std::string& name) const;
     /// Verilog text of the module and of the models it instantiates.
-    [[nodiscard]] std::string verilogModel(const std::string& name) const;
+    [[nodiscard]] std::string verilogModel(const std::string& name, bool gowin = false) const;
     /// Clock generators (MMCM / PLL): their parameter lists are long and
     /// device specific, so the model is generated with the parameters the
     /// design actually uses. Every clock output is a clock derived from the

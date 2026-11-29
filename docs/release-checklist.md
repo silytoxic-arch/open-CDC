@@ -1,0 +1,30 @@
+# 0.94.0 开发交付验收记录
+
+范围：接手开发计划 P0–P3，以及语料回归暴露的多驱动漏报修复。下表区分本机实测和远端检查；合并以 [PR #1 全部检查通过](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 为门禁，不能用单一平台结果替代。包作为验证/交付产物，不代表已发布 GitHub Release。
+
+| 要求 | 验证记录与入口 |
+|---|---|
+| P0：PR 自动检查，核心/CLI 无 Qt | macOS 编译与 filelist 自移动修复；Windows Debug/Release、Linux/macOS Release、架构依赖检查均已接入 PR |
+| P1：新的真实 Gowin 视频输入，保留原始约束 | OV5640 原始 `.gprj`：84/84 寄存器、0 错误/告警，7 条路径；RGB LCD/PicoTiny/OV5640 固定输入摘要进入语料脚本 |
+| P2：RX 恢复时钟独立，实际 core clock 建域 | AV/CV 正反例与原始 nEXO RX 封装集成：4 个独立恢复域跨域路径；Linux/macOS CI 集成通过；完整 nEXO 顶层不计为已通过 |
+| 完整核心与真实语料 | 本机核心 706/706；SV 58 项、VHDL/混合语言 49 项脚本均退出 0；含原有预期诊断，不宣称每个上游输入都无错误 |
+| NES 跨平台一致性 | 旧版 Linux 556/macOS 572，根因是显式多驱动总线任取一个驱动；修复后两边各 680，逐路径语义与统计一致，候选 CI [46268039598](https://github.com/silytoxic-arch/open-CDC/actions/runs/46268039598) 对照门禁通过 |
+| macOS GUI/部署/归档 | 0.94.0，Release、Qt 6.8.3、最低系统 14.0、warnings as errors，719/719；DMG/TGZ 生成、TGZ 解包 GUI/源码跳转、JSON/HTML/CSV 导出、DMG 完整性检查通过 |
+| Windows GUI/安装包 | 最终 Windows Debug/Release 测试、安装部署烟测与 Release ZIP/NSIS 构建由 [PR CI](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 验证，包保留为对应运行的 `OpenCDC-windows-x64` artifact |
+| 规模基准 | 最终核心 100k：0.60 s/334.74 MB；1m：19.53 s/2490.81 MB，统计不变；环境、单位和单次测量限制见 [benchmarks](benchmarks.md) |
+| 文档与版本 | CMake 与 README 为 0.94.0；阶段 92–94、原语模型、开发计划与性能文档记录能力和限制；打包时核对 CLI 版本 |
+| 合并与交付 | 所有 PR 检查通过后合并；本机 macOS 包和 Windows CI 包可供下载，不额外创建 GitHub Release |
+
+MSVC 首次候选在新增测试常量的 signed/unsigned 比较上触发 `/WX`，已改为无符号常量；分析器实现未变。首轮失败保留在 Actions 历史，不将它算作测试通过。
+
+主要复现入口：
+
+- `ctest --test-dir <build> --parallel 8 --output-on-failure --no-tests=error`
+- `bash tools/ci/sv-corpus.sh <bin-dir> <work-dir>`
+- `bash tools/ci/vhdl-corpus.sh <bin-dir> <work-dir>`
+- `bash tools/ci/intel-rx-corpus.sh <bin-dir> <work-dir> [固定提交检出]`
+- `bash tools/ci/nes-repro.sh <bin-dir> <output-dir> [固定提交检出]`
+- `python3 tools/ci/compare-nes.py <Linux nes.json> <macOS nes.json>`
+- `cpack --config <build>/CPackConfig.cmake -C Release -B <output-dir>`
+
+模型边界和逐路径变化依据见 [阶段 94](progress/stage-94.md)。后续 Arria 10、复杂 FIFO 模式和新板级输入需要独立回归，不属于本轮已完成能力。

@@ -773,7 +773,7 @@ void BodyEditor::checkMultipleDrivers(DiagnosticSink& sink) {
 
     for (std::size_t n = 0; n < drivers.size(); ++n) {
         auto& ds = drivers[n];
-        if (ds.size() < 2)
+        if (ds.size() < 2 || body_.nets[n].resolvedDrivers)
             continue;
         std::ranges::sort(ds, {}, &Drv::lo);
         bool warned = false;

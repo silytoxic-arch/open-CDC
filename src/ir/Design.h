@@ -59,6 +59,7 @@ struct Net {
     std::vector<Attribute> attrs;
     SourceLocation loc;
     std::vector<NetField> fields; ///< packed struct layout (used to bind VHDL element associations)
+    bool resolvedDrivers = false; ///< explicitly declared tri/wand/wor net: retain every possible driver
 
     /// Declared index of normalized bit `offset` (e.g. 3 for bit offset 3 of [7:0]).
     [[nodiscard]] std::int32_t indexOf(std::uint32_t offset) const noexcept;
@@ -76,6 +77,7 @@ enum class CellKind : std::uint8_t {
     Mux,       ///< Y = S ? B : A                  inputs: A, B, S
     DynSelect, ///< Y = A[index S]                 inputs: A, S
     DynInsert, ///< Y = A with element S := D      inputs: A, S, D
+    Resolve,   ///< net resolution: each bit depends on that bit of every possible driver
     Opaque,    ///< unsupported construct; Y conservatively depends on all inputs
 };
 
@@ -161,6 +163,7 @@ struct PortBinding {
     PortDir dir = PortDir::None;
     NetId childNet;    ///< port net inside the child body
     SigSpec actual;    ///< parent-side signal (empty = unconnected)
+    SigSpec driveActual = {}; ///< optional output half of a resolved inout; reads still use actual
 };
 
 /// Parameter value written at an instance of a module/entity that its own
@@ -261,8 +264,8 @@ public:
     [[nodiscard]] ModuleBody& body(ModuleId id) { return bodies.at(id.index()); }
     [[nodiscard]] const InstanceNode& instance(InstanceId id) const { return instances.at(id.index()); }
 
-    /// Builds the instance tree below `topBody` (recursively via ChildInstance
-    /// records) and assigns flattening offsets.
+    /// Normalizes internal resolved nets, builds the instance tree below
+    /// `topBody` (recursively via ChildInstance), and assigns flattening offsets.
     InstanceId addTop(ModuleId topBody);
 
     [[nodiscard]] DesignStats stats() const;

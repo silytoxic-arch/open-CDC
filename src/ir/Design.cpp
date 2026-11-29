@@ -58,6 +58,7 @@ std::string_view toString(CellKind k) noexcept {
         case CellKind::Mux: return "mux";
         case CellKind::DynSelect: return "dyn_select";
         case CellKind::DynInsert: return "dyn_insert";
+        case CellKind::Resolve: return "resolve";
         case CellKind::Opaque: return "opaque";
     }
     return "?";
@@ -73,6 +74,7 @@ std::size_t inputCount(CellKind k) noexcept {
         case CellKind::LogicNot: return 1;
         case CellKind::Mux:
         case CellKind::DynInsert: return 3;
+        case CellKind::Resolve:
         case CellKind::Opaque: return 0;
         default: return 2;
     }
@@ -85,7 +87,8 @@ BitDep bitDependency(CellKind k) noexcept {
         case CellKind::Or:
         case CellKind::Xor:
         case CellKind::Xnor:
-        case CellKind::Mux: return BitDep::Bitwise;
+        case CellKind::Mux:
+        case CellKind::Resolve: return BitDep::Bitwise;
         default: return BitDep::Full;
     }
 }
@@ -159,7 +162,109 @@ InstanceId Design::addInstance(std::string name, std::string hierPath, ModuleId 
     return id;
 }
 
+namespace {
+
+// An explicitly resolved internal net can be driven by several child outputs or assigns.
+// Choosing one driver (including via an unstable equal-range sort) loses CDC
+// sources. Give each contribution its own wire, then join corresponding bits
+// with a conservative resolution cell. This is a dependency model, not a
+// four-state/strength simulator; a constant driver must not erase other inputs.
+// Inout pads retain DesignView's separate inside/outside handling.
+void resolveInternalDrivers(ModuleBody& body) {
+    if (std::ranges::none_of(body.nets, &Net::resolvedDrivers))
+        return;
+    struct Contribution {
+        std::uint32_t lo, width;
+        NetId wire;
+    };
+    const auto netCount = body.nets.size();
+    std::vector<std::vector<Contribution>> drivers(netCount);
+    auto collect = [&](const SigSpec& sig) {
+        for (const auto& ch : sig.chunks())
+            if (!ch.isConst() && body.net(ch.net).resolvedDrivers &&
+                body.net(ch.net).dir != PortDir::InOut && body.net(ch.net).dir != PortDir::In)
+                drivers[ch.net.index()].push_back({ch.offset, ch.width, {}});
+    };
+    for (const auto& c : body.connections)
+        collect(c.lhs);
+    for (const auto& child : body.children)
+        for (const auto& port : child.ports)
+            if (port.dir == PortDir::Out || port.dir == PortDir::InOut)
+                collect(port.driveActual.empty() ? port.actual : port.driveActual);
+    std::vector<bool> multiple(netCount, false);
+    bool any = false;
+    for (std::size_t n = 0; n < netCount; ++n) {
+        auto& ds = drivers[n];
+        std::ranges::sort(ds, {}, &Contribution::lo);
+        std::uint32_t end = 0;
+        for (const auto& d : ds) {
+            if (d.lo < end)
+                any = multiple[n] = true;
+            end = std::max(end, d.lo + d.width);
+        }
+        ds.clear();
+    }
+    if (!any)
+        return;
+    auto redirect = [&](SigSpec& sig) {
+        SigSpec replacement;
+        for (const auto& ch : sig.chunks()) {
+            if (ch.isConst() || ch.net.index() >= netCount || !multiple[ch.net.index()]) {
+                replacement.append(ch);
+                continue;
+            }
+            const auto wire = body.addTemp("driver", ch.width);
+            drivers[ch.net.index()].push_back({ch.offset, ch.width, wire});
+            replacement.append(SigSpec::net(wire, ch.width));
+        }
+        sig = std::move(replacement);
+    };
+    for (auto& c : body.connections)
+        redirect(c.lhs);
+    for (auto& child : body.children)
+        for (auto& port : child.ports)
+            if (port.dir == PortDir::Out)
+                redirect(port.actual);
+            else if (port.dir == PortDir::InOut && port.driveActual.empty()) {
+                auto output = port.actual;
+                redirect(output);
+                if (output != port.actual)
+                    port.driveActual = std::move(output);
+            }
+    for (std::size_t n = 0; n < netCount; ++n) {
+        if (!multiple[n])
+            continue;
+        const auto& ds = drivers[n];
+        std::vector<std::uint32_t> boundaries;
+        for (const auto& d : ds) {
+            boundaries.push_back(d.lo);
+            boundaries.push_back(d.lo + d.width);
+        }
+        std::ranges::sort(boundaries);
+        boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
+        for (std::size_t b = 1; b < boundaries.size(); ++b) {
+            const auto lo = boundaries[b - 1], width = boundaries[b] - lo;
+            Cell cell;
+            cell.kind = CellKind::Resolve;
+            cell.width = width;
+            cell.origin = body.nets[n].loc;
+            for (const auto& d : ds)
+                if (lo >= d.lo && lo < d.lo + d.width)
+                    cell.inputs.push_back(SigSpec::net(d.wire, width, lo - d.lo));
+            if (cell.inputs.empty())
+                continue;
+            auto value = cell.inputs.size() == 1 ? cell.inputs.front() : body.addCell(std::move(cell));
+            body.connections.push_back({SigSpec::net(NetId{static_cast<std::uint32_t>(n)}, width, lo),
+                                        std::move(value), ConnKind::Assign, body.nets[n].loc});
+        }
+    }
+}
+
+} // namespace
+
 InstanceId Design::addTop(ModuleId topBody) {
+    for (auto& b : bodies)
+        resolveInternalDrivers(b);
     const auto& tb = body(topBody);
     const InstanceId top = addInstance(tb.name, tb.name, topBody, InstanceId{}, 0);
     tops.push_back(top);

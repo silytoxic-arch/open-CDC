@@ -436,6 +436,10 @@ std::vector<SeqGraph::CellInput> SeqGraph::cellInputs(InstanceId inst, std::size
             bitOfInput(1, outBit, L);
             allOfInput(2, S);
             break;
+        case CellKind::Resolve:
+            for (std::size_t i = 0; i < c.inputs.size(); ++i)
+                bitOfInput(i, outBit, L);
+            break;
         case CellKind::DynInsert:
             bitOfInput(0, outBit, L);
             allOfInput(2, L);
