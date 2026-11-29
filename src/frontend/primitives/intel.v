@@ -482,20 +482,27 @@ endmodule
 // channel's TX parallel clock tx_std_clkout is derived from the selected PLL reference clock:
 // f = data rate / PCS-PMA width (/ 2 with the byte serializer); Quartus names it after the PCS
 // pin txpmalocalclk. tx_parallel_data (44 bits per channel) is taken on tx_std_coreclkin.
-// The serial side, the PLL and calibration status (asynchronous) and the RX path are not
-// modelled (an RX parallel clock would come from the recovered data).
+// RX recovered clocks are independent sources; the 64-bit standard PCS output
+// is registered on rx_std_coreclkin. Serial decoding and CDR lock modes are not functional models.
 module altera_xcvr_native_av #(parameter integer tx_enable = 1, parameter integer rx_enable = 1,
                                parameter integer enable_std = 1, parameter data_path_select = "standard",
                                parameter integer channels = 1, parameter bonded_mode = "non_bonded",
                                parameter data_rate = "1250 Mbps", parameter integer pma_width = 80,
                                parameter integer plls = 1, parameter integer pll_refclk_cnt = 1,
                                parameter pll_refclk_select = "0", parameter pll_refclk_freq = "125.0 MHz",
-                               parameter integer std_pcs_pma_width = 10, parameter integer std_tx_byte_ser_enable = 0)
+                               parameter integer std_pcs_pma_width = 10, parameter integer std_tx_byte_ser_enable = 0,
+                               parameter integer cdr_refclk_cnt = 1, parameter integer std_rx_byte_deser_enable = 0)
                               (input [plls-1:0] pll_powerdown, input [channels-1:0] tx_analogreset,
                                input [channels-1:0] tx_digitalreset, input [pll_refclk_cnt-1:0] tx_pll_refclk,
                                output [channels-1:0] tx_serial_data, output [plls-1:0] pll_locked,
                                input [channels-1:0] tx_std_coreclkin, output [channels-1:0] tx_std_clkout,
-                               output [channels-1:0] tx_cal_busy, input [channels*44-1:0] tx_parallel_data);
+                               output [channels-1:0] tx_cal_busy, input [channels*44-1:0] tx_parallel_data,
+                               input [channels-1:0] rx_analogreset, input [channels-1:0] rx_digitalreset,
+                               input [cdr_refclk_cnt-1:0] rx_cdr_refclk, input [channels-1:0] rx_serial_data,
+                               input [channels-1:0] rx_std_coreclkin, output [channels-1:0] rx_std_clkout,
+                               output [channels*64-1:0] rx_parallel_data, output [channels-1:0] rx_cal_busy,
+                               output [channels-1:0] rx_is_lockedtoref, output [channels-1:0] rx_is_lockedtodata,
+                               output [channels-1:0] rx_signaldetect);
     localparam integer SEL = pll_refclk_select - "0"; // "1" -> 1
     localparam integer WORD = std_pcs_pma_width * (std_tx_byte_ser_enable != 0 ? 2 : 1);
     wire ref = tx_pll_refclk[SEL];
@@ -504,14 +511,51 @@ module altera_xcvr_native_av #(parameter integer tx_enable = 1, parameter intege
         (* OPENCDC_CLOCK_FREQ_IN = pll_refclk_freq, OPENCDC_CLOCK_FREQ_IN_INDEX = SEL,
            OPENCDC_CLOCK_FREQ_OUT = data_rate, OPENCDC_CLOCK_FREQ_OUT_DIVIDE = WORD,
            OPENCDC_CLOCK_QUARTUS_SUFFIX = "txpmalocalclk" *) reg clkout = 1'b0;
-        always @(posedge ref) clkout <= ~clkout;
-        assign tx_std_clkout[i] = clkout;
         reg [43:0] word = 44'd0;
-        always @(posedge tx_std_coreclkin[i]) if (!tx_digitalreset[i]) word <= tx_parallel_data[i*44 +: 44];
-        assign tx_serial_data[i] = ^word;
         wire busy;
-        opencdc_async_source u_busy (busy);
+        if (tx_enable != 0) begin
+            always @(posedge ref) clkout <= ~clkout;
+            always @(posedge tx_std_coreclkin[i]) if (!tx_digitalreset[i]) word <= tx_parallel_data[i*44 +: 44];
+            opencdc_async_source u_busy (busy);
+        end else begin
+            assign clkout = 1'b0;
+            assign word = 44'd0;
+            assign busy = 1'b0;
+        end
+        assign tx_std_clkout[i] = clkout;
+        assign tx_serial_data[i] = ^word;
         assign tx_cal_busy[i] = busy;
+    end
+    // Standard PCS RX interface: each channel is a recovered clock source.
+    // Do not derive it from rx_cdr_refclk (CDR may lock to incoming data).
+    for (i = 0; i < channels; i = i + 1) begin : rx_ch
+        if (rx_enable != 0) begin
+            (* OPENCDC_CLOCK_PIN = "rx_std_clkout" *) wire recovered;
+            opencdc_async_source u_recovered(recovered);
+            assign rx_std_clkout[i] = recovered;
+            wire line;
+            opencdc_async_source u_line(line);
+            if (enable_std != 0 && data_path_select == "standard") begin
+                reg [63:0] parallel;
+                always @(posedge rx_std_coreclkin[i])
+                    if (!rx_digitalreset[i]) parallel <= {64{line}};
+                assign rx_parallel_data[i*64 +: 64] = parallel;
+            end else begin
+                // No standard PCS clock-domain promise for unsupported datapaths.
+                assign rx_parallel_data[i*64 +: 64] = {64{line}};
+            end
+            opencdc_async_source u_busy(rx_cal_busy[i]);
+            opencdc_async_source u_lockref(rx_is_lockedtoref[i]);
+            opencdc_async_source u_lockdata(rx_is_lockedtodata[i]);
+            opencdc_async_source u_detect(rx_signaldetect[i]);
+        end else begin
+            assign rx_std_clkout[i] = 1'b0;
+            assign rx_parallel_data[i*64 +: 64] = 64'd0;
+            assign rx_cal_busy[i] = 1'b0;
+            assign rx_is_lockedtoref[i] = 1'b0;
+            assign rx_is_lockedtodata[i] = 1'b0;
+            assign rx_signaldetect[i] = 1'b0;
+        end
     end
     wire locked;
     opencdc_async_source u_locked (locked);
@@ -524,20 +568,33 @@ module altera_xcvr_native_cv #(parameter integer tx_enable = 1, parameter intege
                                parameter data_rate = "1250 Mbps", parameter integer pma_width = 80,
                                parameter integer plls = 1, parameter integer pll_refclk_cnt = 1,
                                parameter pll_refclk_select = "0", parameter pll_refclk_freq = "125.0 MHz",
-                               parameter integer std_pcs_pma_width = 10, parameter integer std_tx_byte_ser_enable = 0)
+                               parameter integer std_pcs_pma_width = 10, parameter integer std_tx_byte_ser_enable = 0,
+                               parameter integer cdr_refclk_cnt = 1, parameter integer std_rx_byte_deser_enable = 0)
                               (input [plls-1:0] pll_powerdown, input [channels-1:0] tx_analogreset,
                                input [channels-1:0] tx_digitalreset, input [pll_refclk_cnt-1:0] tx_pll_refclk,
                                output [channels-1:0] tx_serial_data, output [plls-1:0] pll_locked,
                                input [channels-1:0] tx_std_coreclkin, output [channels-1:0] tx_std_clkout,
-                               output [channels-1:0] tx_cal_busy, input [channels*44-1:0] tx_parallel_data);
-    altera_xcvr_native_av #(.tx_enable(tx_enable), .rx_enable(rx_enable), .channels(channels), .data_rate(data_rate),
+                               output [channels-1:0] tx_cal_busy, input [channels*44-1:0] tx_parallel_data,
+                               input [channels-1:0] rx_analogreset, input [channels-1:0] rx_digitalreset,
+                               input [cdr_refclk_cnt-1:0] rx_cdr_refclk, input [channels-1:0] rx_serial_data,
+                               input [channels-1:0] rx_std_coreclkin, output [channels-1:0] rx_std_clkout,
+                               output [channels*64-1:0] rx_parallel_data, output [channels-1:0] rx_cal_busy,
+                               output [channels-1:0] rx_is_lockedtoref, output [channels-1:0] rx_is_lockedtodata,
+                               output [channels-1:0] rx_signaldetect);
+    altera_xcvr_native_av #(.tx_enable(tx_enable), .rx_enable(rx_enable), .enable_std(enable_std),
+                            .data_path_select(data_path_select), .channels(channels), .data_rate(data_rate),
                             .plls(plls), .pll_refclk_cnt(pll_refclk_cnt), .pll_refclk_select(pll_refclk_select),
                             .pll_refclk_freq(pll_refclk_freq), .std_pcs_pma_width(std_pcs_pma_width),
-                            .std_tx_byte_ser_enable(std_tx_byte_ser_enable))
+                            .std_tx_byte_ser_enable(std_tx_byte_ser_enable), .cdr_refclk_cnt(cdr_refclk_cnt),
+                            .std_rx_byte_deser_enable(std_rx_byte_deser_enable))
         av (.pll_powerdown(pll_powerdown), .tx_analogreset(tx_analogreset), .tx_digitalreset(tx_digitalreset),
             .tx_pll_refclk(tx_pll_refclk), .tx_serial_data(tx_serial_data), .pll_locked(pll_locked),
             .tx_std_coreclkin(tx_std_coreclkin), .tx_std_clkout(tx_std_clkout), .tx_cal_busy(tx_cal_busy),
-            .tx_parallel_data(tx_parallel_data));
+            .tx_parallel_data(tx_parallel_data),
+            .rx_analogreset(rx_analogreset), .rx_digitalreset(rx_digitalreset), .rx_cdr_refclk(rx_cdr_refclk),
+            .rx_serial_data(rx_serial_data), .rx_std_coreclkin(rx_std_coreclkin), .rx_std_clkout(rx_std_clkout),
+            .rx_parallel_data(rx_parallel_data), .rx_cal_busy(rx_cal_busy), .rx_is_lockedtoref(rx_is_lockedtoref),
+            .rx_is_lockedtodata(rx_is_lockedtodata), .rx_signaldetect(rx_signaldetect));
 endmodule
 
 // Transceiver Reconfiguration Controller (Arria V, Cyclone V; the core of the IP variation, its

@@ -96,6 +96,9 @@ jobs:
       - name: Test
         run: ctest --preset ${{ matrix.preset }}-release --parallel 3 --no-tests=error
 
+      - name: Intel RX wrapper integration
+        run: bash tools/ci/intel-rx-corpus.sh build/${{ matrix.preset }}/bin/Release build/intel-rx-corpus
+
       - name: Reproduce NES corpus baseline
         run: bash tools/ci/nes-repro.sh build/${{ matrix.preset }}/bin/Release build/nes-repro
 
@@ -115,3 +118,20 @@ jobs:
         with:
           name: test-logs-${{ matrix.os }}
           path: build/${{ matrix.preset }}/Testing/Temporary/
+
+  nes-portability:
+    name: NES CDC results agree across platforms
+    needs: core-unix
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: nes-baseline-macos-15
+          path: nes/macos
+      - uses: actions/download-artifact@v4
+        with:
+          name: nes-baseline-ubuntu-24.04
+          path: nes/linux
+      - name: Compare CDC semantics
+        run: python3 tools/ci/compare-nes.py nes/linux/nes.json nes/macos/nes.json
