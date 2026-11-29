@@ -54,7 +54,7 @@ jobs:
         run: ctest --preset windows-msvc-ci-${{ matrix.config == 'Debug' && 'debug' || 'release' }}
 
       - name: Package (Release)
-        if: matrix.config == 'Release' && github.event_name != 'pull_request'
+        if: matrix.config == 'Release'
         shell: pwsh
         run: |
           # NSIS is preinstalled on the runner image but not on PATH.
@@ -65,7 +65,7 @@ jobs:
           cpack --config build/windows-msvc-ci/CPackConfig.cmake -C Release -B dist
 
       - name: Upload packages
-        if: matrix.config == 'Release' && github.event_name != 'pull_request'
+        if: matrix.config == 'Release'
         uses: actions/upload-artifact@v4
         with:
           name: OpenCDC-windows-x64
@@ -86,6 +86,23 @@ jobs:
             preset: macos-ci
     steps:
       - uses: actions/checkout@v4
+
+      - name: Identify toolchain for dependency cache
+        id: toolchain
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, os, subprocess
+          data = subprocess.check_output(['c++', '--version']) + subprocess.check_output(['cmake', '--version'])
+          data += os.environ.get('ImageVersion', '').encode()
+          print('key=' + hashlib.sha256(data).hexdigest())
+          PY
+
+      - name: Cache pinned dependency sources and objects
+        uses: actions/cache@v4
+        with:
+          path: build/${{ matrix.preset }}/_deps
+          key: deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ steps.toolchain.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'third_party/patches/**') }}
 
       - name: Configure (CLI and tests, warnings as errors)
         run: cmake --preset ${{ matrix.preset }} -DOPENCDC_BUILD_GUI=OFF
@@ -110,6 +127,7 @@ jobs:
           path: |
             build/nes-repro/summary.json
             build/nes-repro/nes.json
+            build/nes-repro/nes.ir
             build/nes-repro/analysis.log
 
       - name: Upload test diagnostics

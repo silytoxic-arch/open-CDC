@@ -335,6 +335,16 @@ endmodule
         REQUIRE_FALSE(result->hasErrors());
         REQUIRE(result->cdc);
         CHECK(result->cdc->stats.paths == 0);
+        // Unsupported PCS modes keep an unknown source domain, explicitly
+        // reported rather than silently assuming the standard core clock.
+        source.replace(source.find(".rx_enable(1)"), std::string(".rx_enable(1)").size(),
+                       ".rx_enable(1), .enable_std(0)");
+        dir.write("top.v", source);
+        result = session.run(cfg, progress, cancel);
+        REQUIRE_FALSE(result->hasErrors());
+        REQUIRE(result->cdc);
+        CHECK(result->cdc->stats.excludedNoDomainSources >= 2);
+        CHECK(std::ranges::any_of(result->diagnostics, [](const Diagnostic& d) { return d.code == "CDC-NO-DOMAIN"; }));
         // A disabled RX is not a recovered clock or a live data interface.
         source.replace(source.find(".rx_enable(1)"), std::string(".rx_enable(1)").size(), ".rx_enable(0)");
         dir.write("top.v", source);

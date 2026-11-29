@@ -22,7 +22,7 @@ fi
 [ "$(git -C "$NES" rev-parse HEAD)" = "$PIN" ] || { echo 'Unexpected NES source revision' >&2; exit 1; }
 printf '`define BUILD_DATE "261108"' > "$NES/build_id.v"
 code=0
-"$BIN/opencdc" analyze "$NES/NES.qpf" -q --json "$OUT/nes.json" > "$OUT/analysis.log" 2>&1 || code=$?
+"$BIN/opencdc" analyze "$NES/NES.qpf" -q --json "$OUT/nes.json" --dump-ir "$OUT/nes.ir" > "$OUT/analysis.log" 2>&1 || code=$?
 # Exit 3 is the expected rule-violation exit, not an analysis failure.
 [ "$code" -eq 0 ] || [ "$code" -eq 3 ] || { cat "$OUT/analysis.log"; exit "$code"; }
 python3 - "$OUT/nes.json" "$OUT/summary.json" <<'PY'

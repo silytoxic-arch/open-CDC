@@ -1120,3 +1120,28 @@ TEST_CASE("Memory writes: the data and index cone is shared by the bits of the w
     CHECK_FALSE(r.hasPath("top.dr", "top.cmem"));
     CHECK_FALSE(r.hasPath("top.ar", "top.cmem"));
 }
+
+TEST_CASE("Initialized wire ROM preserves address and gating CDC sources", "[cdc][seqgraph][rom]") {
+    std::string rtl = R"(
+module top(input clk_a, clk_b, input [5:0] d, input en, output reg [7:0] q);
+reg [5:0] address;
+reg gate;
+always @(posedge clk_a) begin address <= d; gate <= en; end
+wire [7:0] value = gate ? lut[address] : 8'b0;
+always @(posedge clk_b) q <= value;
+wire [7:0] lut [0:31] = '{
+)";
+    for (unsigned i = 0; i < 32; ++i)
+        rtl += (i ? "," : "") + std::string("8'd") + std::to_string((i * i) % 256);
+    rtl += "};\nendmodule\n";
+    const auto variable = analyze(rtl);
+    CHECK(variable.hasPath("top.address", "top.q"));
+    CHECK(variable.hasPath("top.gate", "top.q"));
+    CHECK(variable.cdc->stats.paths == 2);
+    // A literal address must not create a crossing from the unused address register.
+    rtl.replace(rtl.find("lut[address]"), std::string("lut[address]").size(), "lut[3]");
+    const auto literal = analyze(rtl);
+    CHECK_FALSE(literal.hasPath("top.address", "top.q"));
+    CHECK(literal.hasPath("top.gate", "top.q"));
+    CHECK(literal.cdc->stats.paths == 1);
+}
