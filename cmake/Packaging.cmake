@@ -32,6 +32,29 @@ endif()
 install(FILES README.md DESTINATION ${OPENCDC_DATA_DIR} COMPONENT ${OPENCDC_COMPONENT})
 install(FILES third_party/README.md DESTINATION ${OPENCDC_DATA_DIR}
     RENAME THIRD_PARTY_NOTICES.md COMPONENT ${OPENCDC_COMPONENT})
+# Preserve license text from the dependency sources used by this build.
+# Packagers using system dependencies supply the corresponding notices.
+set(_opencdc_license_dir "${OPENCDC_DATA_DIR}/licenses")
+function(_opencdc_install_dependency_license dependency source_name output_name)
+    FetchContent_GetProperties("${dependency}" SOURCE_DIR _dependency_source)
+    if(_dependency_source)
+        install(FILES "${_dependency_source}/${source_name}" DESTINATION "${_opencdc_license_dir}"
+            RENAME "${output_name}" COMPONENT ${OPENCDC_COMPONENT})
+    endif()
+endfunction()
+
+_opencdc_install_dependency_license(slang LICENSE slang-MIT.txt)
+# The same BSL text applies to Boost and expected-lite in slang's source tree.
+_opencdc_install_dependency_license(slang LICENSES/BSL-1.0.txt Boost-Software-License-1.0.txt)
+_opencdc_install_dependency_license(nlohmann_json LICENSE.MIT nlohmann-json-MIT.txt)
+_opencdc_install_dependency_license(CLI11 LICENSE CLI11-BSD-3-Clause.txt)
+_opencdc_install_dependency_license(fmt LICENSE fmt-MIT.txt)
+_opencdc_install_dependency_license(tomlplusplus LICENSE tomlplusplus-MIT.txt)
+if(SLANG_USE_THREADS)
+    install(FILES third_party/licenses/BS-thread-pool-MIT.txt DESTINATION "${_opencdc_license_dir}"
+        COMPONENT ${OPENCDC_COMPONENT})
+endif()
+
 install(DIRECTORY docs/ DESTINATION ${OPENCDC_DATA_DIR}/docs COMPONENT ${OPENCDC_COMPONENT}
     PATTERN "progress" EXCLUDE)
 install(DIRECTORY examples/ DESTINATION ${OPENCDC_DATA_DIR}/examples COMPONENT ${OPENCDC_COMPONENT})
