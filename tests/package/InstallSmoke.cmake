@@ -28,6 +28,18 @@ foreach(f "${cli}" "${example}" "${PREFIX}/${DATA_DIR}/docs/rules/CDC-001.md"
     endif()
 endforeach()
 
+# The core binaries must be accompanied by the corresponding license terms.
+foreach(notice slang-MIT.txt Boost-Software-License-1.0.txt nlohmann-json-MIT.txt CLI11-BSD-3-Clause.txt)
+    set(path "${PREFIX}/${DATA_DIR}/licenses/${notice}")
+    if(NOT EXISTS "${path}")
+        message(FATAL_ERROR "third-party license not installed: ${path}")
+    endif()
+    file(SIZE "${path}" size)
+    if(size LESS 100)
+        message(FATAL_ERROR "third-party license is incomplete: ${path}")
+    endif()
+endforeach()
+
 execute_process(COMMAND "${cli}" --version RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
 if(NOT rc EQUAL 0 OR NOT out MATCHES "opencdc ${VERSION}")
     message(FATAL_ERROR "installed CLI --version: rc=${rc} '${out}${err}'")

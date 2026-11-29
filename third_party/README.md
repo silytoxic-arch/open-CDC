@@ -1,8 +1,9 @@
 # Third-party components
 
-All dependencies are fetched at configure time by `cmake/Dependencies.cmake`
-(CMake `FetchContent`) and pinned to exact versions. Nothing is vendored in
-this directory; `patches/` holds OpenCDC's fixes to them (see below).
+The default analysis build pins its dependencies in `cmake/Dependencies.cmake`
+and the slang build. Qt is installed separately. `patches/` holds OpenCDC's fixes
+to the fetched sources, and `licenses/` holds the notice for the thread pool
+embedded in slang.
 
 | Component | Version | License | Used by | How it is obtained |
 |---|---|---|---|---|
@@ -10,6 +11,8 @@ this directory; `patches/` holds OpenCDC's fixes to them (see below).
 | ├─ [fmt](https://github.com/fmtlib/fmt) | 12.2.0 (pinned by slang) | MIT | slang | fetched by slang |
 | ├─ boost (unordered, regex subsets) | 1.91 (pinned by slang) | BSL-1.0 | slang | bundled / fetched by slang |
 | ├─ [toml++](https://github.com/marzer/tomlplusplus) | v3.4.0 (pinned by slang) | MIT | slang | fetched by slang |
+| ├─ [BS thread pool](https://github.com/bshoshany/thread-pool/tree/v5.1.0) | 5.1.0 | MIT | slang with threading enabled | header included by slang |
+| ├─ [expected-lite](https://github.com/martinmoene/expected-lite) | 0.9.0 | BSL-1.0 | slang portability | header included by slang |
 | [nlohmann/json](https://github.com/nlohmann/json) | v3.12.0 | MIT | `opencdc_engine` (project files, JSON result) | FetchContent (release tarball, SHA-256 pinned) |
 | [CLI11](https://github.com/CLIUtils/CLI11) | v2.5.0 | BSD-3-Clause | `opencdc` CLI | FetchContent (git tag) |
 | [Catch2](https://github.com/catchorg/Catch2) | v3.16.0 | BSL-1.0 | unit tests only | FetchContent (git tag) |
@@ -29,9 +32,14 @@ so a version update cannot silently drop a fix.
 
 ## Licensing notes
 
-* Qt is linked **dynamically** and only by the GUI target, which keeps the
-  LGPL-3.0 obligations satisfiable for both open-source and closed-source
-  distribution (ship Qt as replaceable DLLs, provide the Qt license text).
+* The installed `licenses/` directory includes the terms from OpenCDC's
+  fetched analysis dependencies and the BS thread pool notice when threading
+  is enabled. The thread pool text is from the [v5.1.0 upstream license](https://github.com/bshoshany/thread-pool/blob/v5.1.0/LICENSE.txt).
+  OpenCDC does not ship its test-only Catch2 dependency.
+* Qt is linked dynamically and only by the GUI. Review the licensing,
+  notices, corresponding source and library replacement requirements for the
+  actual Qt runtime and plugins before distributing a GUI build. See the
+  [Qt distribution obligations](https://www.qt.io/development/open-source-lgpl-obligations).
 * No GPL-licensed component is linked into OpenCDC. Any future VHDL frontend
   must keep this property (see docs/architecture.md §2.3).
 * The analysis libraries (`opencdc_core`, `opencdc_frontend`, `opencdc_engine`)
