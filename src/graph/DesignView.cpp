@@ -121,9 +121,10 @@ DesignView::DesignView(const Design& design) : design_(design) {
             const auto& ch = design.bodies[ib.body].children[ib.child];
             const auto& pb = ch.ports[ib.port];
             auto& done = added[k];
-            done.resize(pb.actual.width(), false);
+            const auto& output = pb.driveActual.empty() ? pb.actual : pb.driveActual;
+            done.resize(output.width(), false);
             std::uint32_t pos = 0;
-            for (const auto& c : pb.actual.chunks()) {
+            for (const auto& c : output.chunks()) {
                 for (std::uint32_t i = 0; i < c.width; ++i, ++pos) {
                     if (c.isConst() || done[pos] || !drivenInside(ch.body.index(), pb.childNet, pos))
                         continue;

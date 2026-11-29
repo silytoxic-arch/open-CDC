@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/silytoxic-arch/open-CDC/actions/workflows/ci.yml/badge.svg)](https://github.com/silytoxic-arch/open-CDC/actions/workflows/ci.yml)
 
-FPGA clock-domain-crossing (CDC) static analysis tool for Verilog, VHDL and mixed designs. Current version is **0.91.0 (stage 91)**, including Arria V / Cyclone V transceiver TX models, bounded `while` loop lowering and constant-shift wiring. See the [stage 91 report](docs/progress/stage-91.md) for validation and limitations, and the [development plan](docs/development-plan.md) for the next milestones.
+FPGA clock-domain-crossing (CDC) static analysis tool for Verilog, VHDL and mixed designs. Current development version is **0.94.0 (stages 92–94)**, adding Gowin camera/FIFO/PLL coverage, Intel Native PHY RX domains and conservative resolved-net dependencies. Final cross-platform and release validation is in progress; see the [release checklist](docs/release-checklist.md), [stage 94 report](docs/progress/stage-94.md) and [development plan](docs/development-plan.md).
 
 The architecture is described in [docs/architecture.md](docs/architecture.md).
 

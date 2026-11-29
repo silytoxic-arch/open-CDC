@@ -27,6 +27,7 @@
 #include <slang/ast/symbols/VariableSymbols.h>
 #include <slang/ast/types/AllTypes.h>
 #include <slang/ast/types/Type.h>
+#include <slang/ast/types/NetType.h>
 #include <slang/numeric/SVInt.h>
 
 #include <algorithm>
@@ -432,6 +433,12 @@ std::optional<NetId> BodyBuilder::netFor(const sast::ValueSymbol& s) {
     Net n;
     n.name = virtualName ? *virtualName : relativeName(s);
     n.kind = s.kind == sast::SymbolKind::Net ? NetKind::Wire : NetKind::Variable;
+    if (s.kind == sast::SymbolKind::Net) {
+        const auto kind = s.as<sast::NetSymbol>().netType.netKind;
+        using NK = sast::NetType;
+        n.resolvedDrivers = kind == NK::Tri || kind == NK::Tri0 || kind == NK::Tri1 ||
+                            kind == NK::WAnd || kind == NK::WOr || kind == NK::TriAnd || kind == NK::TriOr;
+    }
     n.loc = loc(s.location);
     if (t.isIntegral()) {
         n.width = t.getBitWidth();

@@ -37,6 +37,7 @@ std::string inputName(CellKind k, std::size_t i) {
         case CellKind::Mux: return i == 0 ? "A" : i == 1 ? "B" : "S";
         case CellKind::DynSelect: return i == 0 ? "A" : "S";
         case CellKind::DynInsert: return i == 0 ? "A" : i == 1 ? "S" : "D";
+        case CellKind::Resolve:
         case CellKind::Opaque: return "I" + std::to_string(i);
         default: return i == 0 ? "A" : "B";
     }
@@ -76,6 +77,8 @@ std::string dumpBody(const ModuleBody& b) {
         if (auto r = rangeText(n); !r.empty())
             os << ' ' << r;
         os << ' ' << n.name;
+        if (n.resolvedDrivers)
+            os << " (* resolved_drivers *)";
         for (const auto& a : n.attrs)
             os << " (* " << a.name << (a.value.empty() ? "" : " = " + a.value) << " *)";
         if (n.init)
@@ -128,6 +131,8 @@ std::string dumpBody(const ModuleBody& b) {
             if (i)
                 os << ", ";
             os << "." << p.port << "(" << (p.actual.empty() ? "" : formatSig(b, p.actual)) << ")";
+            if (!p.driveActual.empty())
+                os << " drive(" << formatSig(b, p.driveActual) << ")";
         }
         os << ")\n";
     }

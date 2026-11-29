@@ -297,6 +297,7 @@ std::optional<SigSpec> simplifyCell(const Cell& c) {
                 return A; // out-of-range write has no effect
             return A.replaced(*off * c.elemWidth, D);
         }
+        case CellKind::Resolve:
         case CellKind::Opaque: return std::nullopt;
         case CellKind::Shl:
         case CellKind::Shr:

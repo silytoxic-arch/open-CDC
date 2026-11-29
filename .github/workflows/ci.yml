@@ -34,6 +34,17 @@ jobs:
           arch: 'win64_msvc2022_64'
           cache: true
 
+      - name: Identify Windows runner image
+        id: windows-image
+        shell: pwsh
+        run: '"key=$env:ImageVersion" >> $env:GITHUB_OUTPUT'
+
+      - name: Cache Windows dependency sources and objects
+        uses: actions/cache@v4
+        with:
+          path: build/windows-msvc-ci/_deps
+          key: deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.config }}-${{ steps.windows-image.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'third_party/patches/**') }}
+
       - name: Configure
         # the dependencies are downloaded here (FetchContent): a dropped download
         # (a network hiccup of the runner) is retried before the job fails
