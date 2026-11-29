@@ -46,7 +46,7 @@ cmake --preset macos-ci -DOPENCDC_BUILD_GUI=OFF
 cmake --build --preset macos-ci-release --parallel 3
 ctest --preset macos-ci-release --parallel 3 --no-tests=error
 
-# 真实工程回归：需联网拉取各自锁定的上游提交，使用 bash 4+
+# 真实工程回归：需联网拉取各自锁定的上游提交，使用 bash
 bash tools/ci/sv-corpus.sh build/linux-gcc-ci/bin/Release build/corpus-sv
 bash tools/ci/vhdl-corpus.sh build/linux-gcc-ci/bin/Release build/corpus-vhdl
 ```

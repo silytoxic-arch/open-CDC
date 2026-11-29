@@ -934,6 +934,32 @@ public:
         }
         // Vivado IP configurations (.xci) are replaced by generated models
         FrontendInput input = original;
+        if (input.gowinPrimitives) {
+            for (auto& file : input.sourceFiles) {
+                if (file.extension() != ".v") continue;
+                auto ipc = file;
+                ipc.replace_extension(".ipc");
+                const auto config = readSourceText(ipc);
+                if (!config || !std::regex_search(config->utf8, std::regex(R"((^|\n)type=fifo\r?(\n|$))"))) continue;
+                const auto source = readSourceText(file);
+                if (!source || !std::regex_search(source->utf8, std::regex(R"((^|\n)[ \t]*`pragma protect begin_protected)"))) continue;
+                auto model = modelFromGowinFifoText(config->utf8);
+                if (!model || model.value().module != file.stem().string()) {
+                    auto d = model ? Diagnostic{"FE-GOWIN-IP", Severity::Error, "Gowin FIFO module does not match its source filename", {}, {}}
+                                   : std::move(model).error();
+                    d.location.file = toUtf8(ipc);
+                    sink.report(std::move(d));
+                    continue;
+                }
+                const auto& m = model.value();
+                const auto path = primitiveDir() / (m.module + "_gowin_fifo_" +
+                    std::to_string(std::hash<std::string>{}(m.verilog)) + ".v");
+                writeIfChanged(path, m.verilog);
+                sink.report({"FE-GOWIN-IP-MODEL", Severity::Info, "Gowin FIFO modelled from configuration: " + m.summary,
+                             {toUtf8(ipc), 0, 0}, m.notes});
+                file = path;
+            }
+        }
         if (std::ranges::any_of(input.sourceFiles,
                                 [](const auto& f) { return isXciFile(f) || isBlockDesignFile(f); })) {
             input.sourceFiles.clear();

@@ -8,6 +8,7 @@
 #include "engine/GowinProject.h"
 #include "engine/ProjectConfig.h"
 #include "frontend/Primitives.h"
+#include "frontend/XciModels.h"
 
 #include "../TestUtil.h"
 
@@ -356,4 +357,49 @@ endmodule
     CHECK(std::ranges::any_of(unknown->diagnostics, [](const Diagnostic& d) {
         return d.isError() && d.message.find("SP") != std::string::npos;
     }));
+}
+
+TEST_CASE("Gowin encrypted FIFO uses IPC and rejects unsupported configurations", "[engine][gowin][fifo]") {
+    test::TempDir dir;
+    const std::string config = "[General]\nmodule=video_fifo\ntype=fifo\nversion=3.0\n[Config]\n"
+        "DEPTH_R=4\nDEPTH_W=4\nSIZE_W=8\nSTANDARD_FIFO=true\nFWFT=false\nOUTPUT_REG=false\n"
+        "RDEN_CTRL=false\nRESET=true\nRESET_SYNC=true\nCOUNT_R=false\nCOUNT_W=false\nECC=false\n"
+        "EN_ALEMPTY=false\nEN_ALFULL=false\nRead_Write_Check_on_RAM=true\n";
+    dir.write("video_fifo.ipc", config);
+    dir.write("video_fifo.v", "`pragma protect begin_protected\n`pragma protect end_protected\nmodule video_fifo; missing_encrypted_core u(); endmodule\n");
+    const auto top = dir.write("top.v", R"(
+module top(input a,b,rst, input [7:0] d, input we,re, output [7:0] q, output full,empty);
+video_fifo u(.WrClk(a),.RdClk(b),.Reset(rst),.Data(d),.WrEn(we),.RdEn(re),.Q(q),.Full(full),.Empty(empty));
+endmodule
+)");
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.sources = {top, dir.path() / "video_fifo.v"};
+    cfg.options.gowinPrimitives = true;
+    cfg.constraints = {dir.write("clocks.sdc", "create_clock -name a -period 10 [get_ports a]\n"
+                                            "create_clock -name b -period 15 [get_ports b]\n"
+                                            "set_clock_groups -asynchronous -group a -group b\n")};
+    auto result = run(cfg);
+    REQUIRE_FALSE(result->hasErrors());
+    CHECK(count(*result, "FE-GOWIN-IP-MODEL") == 1);
+    REQUIRE(result->cdc);
+    CHECK(result->cdc->stats.synchronized > 0);
+    // An unsupported mode must never silently receive the standard model.
+    auto unsupported = config;
+    unsupported.replace(unsupported.find("OUTPUT_REG=false"), std::string("OUTPUT_REG=false").size(), "OUTPUT_REG=true");
+    dir.write("video_fifo.ipc", unsupported);
+    result = run(cfg);
+    CHECK(result->hasErrors());
+    CHECK(count(*result, "FE-GOWIN-IP") == 1);
+    CHECK(count(*result, "FE-GOWIN-IP-MODEL") == 0);
+    // Clear HDL with an IPC sidecar is analyzed as supplied, without replacement.
+    dir.write("video_fifo.ipc", config);
+    dir.write("video_fifo.v", "module video_fifo; missing_user_core u(); endmodule\n");
+    result = run(cfg);
+    CHECK(result->hasErrors());
+    CHECK(count(*result, "FE-GOWIN-IP-MODEL") == 0);
+    // Without Gowin mode the encrypted source remains unresolved as well.
+    cfg.options.gowinPrimitives = false;
+    result = run(cfg);
+    CHECK(result->hasErrors());
 }
