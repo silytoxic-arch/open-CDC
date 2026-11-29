@@ -146,6 +146,7 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 
 | Primitive (Gowin projects only) | Model |
 |---|---|
+| `SP` | Single-port 16 kbit RAM, configurable 1/2/4/8/16/32-bit data, memory and output on `CLK`; optional output pipeline on `OCE`, synchronous/asynchronous output reset. Initial contents are not modelled (reported as ignored parameters). See [Gowin UG285](https://cdn.gowinsemi.com.cn/UG285E.pdf). |
 | `CLKDIV` | `CLKOUT` derived from `HCLKIN`, divided by `DIV_MODE` (`"2"`, `"3.5"`, `"4"`, `"5"`, `"8"`) |
 | `CLKDIV2` | `CLKOUT` = `HCLKIN` / 2 |
 | `DHCEN` | Clock enable of a high-speed clock: `CLKOUT` is `CLKIN` |
@@ -172,7 +173,7 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 These primitives are still reported as `FE-UNKNOWN-MODULE`:
 - Xilinx: `PCIE*`, `CMAC*`, `HBM*`;
 - Intel: transceiver IP other than the Arria V / Cyclone V Native PHY (Arria 10 and later, PHY IP such as the 10GBASE-R PHY), `altlvds`, `altiobuf`;
-- Lattice: SERDES (`DCUA`), gearing DDR (`IDDRX2F`, `ODDRX2F`, …), `PDPW16KD`; Gowin: `IDDR`/`ODDR` (name clash with Xilinx), `SP`, `pROM`, SERDES; Microchip: `CCC` and the PolarFire transceivers and I/O cells.
+- Lattice: SERDES (`DCUA`), gearing DDR (`IDDRX2F`, `ODDRX2F`, …), `PDPW16KD`; Gowin: `IDDR`/`ODDR` (name clash with Xilinx), `SPX9`, `pROM`, SERDES; Microchip: `CCC` and the PolarFire transceivers and I/O cells.
 
 For each one you can:
 - provide your own behavioral model in the sources (it replaces the built-in lookup), or

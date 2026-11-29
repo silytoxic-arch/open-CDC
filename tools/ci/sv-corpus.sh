@@ -19,6 +19,7 @@ set -euo pipefail
 BIN=$(cd "$1" && pwd)
 WORK=${2:-$(mktemp -d)}
 mkdir -p "$WORK"
+WORK=$(cd "$WORK" && pwd)
 cd "$WORK"
 
 fetch() { # name url commit
@@ -148,6 +149,8 @@ printf '`define BUILD_DATE "261109"' > Atari800_MiSTer/build_id.v
 # GW2AR-18C), analyzed from its Gowin project (.gprj): no top module (the deepest root), SystemVerilog 2017 for the
 # .v files, Gowin cells (rPLL, CLKDIV, OSER10, ELVDS_OBUF), '//' comments in the SDC; nestang/ only
 fetch_sparse TangNano-20K-example https://github.com/sipeed/TangNano-20K-example e23949a0a77381b94960cbc4e97a7c5e5ba8d222 nestang rgb_lcd/lcd_800_400/cross_bar
+# PicoTiny CPU and HDMI terminal, fetched only for analysis (not redistributed).
+fetch_sparse TangNano-9K-example https://github.com/sipeed/TangNano-9K-example c3b795799f23de91982be52db4273a8eea100cdb picotiny
 # f32c/f32c (BSD-2-Clause): the f32c SoC on the ULX3S (ECP5) from its Lattice Diamond project (.ldf), VHDL: a CPU
 # whose clocked processes AND several enables with the edge, a true dual-port RAM in a shared variable, a ROM read from
 # an SREC file, two EHXPLLL; the preference file (.lpf) blocks the paths between the CPU and the pixel clock; rtl/ only
@@ -635,6 +638,7 @@ check ulx3s_zx_spectrum/ulx3s/zx.ocdc.json "Instances: 39.*RTL     : 29 module b
 check fpga-disk-controller/lattice/liron.ldf "RTL     : 10 module bodies, 31 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 2 \(23/31 registers resolved\).*Lattice Diamond project imported: 4 source\(s\), 1 constraint file\(s\), top 'top' \(implementation 'fpgatop', device LCMXO2-1200HC-4TG100C\).*built-in models used for vendor primitives: DP8KC, VHI, VLO.*CLK-UNUSED-INTERFACE\]: 8 register\(s\).*DP8KC.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 17 crossing path\(s\), 0 synchronized, 17 unsynchronized"
 check f32c/rtl/proj/lattice/ulx3s/sdram_dv/ulx3s_sdram_dv.ldf "RTL     : 24 module bodies, 350 registers .* 0 latches, .* 1 unsupported construct\(s\).*Clocks  : 5 \(350/350 registers resolved\).*clk_25m  \[constraint\].*period=40ns.*CLKOS3  \[divider\].*\(74.25 MHz\).*Lattice Diamond project imported: 22 source\(s\), 1 constraint file\(s\), top 'top_sdram_dv'.*rom.vhd:146:12: warning\[IR-UNSUPPORTED-INIT\].*built-in models used for vendor primitives: EHXPLLL, ODDRX1F, USRMCLK, VHI, VLO.*Summary : 0 error\(s\), 3 warning\(s\).*CDC     : 15 crossing path\(s\), 3 synchronized, 12 unsynchronized"
 check TangNano-20K-example/nestang/nes.gprj "Instances: 122.*RTL     : 89 module bodies, 638 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 12 \(638/638 registers resolved\).*NES_Tang20k.clk_div.clkdiv_inst.CLKOUT  \[divider\].*= clk_p5 x 5.*Gowin project imported: 35 source\(s\), 1 constraint file\(s\), top not set.*FE-AUTO-TOP\]: no top module given: 'NES_Tang20k' is the top.*built-in models used for vendor primitives: CLKDIV, ELVDS_OBUF, OSER10, rPLL.*Summary : 0 error\(s\).*CDC     : 27 crossing path\(s\), 0 synchronized, 27 unsynchronized"
+check TangNano-9K-example/picotiny/project/picotiny.gprj "RTL     : 45 module bodies, 330 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 3 \(330/330 registers resolved\).*built-in models used for vendor primitives: CLKDIV, ELVDS_OBUF, OSER10, SP, rPLL.*Summary : 0 error\(s\), 1 warning\(s\).*CDC     : 2 crossing path\(s\), 0 synchronized, 2 unsynchronized.*CDC-006"
 # Original Gowin RGB LCD project: no timing file, PLL parameters supply 33 MHz.
 check TangNano-20K-example/rgb_lcd/lcd_800_400/cross_bar/800_480_cross_bar.gprj "RTL     : 4 module bodies, 12 registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 2 \\(12/12 registers resolved\\).*period=30.303ns \\(33 MHz\\).*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 0 crossing path"
 check corundum/fpga/mqnic/ZCU106/fpga_pcie/corundum.ocdc.json "Instances: 532.*RTL     : 192 module bodies, 5848 registers .* 0 latches, .* 3 unsupported construct\(s\).*Clocks  : 9 \(5848/5848 registers resolved\).*pcie_tlp_fifo_raw.v:450:57: warning\[FE-SLANG-ValueMustBePositive\].*FE-BLACKBOX-MODULE.*Summary : 0 error\(s\).*CDC     : 219 crossing path\(s\), 209 synchronized, 10 unsynchronized.*10 unsynchronized path\(s\) covered by a timing exception"

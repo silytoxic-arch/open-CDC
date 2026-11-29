@@ -128,3 +128,39 @@ module OSC #(parameter integer FREQ_DIV = 100, parameter DEVICE = "GW1N-4") (out
     opencdc_async_source u_osc (osc);
     assign OSCOUT = osc;
 endmodule
+
+// Gowin UG285, single-port 16 kbit BSRAM. Only enabled for Gowin projects:
+// the generic name SP must not hide missing user modules in other designs.
+module SP #(parameter READ_MODE = 1'b0, parameter WRITE_MODE = 2'b00,
+            parameter integer BIT_WIDTH = 32, parameter BLK_SEL = 3'b000,
+            parameter RESET_MODE = "SYNC")
+           (output [31:0] DO, input CLK, input OCE, input CE, input RESET,
+            input WRE, input [2:0] BLKSEL, input [13:0] AD, input [31:0] DI);
+    localparam integer SHIFT = $clog2(BIT_WIDTH);
+    reg [BIT_WIDTH-1:0] mem [0:(16384 / BIT_WIDTH)-1];
+    reg [BIT_WIDTH-1:0] q, pipe_q;
+    wire selected = CE && (BLKSEL == BLK_SEL);
+    always @(posedge CLK) if (selected && WRE) mem[AD[13:SHIFT]] <= DI[BIT_WIDTH-1:0];
+    generate if (RESET_MODE == "ASYNC") begin
+        always @(posedge CLK or posedge RESET)
+            if (RESET) q <= 0;
+            else if (selected) begin
+                if (!WRE || WRITE_MODE == 2'b10) q <= mem[AD[13:SHIFT]];
+                else if (WRITE_MODE == 2'b01) q <= DI[BIT_WIDTH-1:0];
+            end
+        always @(posedge CLK or posedge RESET)
+            if (RESET) pipe_q <= 0;
+            else if (OCE) pipe_q <= q;
+    end else begin
+        always @(posedge CLK)
+            if (RESET) q <= 0;
+            else if (selected) begin
+                if (!WRE || WRITE_MODE == 2'b10) q <= mem[AD[13:SHIFT]];
+                else if (WRITE_MODE == 2'b01) q <= DI[BIT_WIDTH-1:0];
+            end
+        always @(posedge CLK)
+            if (RESET) pipe_q <= 0;
+            else if (OCE) pipe_q <= q;
+    end endgenerate
+    assign DO = READ_MODE ? pipe_q : q;
+endmodule

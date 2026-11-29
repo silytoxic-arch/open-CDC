@@ -322,3 +322,38 @@ TEST_CASE("Gowin projects accept the shipped Vlg_Std_2001 spelling", "[engine][g
         CHECK(hasNote(result.value(), "PRJ-GPRJ-CONFIG", "not known") == (std::string(standard) == "unknown_standard"));
     }
 }
+
+TEST_CASE("Gowin SP RAM retains asynchronous data crossings and clocked outputs", "[engine][gowin][primitives]") {
+    test::TempDir dir;
+    const auto source = dir.write("top.v", R"(
+module top(input a, b, input [7:0] d, input [13:0] addr, input rst, wre, output [31:0] q);
+reg [7:0] src;
+always @(posedge b) src <= d;
+SP #(.BIT_WIDTH(8), .READ_MODE(1), .RESET_MODE("ASYNC")) ram (
+.CLK(a), .CE(1'b1), .OCE(1'b1), .RESET(rst), .WRE(wre), .BLKSEL(3'b000), .AD(addr), .DI({24'b0,src}), .DO(q));
+endmodule
+)");
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.sources = {source};
+    cfg.options.gowinPrimitives = true;
+    cfg.constraints = {dir.write("clocks.sdc", "create_clock -name a -period 10 [get_ports a]\n"
+                                            "create_clock -name b -period 15 [get_ports b]\n"
+                                            "set_clock_groups -asynchronous -group a -group b\n")};
+    const auto result = run(cfg);
+    REQUIRE_FALSE(result->hasErrors());
+    REQUIRE(result->cdc);
+    CHECK(count(*result, "FE-UNKNOWN-MODULE") == 0);
+    REQUIRE(result->clocks);
+    CHECK(result->clocks->unresolvedRegisters() == 0);
+    CHECK(std::ranges::any_of(result->cdc->paths, [](const auto& p) {
+        return p.srcName.find("src") != std::string::npos && p.srcClockName == "b" && p.dstClockName == "a";
+    }));
+    // Outside Gowin projects, SP must remain an error rather than a guessed RAM.
+    cfg.options.gowinPrimitives = false;
+    const auto unknown = run(cfg);
+    CHECK(unknown->hasErrors());
+    CHECK(std::ranges::any_of(unknown->diagnostics, [](const Diagnostic& d) {
+        return d.isError() && d.message.find("SP") != std::string::npos;
+    }));
+}
