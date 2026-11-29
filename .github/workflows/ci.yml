@@ -96,6 +96,19 @@ jobs:
       - name: Test
         run: ctest --preset ${{ matrix.preset }}-release --parallel 3 --no-tests=error
 
+      - name: Reproduce NES corpus baseline
+        run: bash tools/ci/nes-repro.sh build/${{ matrix.preset }}/bin/Release build/nes-repro
+
+      - name: Upload NES baseline evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nes-baseline-${{ matrix.os }}
+          path: |
+            build/nes-repro/summary.json
+            build/nes-repro/nes.json
+            build/nes-repro/analysis.log
+
       - name: Upload test diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
