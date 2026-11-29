@@ -442,3 +442,107 @@ endmodule
     REQUIRE(result->cdc);
     CHECK(result->cdc->stats.paths == 0); // outputs from the same PLL are related
 }
+
+TEST_CASE("Gowin DVI TX IPC preserves the connected clocks and rejects a modified wrapper", "[engine][gowin][dvi]") {
+    test::TempDir dir;
+    const std::string ipc = "[General]\nipc_version=4\nfile=dvi_tx\nmodule=display_tx\ntarget_device=gw2ar18c-000\n"
+                            "type=dvi_tx\nversion=1.0\n[Config]\nDISABLE_IO_INSERTION=true\nELVDS=false\nLANG=0\n"
+                            "Synthesis_tool=GowinSynthesis\nTLVDS=true\n";
+    dir.write("dvi_tx.ipc", ipc);
+    const std::string wrapper = R"(
+// fixture for the Gowin DVI TX generated interface
+`pragma protect begin_protected
+opaque
+`pragma protect end_protected
+module display_tx (I_rst_n,I_serial_clk,I_rgb_clk,I_rgb_vs,I_rgb_hs,I_rgb_de,
+                   I_rgb_r,I_rgb_g,I_rgb_b,O_tmds_clk_p,O_tmds_clk_n,O_tmds_data_p,O_tmds_data_n);
+input I_rst_n;
+input I_serial_clk;
+input I_rgb_clk;
+input I_rgb_vs;
+input I_rgb_hs;
+input I_rgb_de;
+input [7:0] I_rgb_r;
+input [7:0] I_rgb_g;
+input [7:0] I_rgb_b;
+output O_tmds_clk_p;
+output O_tmds_clk_n;
+output [2:0] O_tmds_data_p;
+output [2:0] O_tmds_data_n;
+wire VCC;
+wire GND;
+\~rgb2dvi.display_tx rgb2dvi_inst (
+    .I_rgb_clk(I_rgb_clk), .I_serial_clk(I_serial_clk), .I_rst_n(I_rst_n), .I_rgb_de(I_rgb_de),
+    .I_rgb_vs(I_rgb_vs), .I_rgb_hs(I_rgb_hs), .I_rgb_r(I_rgb_r[7:0]), .I_rgb_g(I_rgb_g[7:0]),
+    .I_rgb_b(I_rgb_b[7:0]), .O_tmds_clk_p(O_tmds_clk_p), .O_tmds_clk_n(O_tmds_clk_n),
+    .O_tmds_data_p(O_tmds_data_p[2:0]), .O_tmds_data_n(O_tmds_data_n[2:0]));
+VCC VCC_cZ (.V(VCC));
+GND GND_cZ (.G(GND));
+GSR GSR (.GSRI(VCC));
+endmodule /* fixture */
+)";
+    dir.write("dvi_tx.v", wrapper);
+    dir.write("top.v", R"(
+module top(input pix, fast, input [7:0] r,g,b, input vs,hs,de, output reg [2:0] q);
+wire clk_p, clk_n;
+wire [2:0] data_p, data_n;
+display_tx dvi(1'b1, fast, pix, vs, hs, de, r, g, b, clk_p, clk_n, data_p, data_n);
+always @(posedge clk_p) q <= data_p;
+endmodule
+)");
+    dir.write("clocks.sdc", "create_clock -name pix -period 10 [get_ports pix]\n"
+                                             "create_clock -name fast -period 2 [get_ports fast]\n");
+    const auto project = dir.write("video.gprj", gprj(
+        "<File path=\"top.v\" type=\"file.verilog\" enable=\"1\"/>\n"
+        "<File path=\"dvi_tx.v\" type=\"file.verilog\" enable=\"1\"/>\n"
+        "<File path=\"clocks.sdc\" type=\"file.sdc\" enable=\"1\"/>\n"));
+    auto cfg = loadProjectFile(project);
+    REQUIRE(cfg);
+    cfg.value().top = "top";
+
+    const auto independent = run(cfg.value());
+    REQUIRE_FALSE(independent->hasErrors());
+    CHECK(count(*independent, "FE-GOWIN-IP-MODEL") == 1);
+    REQUIRE(independent->clocks);
+    CHECK(independent->clocks->unresolvedRegisters() == 0);
+    CHECK(independent->clocks->clocks.size() == 2);
+    REQUIRE(independent->cdc);
+    CHECK(independent->cdc->stats.unknownRelation > 0);
+    for (const std::string_view channel : {"r", "g", "b", "vs", "hs", "de"})
+        CHECK(std::ranges::any_of(independent->cdc->paths, [&](const auto& path) {
+            return path.srcName == "top.dvi.pixel_" + std::string(channel) &&
+                   path.srcClockName == "pix" && path.dstClockName == "fast";
+        }));
+    CHECK(std::ranges::any_of(independent->cdc->paths, [](const auto& path) {
+        return path.dstName == "top.q" && path.srcClockName == "fast" && path.dstClockName == "pix";
+    }));
+
+    dir.write("clocks.sdc", "create_clock -name fast -period 2 [get_ports fast]\n"
+                            "create_generated_clock -name pix -source [get_ports fast] -divide_by 5 [get_ports pix]\n");
+    const auto related = run(cfg.value());
+    REQUIRE_FALSE(related->hasErrors());
+    REQUIRE(related->cdc);
+    CHECK(related->cdc->stats.paths == 0);
+
+    dir.write("dvi_tx.v", wrapper + "module another; endmodule\n");
+    const auto modified = run(cfg.value());
+    CHECK(modified->hasErrors());
+    CHECK(count(*modified, "FE-GOWIN-IP") == 1);
+    CHECK(count(*modified, "FE-GOWIN-IP-MODEL") == 0);
+
+    dir.write("dvi_tx.v", wrapper);
+    dir.write("dvi_tx.ipc", ipc + "extra_mode=true\n");
+    const auto unsupported = run(cfg.value());
+    CHECK(unsupported->hasErrors());
+    CHECK(count(*unsupported, "FE-GOWIN-IP") == 1);
+    CHECK(count(*unsupported, "FE-GOWIN-IP-MODEL") == 0);
+
+    // A readable implementation with the same sidecar still takes precedence.
+    dir.write("dvi_tx.ipc", ipc);
+    dir.write("dvi_tx.v", "module display_tx(input rst,fast,pix,vs,hs,de, input [7:0] r,g,b, "
+                          "output cp,cn, output [2:0] dp,dn); assign cp = pix; assign cn = ~pix; "
+                          "assign dp = r[2:0]; assign dn = ~dp; endmodule\n");
+    const auto readable = run(cfg.value());
+    CHECK_FALSE(readable->hasErrors());
+    CHECK(count(*readable, "FE-GOWIN-IP-MODEL") == 0);
+}
