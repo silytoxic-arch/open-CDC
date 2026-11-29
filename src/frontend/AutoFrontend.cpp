@@ -935,16 +935,25 @@ public:
         // Vivado IP configurations (.xci) are replaced by generated models
         FrontendInput input = original;
         if (input.gowinPrimitives) {
+            static const std::regex gowinType(R"((^|\n)type=(fifo|dvi_tx)\r?(\n|$))");
+            static const std::regex protectedSource(R"((^|\n)[ \t]*`pragma protect begin_protected)");
             for (auto& file : input.sourceFiles) {
-                if (file.extension() != ".v") continue;
+                if (file.extension() != ".v")
+                    continue;
                 auto ipc = file;
                 ipc.replace_extension(".ipc");
                 const auto config = readSourceText(ipc);
-                if (!config || !std::regex_search(config->utf8, std::regex(R"((^|\n)type=fifo\r?(\n|$))"))) continue;
+                std::smatch type;
+                if (!config || !std::regex_search(config->utf8, type, gowinType))
+                    continue;
                 const auto source = readSourceText(file);
-                if (!source || !std::regex_search(source->utf8, std::regex(R"((^|\n)[ \t]*`pragma protect begin_protected)"))) continue;
-                auto model = modelFromGowinFifoText(config->utf8);
-                if (!model || model.value().module != file.stem().string()) {
+                if (!source || !std::regex_search(source->utf8, protectedSource))
+                    continue;
+                const bool fifo = type[2] == "fifo";
+                const auto stem = toUtf8(file.stem());
+                auto model = fifo ? modelFromGowinFifoText(config->utf8)
+                                  : modelFromGowinDviTx(config->utf8, stem, source->utf8);
+                if (!model || (fifo && model.value().module != stem)) {
                     auto d = model ? Diagnostic{"FE-GOWIN-IP", Severity::Error, "Gowin FIFO module does not match its source filename", {}, {}}
                                    : std::move(model).error();
                     d.location.file = toUtf8(ipc);
@@ -952,16 +961,18 @@ public:
                     continue;
                 }
                 const auto& m = model.value();
-                const auto path = primitiveDir() / (m.module + "_gowin_fifo_" +
+                const auto path = primitiveDir() / (m.module + "_gowin_" +
                     std::to_string(std::hash<std::string>{}(m.verilog)) + ".v");
                 writeIfChanged(path, m.verilog);
-                sink.report({"FE-GOWIN-IP-MODEL", Severity::Info, "Gowin FIFO modelled from configuration: " + m.summary,
+                const std::string displayName = fifo ? "Gowin FIFO" : m.ip;
+                sink.report({"FE-GOWIN-IP-MODEL", Severity::Info, displayName + " modelled from configuration: " + m.summary,
                              {toUtf8(ipc), 0, 0}, m.notes});
                 file = path;
             }
         }
         if (std::ranges::any_of(input.sourceFiles,
                                 [](const auto& f) { return isXciFile(f) || isBlockDesignFile(f); })) {
+            const auto configuredSources = std::move(input.sourceFiles);
             input.sourceFiles.clear();
             input.sourceLibraries.clear();
             XciContext context;
@@ -975,8 +986,8 @@ public:
             // sources in order; an IP from a repository adds its own files
             // (which may contain further .xci) right after its configuration
             std::vector<std::pair<std::filesystem::path, std::string>> queue;
-            for (std::size_t i = 0; i < original.sourceFiles.size(); ++i)
-                queue.emplace_back(original.sourceFiles[i],
+            for (std::size_t i = 0; i < configuredSources.size(); ++i)
+                queue.emplace_back(configuredSources[i],
                                    i < original.sourceLibraries.size() ? original.sourceLibraries[i] : std::string());
             std::set<std::string> seen;
             for (std::size_t q = 0; q < queue.size(); ++q) {

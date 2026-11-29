@@ -45,12 +45,15 @@ struct XciModel {
     bool interfaceOnly = false;
 };
 
-/// A port of an IP instance.
 /// Strictly supported Gowin FIFO 3.0 IPC configurations (independent clocks,
 /// equal widths, standard read, no optional status ports). Unsupported options
 /// return an error so the original encrypted HDL remains visibly unresolved.
 [[nodiscard]] Result<XciModel> modelFromGowinFifoText(std::string_view text);
 
+/// CDC interface model for the supported Gowin DVI TX IPC and public wrapper.
+[[nodiscard]] Result<XciModel> modelFromGowinDviTx(std::string_view text, const std::string& stem, const std::string& hdl);
+
+/// A port of an IP instance.
 struct XciPort {
     std::string name;
     bool output = false;

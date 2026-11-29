@@ -158,6 +158,12 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 
 `DFF`, `DFFE` and the other Gowin flip-flop cells are not modelled; Gowin `IDDR`/`ODDR` are not modelled either: the names are the Xilinx cells.
 
+### Gowin DVI TX IP
+
+For the supported Gowin DVI TX 1.0 configuration, OpenCDC uses the adjacent IPC and checks the standalone protected Verilog wrapper against its public interface and wiring. The supported configuration has separate RGB and serial clock inputs, RGB888, and TLVDS output with I/O insertion disabled. A modified wrapper or unrecognized option is reported. Readable HDL takes precedence.
+
+The CDC model captures RGB and video control signals in the connected pixel clock domain and represents TMDS data launch in the connected serial clock domain. The differential clock output follows the pixel clock. A 5:1 frequency ratio alone does not establish synchrony. The model covers the explicit active-low reset input. TMDS encoding, DDR edge timing, and device global reset behavior are outside its scope. See the [Gowin IPUG938 manual](https://www.gowinsemi.com/upload/database_doc/2720/document/69cab0e35c660.pdf) and [stage 95](progress/stage-95.md).
+
 ## Microchip and Cologne Chip
 
 | Primitive | Model |

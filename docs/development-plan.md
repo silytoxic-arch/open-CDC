@@ -82,3 +82,8 @@ ctest --test-dir build/macos-cli --parallel 8 --output-on-failure --no-tests=err
 - P3 发现并缩减接手前的 NES 跨平台漏报，新增显式多驱动依赖规范化。本机 706 项核心、719 项 GUI/部署、58 项 SV、49 项 VHDL 全部通过，最终规模复核及 macOS 包已完成。Linux/macOS 各 706 项与 NES 逐路径一致性门禁通过；Windows 两种配置及安装包的最终记录见 PR 检查。
 
 最终证据和剩余门禁见 [验收清单](release-checklist.md)，修复原理见 [阶段 94](progress/stage-94.md)。后续优先根据真实工程的诊断选择下一个厂商/IP 接口；Arria 10 RX、更复杂 Gowin FIFO 模式和完整 nEXO 板级输入仍需独立需求、可取得的配置与回归，不属于本轮完成声明。
+
+
+## 阶段 95
+
+选择了上一轮因受保护 DVI TX IP 而无法完成分析的 Tang Nano 20K HDMI 工程。0.95.0 按公开接口和原始 IPC 建模，保留原始 SDC 的时钟关系与上游诊断。新增固定提交的 HDMI 语料检查和独立时钟反例。对应证据见 [阶段 95](progress/stage-95.md)。后续仍按可取得的工程和配置分别评估 Arria 10 RX、Gowin FIFO 的其他模式以及 nEXO 整板缺失 IP。
