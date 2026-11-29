@@ -163,7 +163,8 @@ PrimitiveLibrary::PrimitiveLibrary() {
 }
 
 bool PrimitiveLibrary::gowinOnly(const std::string& name) const {
-    return std::ranges::any_of(models_, [&](const Model& m) { return m.gowin && m.name == name; });
+    return std::ranges::any_of(models_, [&](const Model& m) { return m.gowin && m.name == name; }) &&
+           !std::ranges::any_of(models_, [&](const Model& m) { return !m.gowin && m.name == name; });
 }
 
 std::optional<std::string> PrimitiveLibrary::find(const std::string& name) const {
@@ -262,7 +263,7 @@ std::string PrimitiveLibrary::generatorModel(const std::string& name, const std:
     return t;
 }
 
-std::string PrimitiveLibrary::verilogModel(const std::string& name) const {
+std::string PrimitiveLibrary::verilogModel(const std::string& name, bool gowin) const {
     if (isClockGenerator(name))
         return generatorModel(name, {});
     std::string out;
@@ -274,8 +275,11 @@ std::string PrimitiveLibrary::verilogModel(const std::string& name) const {
         if (std::ranges::find(done, n) != done.end())
             continue;
         done.push_back(n);
+        const bool hasGowin = std::ranges::any_of(models_, [&](const Model& m) { return m.name == n && m.gowin; });
+        const bool hasGeneral = std::ranges::any_of(models_, [&](const Model& m) { return m.name == n && !m.gowin; });
+        const bool selectGowin = hasGowin && (gowin || !hasGeneral);
         for (const auto& m : models_)
-            if (m.name == n) {
+            if (m.name == n && m.gowin == selectGowin) {
                 out += m.text;
                 for (const auto& d : m.deps)
                     work.push_back(d);

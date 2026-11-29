@@ -403,3 +403,42 @@ endmodule
     result = run(cfg);
     CHECK(result->hasErrors());
 }
+
+TEST_CASE("Gowin and Microchip PLL models remain distinct", "[engine][gowin][primitives]") {
+    const auto& library = frontend::PrimitiveLibrary::instance();
+    const auto gowin = library.verilogModel("PLL", true);
+    const auto microchip = library.verilogModel("PLL", false);
+    CHECK(gowin.find("parameter integer MDIV_SEL") != std::string::npos);
+    CHECK(gowin.find("VCOFREQUENCY") == std::string::npos);
+    CHECK(microchip.find("VCOFREQUENCY") != std::string::npos);
+    CHECK(microchip.find("MDIV_SEL") == std::string::npos);
+    CHECK_FALSE(library.gowinOnly("PLL")); // both vendors own this name
+    test::TempDir dir;
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.options.gowinPrimitives = true;
+    cfg.sources = {dir.write("top.v", R"(
+module top(input clk, input d, output reg a,b);
+wire p0,p1;
+PLL #(.FCLKIN("50"), .IDIV_SEL(1), .FBDIV_SEL(1), .MDIV_SEL(18),
+      .ODIV0_SEL(100), .ODIV1_SEL(50), .CLKOUT1_EN("TRUE")) u (
+.CLKIN(clk), .CLKOUT0(p0), .CLKOUT1(p1));
+always @(posedge p0) a <= d;
+always @(posedge p1) b <= a;
+endmodule
+)")};
+    const auto result = run(cfg);
+    REQUIRE_FALSE(result->hasErrors());
+    REQUIRE(result->clocks);
+    CHECK(result->clocks->unresolvedRegisters() == 0);
+    bool found9 = false, found18 = false;
+    for (const auto& clock : result->clocks->clocks) {
+        if (!clock.periodNs) continue;
+        if (clock.name.ends_with("CLKOUT0")) { CHECK(*clock.periodNs > 111.11); CHECK(*clock.periodNs < 111.12); found9 = true; }
+        if (clock.name.ends_with("CLKOUT1")) { CHECK(*clock.periodNs > 55.55); CHECK(*clock.periodNs < 55.56); found18 = true; }
+    }
+    CHECK(found9);
+    CHECK(found18);
+    REQUIRE(result->cdc);
+    CHECK(result->cdc->stats.paths == 0); // outputs from the same PLL are related
+}

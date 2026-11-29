@@ -746,7 +746,7 @@ private:
     /// design uses in another case declared as aliases of the model's
     /// parameters: `parameter WIDTH = 1, parameter width = WIDTH`.
     std::string modelText(const PrimitiveLibrary& prims, const std::string& m) {
-        std::string text = prims.isClockGenerator(m) ? prims.generatorModel(m, generatorParams_[m]) : prims.verilogModel(m);
+        std::string text = prims.isClockGenerator(m) ? prims.generatorModel(m, generatorParams_[m]) : prims.verilogModel(m, input_.gowinPrimitives);
         const auto it = paramAliases_.find(m);
         if (it == paramAliases_.end())
             return text;
