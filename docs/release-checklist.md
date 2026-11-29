@@ -1,20 +1,21 @@
-# 本轮开发的最终验收清单
+# 0.94.0 开发交付验收记录
 
-候选范围：开发计划 P0–P3（跨平台开发基线、Gowin 视频工程、Intel RX 接口、发布验证）。当前尚未完成验收；下面的“已取得证据”不代表所有提交和所有平台均已通过。
+范围：接手开发计划 P0–P3，以及语料回归暴露的多驱动漏报修复。下表区分本机实测和远端检查；合并以 [PR #1 全部检查通过](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 为门禁，不能用单一平台结果替代。包作为验证/交付产物，不代表已发布 GitHub Release。
 
-| 要求 | 已取得证据 | 剩余门禁 |
-|---|---|---|
-| P0：PR 可自动检查，核心/CLI 不依赖 Qt | CMake 架构检查；[上一轮 CI](https://github.com/silytoxic-arch/open-CDC/actions/runs/46263878467) Windows Debug/Release、Linux/macOS 全成功 | 最终提交重新通过全部 CI |
-| P1：新的真实 Gowin 视频输入，保留原始约束与诊断 | OV5640 原始 `.gprj`，84/84 寄存器建域，0 错误/告警；固定提交的 RGB LCD/PicoTiny/OV5640 摘要检查通过 | 最终完整 SV/VHDL 语料通过；NES 跨平台差异必须定位，不能修改期望掩盖 |
-| P2：RX 恢复时钟独立，数据按实际 core clock 建域 | 原始 nEXO RX 封装，4 个独立恢复域；AV/CV、多通道、等周期显式异步、改接 core clock、禁用接口、非标准模式正反例 | 最终跨平台 RX 单元与集成检查通过 |
-| 完整核心回归 | 本机 Debug 706/706 通过，包含最后补充的非标准 PCS 诊断检查 | 最终 CI 通过，并解释语料差异 |
-| macOS GUI/部署/归档 | Release、Qt 6.8.3、最低系统 14.0，715/715 通过；DMG/TGZ 生成；解包后的 Cocoa GUI 烟测通过 | 版本更新后重新生成最终产物，核对版本与最终源码一致 |
-| Windows GUI/安装包 | 上一轮两种配置的完整 CTest 及安装部署烟测通过 | 最终 Release 的 ZIP/NSIS 构建通过；PR 的包仅作为 CI 产物，不发布 GitHub Release |
-| 规模基准 | 100k：0.60 s/351 MB；1m：20.37 s/2447 MB，统计符合既有设计；环境和限制见 benchmarks | 如分析器核心后续改变影响基准，按实际影响重测 |
-| 文档与版本 | stage-92/93 记录输入、错误、修复及限制；开发计划、原语与性能文档已更新 | 最终版本号、README 能力状态、阶段报告和包内版本一致 |
-| 合并与交付 | [PR #1](https://github.com/silytoxic-arch/open-CDC/pull/1) 保留完整可审查变更 | 所有门禁通过后合并；提供可用产物与验证结果；不把开发包视为正式发布 |
+| 要求 | 验证记录与入口 |
+|---|---|
+| P0：PR 自动检查，核心/CLI 无 Qt | macOS 编译与 filelist 自移动修复；Windows Debug/Release、Linux/macOS Release、架构依赖检查均已接入 PR |
+| P1：新的真实 Gowin 视频输入，保留原始约束 | OV5640 原始 `.gprj`：84/84 寄存器、0 错误/告警，7 条路径；RGB LCD/PicoTiny/OV5640 固定输入摘要进入语料脚本 |
+| P2：RX 恢复时钟独立，实际 core clock 建域 | AV/CV 正反例与原始 nEXO RX 封装集成：4 个独立恢复域跨域路径；Linux/macOS CI 集成通过；完整 nEXO 顶层不计为已通过 |
+| 完整核心与真实语料 | 本机核心 706/706；SV 58 项、VHDL/混合语言 49 项脚本均退出 0；含原有预期诊断，不宣称每个上游输入都无错误 |
+| NES 跨平台一致性 | 旧版 Linux 556/macOS 572，根因是显式多驱动总线任取一个驱动；修复后两边各 680，逐路径语义与统计一致，候选 CI [46268039598](https://github.com/silytoxic-arch/open-CDC/actions/runs/46268039598) 对照门禁通过 |
+| macOS GUI/部署/归档 | 0.94.0，Release、Qt 6.8.3、最低系统 14.0、warnings as errors，719/719；DMG/TGZ 生成、TGZ 解包 GUI/源码跳转、JSON/HTML/CSV 导出、DMG 完整性检查通过 |
+| Windows GUI/安装包 | 最终 Windows Debug/Release 测试、安装部署烟测与 Release ZIP/NSIS 构建由 [PR CI](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 验证，包保留为对应运行的 `OpenCDC-windows-x64` artifact |
+| 规模基准 | 最终核心 100k：0.60 s/334.74 MB；1m：19.53 s/2490.81 MB，统计不变；环境、单位和单次测量限制见 [benchmarks](benchmarks.md) |
+| 文档与版本 | CMake 与 README 为 0.94.0；阶段 92–94、原语模型、开发计划与性能文档记录能力和限制；打包时核对 CLI 版本 |
+| 合并与交付 | 所有 PR 检查通过后合并；本机 macOS 包和 Windows CI 包可供下载，不额外创建 GitHub Release |
 
-当前正在修复的跨平台问题：相同 NES 源码，Linux 556 条路径、macOS 572 条，已同步均 58 条。`compare-nes.py` 将比较原始 CI JSON 的路径语义及统计。问题存在于接手前版本；这不免除本轮定位与修复要求。
+MSVC 首次候选在新增测试常量的 signed/unsigned 比较上触发 `/WX`，已改为无符号常量；分析器实现未变。首轮失败保留在 Actions 历史，不将它算作测试通过。
 
 主要复现入口：
 
@@ -26,4 +27,4 @@
 - `python3 tools/ci/compare-nes.py <Linux nes.json> <macOS nes.json>`
 - `cpack --config <build>/CPackConfig.cmake -C Release -B <output-dir>`
 
-多驱动修复与验收证据更新见 `docs/progress/stage-94.md`。本机修复后 NES 为 680 条，最终仍须 Linux/macOS 逐路径门禁通过。
+模型边界和逐路径变化依据见 [阶段 94](progress/stage-94.md)。后续 Arria 10、复杂 FIFO 模式和新板级输入需要独立回归，不属于本轮已完成能力。

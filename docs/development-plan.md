@@ -2,7 +2,7 @@
 
 更新日期：2026-11-29。接手基线：`a493905`，版本 **0.91.0**。
 
-## 当前判断
+## 接手时的判断
 
 工具已具备完整的分析链路：工程导入 → Verilog/SystemVerilog（slang）与自研 VHDL 前端 → 共用 IR → 时钟关系 → CDC 路径及同步结构识别 → CDC-001～010 → waiver 与 JSON/HTML/CSV/GUI 报告。后续以真实工程暴露的缺口为依据增量修改，沿用现有架构。
 
@@ -51,7 +51,7 @@ bash tools/ci/sv-corpus.sh build/linux-gcc-ci/bin/Release build/corpus-sv
 bash tools/ci/vhdl-corpus.sh build/linux-gcc-ci/bin/Release build/corpus-vhdl
 ```
 
-多配置构建的可执行文件目录按实际配置使用 `bin/Release` 或 `bin/Debug`。Windows 继续使用 `windows-msvc-ci-debug` / `windows-msvc-ci-release`。本次没有变更分析器版本；阶段 92 功能交付时再更新版本。
+多配置构建的可执行文件目录按实际配置使用 `bin/Release` 或 `bin/Debug`。Windows 继续使用 `windows-msvc-ci-debug` / `windows-msvc-ci-release`。接手基线提交没有变更分析器版本；后续候选已更新为 0.94.0，阶段 92–94 与最终验收见下文。
 
 ## 本次接手的验证记录
 
@@ -70,3 +70,15 @@ ctest --test-dir build/macos-cli --parallel 8 --output-on-failure --no-tests=err
 ```
 
 本次尚未重跑两组联网真实语料、完整 GUI、Linux/Windows 新改动或大规模性能基准；新增 GitHub CI 的结果以 PR 检查为准。阶段 92 的新视频工程验证仍待实施。
+
+
+## 本轮实现与验收进展
+
+交付版本 **0.94.0**（阶段 92–94），开发 PR #1；合并前以 PR 全部检查通过为门禁。
+
+- P0 已修复 macOS 编译与 filelist 自移动；PR 自动执行 Windows Debug/Release、Linux/macOS Release，以及原始 NES 的双平台逐路径比较。
+- P1 已用原始 OV5640 `.gprj` 补齐新的真实 Gowin 摄像头语料；RGB LCD、PicoTiny 一并回归，保留上游约束。增加受限 SP RAM、FIFO IPC 和静态 GW5 PLL 建模。
+- P2 已实现 AV/CV Standard PCS RX 的独立恢复时钟和实际 core clock 建域；原始 nEXO 封装的集成脚本可复现。串行/CDR 及完整 nEXO 顶层不在已验证能力内。
+- P3 发现并缩减接手前的 NES 跨平台漏报，新增显式多驱动依赖规范化。本机 706 项核心、719 项 GUI/部署、58 项 SV、49 项 VHDL 全部通过，最终规模复核及 macOS 包已完成。Linux/macOS 各 706 项与 NES 逐路径一致性门禁通过；Windows 两种配置及安装包的最终记录见 PR 检查。
+
+最终证据和剩余门禁见 [验收清单](release-checklist.md)，修复原理见 [阶段 94](progress/stage-94.md)。后续优先根据真实工程的诊断选择下一个厂商/IP 接口；Arria 10 RX、更复杂 Gowin FIFO 模式和完整 nEXO 板级输入仍需独立需求、可取得的配置与回归，不属于本轮完成声明。

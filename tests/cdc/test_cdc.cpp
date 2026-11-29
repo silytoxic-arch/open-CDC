@@ -1204,7 +1204,7 @@ endmodule
     REQUIRE(bit1.size() == 2);
     for (const auto& e : bit1) {
         CHECK((e.node == a || e.node == bb));
-        CHECK(e.lo == (e.node == a ? 1 : 0));
+        CHECK(e.lo == (e.node == a ? 1u : 0u));
         CHECK(e.hi == e.lo);
     }
     const auto bit2 = sg.entries(q[2], scratch);
