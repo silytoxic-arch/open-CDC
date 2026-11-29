@@ -307,3 +307,18 @@ TEST_CASE("Gowin project: the internal oscillator OSC", "[engine][gowin]") {
     REQUIRE(r->cdc);
     CHECK(r->cdc->stats.unsynchronized == 1);
 }
+
+TEST_CASE("Gowin projects accept the shipped Vlg_Std_2001 spelling", "[engine][gowin]") {
+    test::TempDir dir;
+    const auto file = dir.write("video.gprj", gprj("        <File path=\"top.v\" type=\"file.verilog\" enable=\"1\"/>\n"));
+    dir.write("top.v", "module top(input clk, output reg q); always @(posedge clk) q <= ~q; endmodule\n");
+    for (const auto* standard : {"Vlg_Std_2001", "Vlg_Std_V2001", "unknown_standard"}) {
+        INFO(standard);
+        dir.write("impl/project_process_config.json", std::string("{\"Verilog_Standard\":\"") + standard + "\"}");
+        const auto result = projectFromGprjFile(file);
+        REQUIRE(result.ok());
+        CHECK(result.value().language == frontend::LanguageStd::Verilog2001);
+        CHECK_FALSE(result.value().verilogFilesSystemVerilog);
+        CHECK(hasNote(result.value(), "PRJ-GPRJ-CONFIG", "not known") == (std::string(standard) == "unknown_standard"));
+    }
+}

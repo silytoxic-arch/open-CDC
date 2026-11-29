@@ -148,7 +148,7 @@ private:
                 cfg.language = frontend::LanguageStd::SystemVerilog2017;
                 cfg.verilogFilesSystemVerilog = true;
             }
-            else if (v == "Vlg_Std_V2001" || v == "Vlg_Std_V1995")
+            else if (v == "Vlg_Std_V2001" || v == "Vlg_Std_V1995" || v == "Vlg_Std_2001")
                 cfg.language = frontend::LanguageStd::Verilog2001;
             else
                 note("PRJ-GPRJ-CONFIG", Severity::Info, "Verilog standard '" + v + "' not known: Verilog-2001 is used",
