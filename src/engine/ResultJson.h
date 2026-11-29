@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine/Acceptance.h"
 #include "engine/AnalysisSession.h"
 
 #include <iosfwd>
@@ -15,6 +16,7 @@ inline constexpr int kResultFormatVersion = 2; ///< 2: stage-5 CDC fields (struc
 
 /// Same text as toJson(), streamed: the register and path lists are written
 /// element by element, so memory does not grow with the output size.
-void writeJson(const AnalysisResult& result, std::ostream& os, int indent = 2);
+void writeJson(const AnalysisResult& result, std::ostream& os, int indent = 2,
+               const AcceptanceResult* acceptance = nullptr);
 
 } // namespace opencdc::engine

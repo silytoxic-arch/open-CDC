@@ -422,7 +422,7 @@ void writeCdc(JsonWriter& w, int level, const cdc::CdcResult& c) {
 
 } // namespace
 
-void writeJson(const AnalysisResult& r, std::ostream& os, int indent) {
+void writeJson(const AnalysisResult& r, std::ostream& os, int indent, const AcceptanceResult* acceptance) {
     // Small members are built as one DOM; the large lists (registers, CDC
     // paths) are streamed element by element, so memory stays bounded.
     // Keys are written in sorted order, as nlohmann::json would.
@@ -486,6 +486,15 @@ void writeJson(const AnalysisResult& r, std::ostream& os, int indent) {
     small["summary"]["pathsPotentialRisk"] = r.pathsWithStatus(cdc::AnalysisStatus::PotentialRisk);
     small["summary"]["pathsNeedReview"] = r.pathsWithStatus(cdc::AnalysisStatus::NeedsReview);
     small["summary"]["waivedHits"] = r.waivedHits();
+
+    if (acceptance) {
+        json blockers = json::array();
+        for (const auto& finding : acceptance->blockers)
+            blockers.push_back({{"code", finding.code}, {"count", finding.count}, {"message", finding.message}});
+        small["acceptance"] = {{"policyVersion", AcceptanceResult::policyVersion},
+                               {"passed", acceptance->passed()},
+                               {"blockers", std::move(blockers)}};
+    }
 
     JsonWriter w(os, indent);
     auto member = [&](const char* key) { return [&w, &small, key](int l) { w.value(l, small.at(key)); }; };
