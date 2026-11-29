@@ -2,7 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
-#include <charconv>
+#include <cmath>
+#include <locale>
 #include <optional>
 #include <regex>
 #include <sstream>
@@ -23,15 +24,22 @@ bool endsWith(std::string_view name, std::string_view ext) {
 }
 
 std::optional<double> number(std::string_view s) {
+    // Floating-point from_chars is unavailable in some supported Apple libc++
+    // versions. Keep parsing locale-independent and consume the whole token.
+    if (s.empty() || s.front() == '+')
+        return std::nullopt;
+    std::istringstream input{std::string(s)};
+    input.imbue(std::locale::classic());
     double v = 0;
-    const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (ec != std::errc{} || p != s.data() + s.size())
+    input >> std::noskipws >> v;
+    if (input.fail() || !input.eof() || !std::isfinite(v))
         return std::nullopt;
     return v;
 }
 
 std::string text(double v) {
     std::ostringstream o;
+    o.imbue(std::locale::classic());
     o.precision(12);
     o << v;
     return o.str();

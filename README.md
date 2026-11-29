@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/silytoxic-arch/open-CDC/actions/workflows/ci.yml/badge.svg)](https://github.com/silytoxic-arch/open-CDC/actions/workflows/ci.yml)
 
-FPGA clock-domain-crossing (CDC) static analysis tool for Verilog, VHDL and mixed designs. Current status is **stage 60, Quartus projects (`.qpf`/`.qsf`) analyzed directly or imported, Quartus' leniencies, Cyclone V HPS**.
+FPGA clock-domain-crossing (CDC) static analysis tool for Verilog, VHDL and mixed designs. Current version is **0.91.0 (stage 91)**, including Arria V / Cyclone V transceiver TX models, bounded `while` loop lowering and constant-shift wiring. See the [stage 91 report](docs/progress/stage-91.md) for validation and limitations, and the [development plan](docs/development-plan.md) for the next milestones.
 
 The architecture is described in [docs/architecture.md](docs/architecture.md).
 
-## What works today (stages 1–60)
+## What works today (stages 1–91)
 
 | Feature | Status |
 |---|---|
@@ -63,7 +63,7 @@ The architecture is described in [docs/architecture.md](docs/architecture.md).
 | Crossings summarized by clock pair (paths, synchronized, violations, risk, review) in the CLI, the GUI run report, the HTML report and the JSON result (`clockPairs`) | ✅ |
 | Reports: self-contained HTML (summary, stages, clocks, rules, every path with its schematic, structures, waivers with their state (active, expiring, unused, expired), diagnostics, unanalyzed constructs), CSV (paths, rule hits, waivers with their state, output crossings), JSON (streamed) — from the CLI and the GUI | ✅ |
 | Scale: 10⁶ registers analyzed in ~19 s / 2.6 GB on 2 vCPUs; GUI tables are model/view ([docs/benchmarks.md](docs/benchmarks.md)) | ✅ |
-| Install rules and packages: Windows ZIP + NSIS installer with the Qt and MSVC runtimes bundled, Linux TGZ/DEB; built and tested by CI on Windows (MSVC `/W4 /WX`) and Linux (GCC, Clang, sanitizers) | ✅ |
+| Install rules and packages: Windows ZIP + NSIS installer with the Qt and MSVC runtimes bundled, Linux TGZ/DEB; CI checks Windows GUI/CLI (MSVC `/W4 /WX`) and Linux/macOS CLI and core tests (warnings as errors); Clang and sanitizer presets are also available for local validation | ✅ |
 
 Constructs that can't be modelled are listed as `IR-UNSUPPORTED-*` diagnostics and in the report's "not analyzed" table. They are never silently dropped.
 
@@ -87,7 +87,7 @@ With the Xcode command line tools (`xcode-select --install`) and [Homebrew](http
 bash tools/macos/build-macos.sh            # add --quick to skip the corpora
 ```
 
-The logs go to `build-logs/` (`macos-summary.txt` is the short version), the packages to `dist/`: `OpenCDC-<version>-macos-<arch>.dmg` with `OpenCDC.app` (Qt deployed into the bundle by macdeployqt), the CLI `bin/opencdc` and `share/opencdc/` (docs, examples), and the same as a `.tar.gz`. By hand: `cmake --preset macos -DCMAKE_PREFIX_PATH=$(brew --prefix qt)`, then `cmake --build build/macos --config Release` and `ctest --test-dir build/macos -C Release`.
+The logs go to `build-logs/` (`macos-summary.txt` is the short version), the packages to `dist/`: `OpenCDC-<version>-macos-<arch>.dmg` with `OpenCDC.app` (Qt deployed into the bundle by macdeployqt), the CLI `bin/opencdc` and `share/opencdc/` (docs, examples), and the same as a `.tar.gz`. By hand: `cmake --preset macos -DCMAKE_PREFIX_PATH=$(brew --prefix qt)`, then `cmake --build --preset macos-release` and `ctest --preset macos-release`. Add `-DOPENCDC_BUILD_GUI=OFF` at configure time for CLI/core development without Qt.
 
 ### Windows x64 / Visual Studio 2022
 

@@ -1,0 +1,72 @@
+# OpenCDC 后续开发计划
+
+更新日期：2026-11-29。接手基线：`a493905`，版本 **0.91.0**。
+
+## 当前判断
+
+工具已具备完整的分析链路：工程导入 → Verilog/SystemVerilog（slang）与自研 VHDL 前端 → 共用 IR → 时钟关系 → CDC 路径及同步结构识别 → CDC-001～010 → waiver 与 JSON/HTML/CSV/GUI 报告。后续以真实工程暴露的缺口为依据增量修改，沿用现有架构。
+
+证据与边界：
+
+- [阶段 91](progress/stage-91.md)记录了 707 个测试、55 项 SV 和 49 项 VHDL 语料；这些是该阶段的历史结果，不代表此次接手已重新运行全部语料。
+- 接手时 main 的[最近一次 Windows CI](https://github.com/silytoxic-arch/open-CDC/actions/runs/42930958823)成功；仓库没有开放的 Issue/PR。
+- README 的状态停留在阶段 60，与 CMake 版本及进度报告不一致；原 CI 仅在 main 推送或手动触发时测试 Windows。
+- Intel Native PHY 模型目前只覆盖 TX 并行侧；RX 恢复时钟、RX 数据路径及 Arria 10 等型号尚未建模。不能把 TX 模型直接当作 RX 支持。
+- 百万寄存器性能数据来自 0.7.0，升级前端、IR 和识别逻辑之后需要重新测量，不能当作当前版本性能保证。
+
+## 优先级与验收
+
+| 顺序 | 工作 | 交付与验收 |
+|---|---|---|
+| P0 开发基线（本次启动） | 修正文档状态；PR 自动检查；Linux/macOS 核心回归；补齐 macOS 构建和测试 preset | Windows Debug/Release 及 Unix Release 的构建和测试在 PR 上可见；本项目告警作为错误；记录本机实测结果及未覆盖项 |
+| P1 阶段 92：真实视频工程 | 沿用阶段 91 下一步，先选一个尚未进入语料库的 Gowin 或 Lattice 视频工程 | 固定上游完整提交 SHA、许可证、顶层、源文件和原始约束；保存首次诊断；新增可复现的语料检查；逐项解释错误、未分析构造及未解析时钟，不以黑盒或减少检查掩盖缺口 |
+| P2 RX 收发器 | 从一个有可取得 RTL/IP 配置的 Intel RX 工程提取最小用例，再实现所需模型 | 恢复时钟是独立时钟源；RX 并行寄存器按实际 core clock 建域；参考时钟不能被误作恢复时钟；测试未约束、独立约束、多个通道和不同 TX/RX 配置；未支持接口明确报告 |
+| P3 发布验证 | 重跑真实语料和规模基准，核对报告及打包 | 全部既有单元/CLI 测试通过；SV/VHDL 语料逐项核对差异；重测 100k/1m 寄存器耗时与峰值内存并记录机器、编译器、版本；Windows 包和 macOS GUI 分别冒烟验证 |
+
+阶段 92 候选优先从现有 `sipeed/TangNano-20K-example` 的非 NESTang 视频示例筛选；若没有足够的多时钟域行为，再选择新的 Lattice 视频工程。现有 NESTang 和 f32c SDRAM 视频工程已经在语料库中，不能算新增验证。候选在取得源代码和约束前，不承诺型号支持或完成时间。
+
+## 每个分析器变更的完成条件
+
+1. 将真实工程的失败缩减成最小测试，包含应支持的正例和不能误识别的反例。
+2. 只修改实际需要的层：工程导入、前端、IR、时钟、CDC 或规则；保持核心和 CLI 不依赖 Qt。
+3. 跑受影响的测试与完整 CTest；前端、IR、厂商模型、时钟或规则改动还要跑两组真实语料。路径数或同步状态变化必须人工解释，不能直接更新期望值。
+4. 在阶段报告中记录首次结果、修改、最终诊断、命令、工具链及已知限制；更新版本和 README 中受影响的能力说明。
+5. 使用开发分支和 PR 提交可审查的改动；CI 通过后再合并。未实际执行的 GUI、平台或语料验证明确保留为待办。
+
+## 回归命令
+
+```sh
+# Linux：核心及 CLI，无需 Qt
+cmake --preset linux-gcc-ci -DOPENCDC_BUILD_GUI=OFF
+cmake --build --preset linux-gcc-ci-release --parallel 3
+ctest --preset linux-gcc-ci-release --parallel 3 --no-tests=error
+
+# macOS：核心及 CLI，无需 Qt（需要 Ninja）
+cmake --preset macos-ci -DOPENCDC_BUILD_GUI=OFF
+cmake --build --preset macos-ci-release --parallel 3
+ctest --preset macos-ci-release --parallel 3 --no-tests=error
+
+# 真实工程回归：需联网拉取各自锁定的上游提交，使用 bash 4+
+bash tools/ci/sv-corpus.sh build/linux-gcc-ci/bin/Release build/corpus-sv
+bash tools/ci/vhdl-corpus.sh build/linux-gcc-ci/bin/Release build/corpus-vhdl
+```
+
+多配置构建的可执行文件目录按实际配置使用 `bin/Release` 或 `bin/Debug`。Windows 继续使用 `windows-msvc-ci-debug` / `windows-msvc-ci-release`。本次没有变更分析器版本；阶段 92 功能交付时再更新版本。
+
+## 本次接手的验证记录
+
+2026-11-29，macOS / AppleClang 17.0.0，Debug，GUI 关闭，`OPENCDC_WARNINGS_AS_ERRORS=ON`：
+
+- 首次构建在 `Nextpnr.cpp` 失败：Apple libc++ 没有浮点 `std::from_chars`。改用 classic locale 的完整数字读取；拒绝非有限值，输出 SDC 同样固定小数点格式。新增科学计数法、非法数字和进程 locale 改变的测试。
+- 修复编译后首轮 CTest：695/696 通过；`.f` 展开测试失败。原因是去重时对路径和 library 字符串自移动，Apple libc++ 将路径清空。改为仅在下标不同时移动，并增加含重复项、原位项及移位项的 library 对齐测试。
+- 最终构建通过，完整无 GUI CTest **697/697 通过**（6.43 秒，8 并发）；包含 CLI、报告、打包布局和小规模 benchmark 回归。CMake preset 可列出，`git diff --check` 通过。
+
+复现命令（此机器没有 Ninja/Qt，使用默认 Makefiles）：
+
+```sh
+cmake -S . -B build/macos-cli -DOPENCDC_BUILD_GUI=OFF -DCMAKE_BUILD_TYPE=Debug -DOPENCDC_WARNINGS_AS_ERRORS=ON
+cmake --build build/macos-cli --parallel 8
+ctest --test-dir build/macos-cli --parallel 8 --output-on-failure --no-tests=error
+```
+
+本次尚未重跑两组联网真实语料、完整 GUI、Linux/Windows 新改动或大规模性能基准；新增 GitHub CI 的结果以 PR 检查为准。阶段 92 的新视频工程验证仍待实施。

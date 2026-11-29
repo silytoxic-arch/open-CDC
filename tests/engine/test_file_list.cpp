@@ -136,3 +136,23 @@ TEST_CASE("A project without file lists is unchanged; a missing list is PRJ-FILE
     CHECK(b.error().code == "PRJ-FILELIST");
     CHECK(b.error().message.find("none.f") != std::string::npos);
 }
+
+TEST_CASE("File list deduplication keeps source paths and libraries when compacting", "[engine][filelist][project]") {
+    test::TempDir dir;
+    dir.write("rtl.f", "shared.sv\n");
+    const auto file = dir.write("p.ocdc.json", R"({"format":"opencdc-project","version":1,
+        "sources":[{"file":"first.vhd","library":"first_lib"},"rtl.f","shared.sv",
+                   {"file":"last.vhd","library":"last_lib"}]})");
+    const auto result = loadProjectFile(file);
+    REQUIRE(result.ok());
+    const auto& cfg = result.value();
+    REQUIRE(cfg.sources.size() == 3);
+    REQUIRE(cfg.sourceLibraries.size() == 3);
+    // The first entries stay in place; the last moves over the duplicate.
+    CHECK(cfg.sources[0] == dir.path() / "first.vhd");
+    CHECK(cfg.sourceLibraries[0] == "first_lib");
+    CHECK(cfg.sources[1] == dir.path() / "shared.sv");
+    CHECK(cfg.sourceLibraries[1].empty());
+    CHECK(cfg.sources[2] == dir.path() / "last.vhd");
+    CHECK(cfg.sourceLibraries[2] == "last_lib");
+}
