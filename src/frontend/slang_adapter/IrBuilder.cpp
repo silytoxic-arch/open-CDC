@@ -235,7 +235,8 @@ std::optional<std::int64_t> constIndex(const SigSpec& s, bool isSigned) {
 // IrBuilder
 // ============================================================================
 
-IrBuilder::IrBuilder(const slang::SourceManager& sm, DiagnosticSink& sink) : sm_(sm), sink_(sink) {}
+IrBuilder::IrBuilder(const slang::SourceManager& sm, DiagnosticSink& sink, const CancellationToken* cancellation)
+    : sm_(sm), sink_(sink), cancellation_(cancellation) {}
 
 SourceLocation IrBuilder::loc(slang::SourceLocation l) const {
     return convertLocation(sm_, l);
@@ -246,12 +247,13 @@ std::shared_ptr<Design> IrBuilder::build(const sast::RootSymbol& root) {
     for (const auto* top : root.topInstances) {
         const ModuleId id = bodyFor(*top);
         if (id.valid())
-            design_->addTop(id);
+            design_->addTop(id, cancellation_);
     }
     return design_;
 }
 
 ModuleId IrBuilder::bodyFor(const sast::InstanceSymbol& inst) {
+    checkpoint();
     const sast::InstanceBodySymbol* b = inst.getCanonicalBody();
     if (!b)
         b = &inst.body;
@@ -720,6 +722,7 @@ void BodyBuilder::declarePorts() {
 
 void BodyBuilder::declareScope(const sast::Scope& scope) {
     for (const auto& m : scope.members()) {
+        owner_.checkpoint();
         switch (m.kind) {
             case sast::SymbolKind::Net:
             case sast::SymbolKind::Variable: (void)netFor(m.as<sast::ValueSymbol>()); break;
@@ -743,6 +746,7 @@ void BodyBuilder::lowerScope(const sast::Scope& scope) {
 }
 
 void BodyBuilder::lowerMember(const sast::Symbol& m) {
+    owner_.checkpoint();
     switch (m.kind) {
         case sast::SymbolKind::ContinuousAssign: lowerContinuousAssign(m.as<sast::ContinuousAssignSymbol>()); break;
         case sast::SymbolKind::Net:

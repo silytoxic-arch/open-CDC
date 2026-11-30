@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ir/Design.h"
+#include "core/Progress.h"
 
 #include <cstdint>
 #include <functional>
@@ -56,7 +57,7 @@ struct Driver {
 /// walk the alias chain (typically a handful of steps).
 class DesignView {
 public:
-    explicit DesignView(const ir::Design& design);
+    explicit DesignView(const ir::Design& design, const CancellationToken& cancel = {});
 
     [[nodiscard]] const ir::Design& design() const noexcept { return design_; }
 
@@ -120,6 +121,7 @@ private:
     };
 
     [[nodiscard]] const Entry* find(const BodyIndex& idx, ir::NetId net, std::uint32_t bit) const;
+    void indexPad(const BitRef& pin);
 
     const ir::Design& design_;
     std::vector<BodyIndex> bodies_;                      ///< per ModuleId
@@ -129,6 +131,8 @@ private:
     std::size_t totalLatches_ = 0;
     /// top-level tristate pad bits -> the bit driving them from inside
     std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, BitRef> pads_;
+    /// inout ports on the pad's driver path -> the external pad they read
+    std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, BitRef> padReadAliases_;
 };
 
 } // namespace opencdc::graph

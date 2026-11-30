@@ -22,8 +22,10 @@ namespace opencdc::clock {
 ///
 /// Diagnostics: CLK-UNRESOLVED, CLK-CONSTANT, CLK-GATED, CLK-MUX,
 /// CLK-RELATION-UNKNOWN, CLK-UNUSED, CLK-LATCHES, CON-UNMATCHED.
+/// Throws OperationCancelled when the cancellation token is set.
 [[nodiscard]] std::shared_ptr<const ClockModel> analyzeClocks(const graph::DesignView& view,
                                                               const constraints::ConstraintSet& constraints,
-                                                              DiagnosticSink& sink);
+                                                              DiagnosticSink& sink,
+                                                              const CancellationToken& cancel = {});
 
 } // namespace opencdc::clock

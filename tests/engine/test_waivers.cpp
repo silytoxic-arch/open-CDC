@@ -97,6 +97,26 @@ TEST_CASE("Waivers cover hits, recompute status, and report expired/unused", "[w
     CHECK(r.cdc->waivers[2].uses == 0);
 }
 
+TEST_CASE("Waiving a toggle rule hit leaves its event protocol in review", "[waiver][toggle]") {
+    CdcResult result;
+    auto& path = result.paths.emplace_back();
+    path.syncType = SyncType::Toggle;
+    path.syncStatus = SyncStatus::StructureRecognized;
+    path.unverified.emplace_back("minimum event spacing");
+    path.status = AnalysisStatus::Violation;
+    auto& hit = path.hits.emplace_back();
+    hit.ruleId = "CDC-004";
+    hit.status = AnalysisStatus::Violation;
+
+    CollectingDiagnosticSink sink;
+    applyWaivers({waiver("W-1", "CDC-004")}, result, "2026-10-21", sink);
+
+    CHECK(path.hits.front().waiver == "W-1");
+    CHECK(path.waived);
+    CHECK(path.status == AnalysisStatus::NeedsReview);
+    CHECK(result.stats.waivedHits == 1);
+}
+
 TEST_CASE("Waiver by fingerprint and destination glob; partial waiver keeps the rest", "[waiver]") {
     auto r = test::cdc::analyze("module top(input clk_a, input clk_b, input clk_c, input x, input z, output y);\n"
                                 "  reg a, c, s1, s2;\n"
@@ -325,7 +345,7 @@ TEST_CASE("appendWaiver: creates a file, appends keeping the file's entries, ref
     noSelector.fingerprint.clear();
     CHECK(!engine::appendWaiver(own, noSelector, {}).empty());
     auto badDate = w;
-    badDate.expires = "2027-1-1";
+    badDate.expires = "2027-02-29";
     CHECK(!engine::appendWaiver(own, badDate, {}).empty());
     const auto other = dir.write("other.json", "{\"format\": \"opencdc-project\"}");
     CHECK(engine::appendWaiver(other, w, {}).find("not an OpenCDC waiver file") != std::string::npos);
@@ -447,6 +467,10 @@ TEST_CASE("Dates: days between two YYYY-MM-DD dates", "[waiver]") {
     CHECK(rules::daysBetween("2027-01-01", "2026-12-31") == -1);
     CHECK(!rules::daysBetween("2026-13-01", "2026-12-01"));
     CHECK(!rules::daysBetween("2026-1-1", "2026-12-01"));
+    CHECK(rules::isValidWaiverDate("2000-02-29"));
+    CHECK_FALSE(rules::isValidWaiverDate("2100-02-29"));
+    CHECK_FALSE(rules::isValidWaiverDate("2027-04-31"));
+    CHECK_FALSE(rules::isValidWaiverDate("2027-01-00"));
 }
 
 TEST_CASE("Waivers about to expire are reported (WAIVER-EXPIRING)", "[waiver]") {

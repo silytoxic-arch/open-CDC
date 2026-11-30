@@ -26,10 +26,13 @@ std::string lowerCase(std::string s) {
 } // namespace
 
 Result<bool> loadSources(const std::vector<std::filesystem::path>& paths, const std::vector<std::string>& libraries,
-                         DiagnosticSink& sink, std::vector<SourceFileEntry>& files) {
+                         DiagnosticSink& sink, std::vector<SourceFileEntry>& files,
+                         const CancellationToken* cancellation) {
     files.clear();
     files.reserve(paths.size());
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        if (cancellation)
+            cancellation->checkpoint();
         const auto& p = paths[i];
         std::error_code ec;
         if (!std::filesystem::exists(p, ec))
@@ -50,7 +53,11 @@ Result<bool> loadSources(const std::vector<std::filesystem::path>& paths, const 
     }
     bool syntaxErrors = false;
     for (std::size_t i = 0; i < files.size(); ++i) {
+        if (cancellation)
+            cancellation->checkpoint();
         auto r = parseVhdl(files[i].text, static_cast<std::uint32_t>(i));
+        if (cancellation)
+            cancellation->checkpoint();
         for (const auto& m : r.messages) {
             SourceLocation loc;
             loc.file = files[i].path;
@@ -75,10 +82,11 @@ namespace {
 class VhdlFrontend final : public IFrontend {
 public:
     Result<FrontendOutput> elaborate(const FrontendInput& input, DiagnosticSink& sink) override {
+        input.checkpoint();
         if (input.sourceFiles.empty())
             return Diagnostic{"FE-NO-SOURCES", Severity::Error, "no HDL source files were given", {}, {}};
         std::vector<vhdl::SourceFileEntry> files;
-        auto ok = vhdl::loadSources(input.sourceFiles, input.sourceLibraries, sink, files);
+        auto ok = vhdl::loadSources(input.sourceFiles, input.sourceLibraries, sink, files, input.cancellation);
         if (!ok.ok())
             return ok.error();
         FrontendOutput output;
@@ -89,8 +97,10 @@ public:
         vhdl::ElabOptions opts;
         opts.top = input.top;
         opts.generics = input.topParameters;
+        opts.cancellation = input.cancellation;
         vhdl::Elaborator elab(files, sink, opts);
         auto design = elab.run(output.summary);
+        input.checkpoint();
         if (!elab.hadErrors())
             output.design = std::move(design);
         return output;

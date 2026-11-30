@@ -116,7 +116,8 @@ std::optional<std::pair<std::string, std::string>> splitIndex(std::string_view p
 // Design object resolver
 // ============================================================================
 
-DesignObjectResolver::DesignObjectResolver(const graph::DesignView& view) : view_(view) {}
+DesignObjectResolver::DesignObjectResolver(const graph::DesignView& view, bool gowinFlatPinPaths)
+    : view_(view), gowinFlatPinPaths_(gowinFlatPinPaths) {}
 
 std::vector<std::string> DesignObjectResolver::topModules() {
     std::vector<std::string> out;
@@ -170,6 +171,22 @@ std::vector<std::string> instancePrefixes(const ir::Design& d) {
     return prefix;
 }
 
+/// Gowin post-layout Verilog can spell a synthesized hierarchy as one
+/// escaped instance, for example "\phy/serdes/divider ". The SDC may
+/// still refer to the original path "phy/serdes/divider".
+std::string_view gowinFlatInstanceName(std::string_view name) {
+    if (!name.starts_with('\\') || name.find('/') == std::string_view::npos)
+        return {};
+    name.remove_prefix(1);
+    constexpr std::string_view whitespace = " \t\r\n";
+    const auto end = name.find_first_of(whitespace);
+    // A following generate-scope path is part of the name. An alias must
+    // never drop it and bind a pin on an unrelated child.
+    if (end != std::string_view::npos && name.find_first_not_of(whitespace, end) != std::string_view::npos)
+        return {};
+    return name.substr(0, end);
+}
+
 /// The path Vivado gives an instance of one of OpenCDC's IP models whose hierarchy
 /// differs (the Clocking Wizard's PLL is inst/plle2_adv_inst in Vivado, oc_pll in
 /// the model): the attribute OPENCDC_VIVADO_NAME on the child instance, under the
@@ -215,6 +232,7 @@ void DesignObjectResolver::buildNames() {
     namesBuilt_ = true;
     const auto& d = view_.design();
     const auto prefix = instancePrefixes(d);
+    std::vector<std::string> gowinAliases(gowinFlatPinPaths_ ? d.instances.size() : 0);
     auto named = [](std::string n, BitRef first, const ir::Net& net) {
         Named x;
         x.name = std::move(n);
@@ -248,10 +266,23 @@ void DesignObjectResolver::buildNames() {
         const ir::InstanceId inst{static_cast<std::uint32_t>(i)};
         const auto& node = d.instances[i];
         const auto& body = d.body(node.body);
+        if (gowinFlatPinPaths_ && node.parent.valid()) {
+            const auto parentIndex = node.parent.index();
+            const auto& parentAlias = gowinAliases[parentIndex];
+            const auto flatName = gowinFlatInstanceName(node.name);
+            if (!parentAlias.empty() || !flatName.empty())
+                gowinAliases[i] = (parentAlias.empty() ? prefix[parentIndex] : parentAlias) +
+                                  std::string(flatName.empty() ? std::string_view(node.name) : flatName) + "/";
+        }
         for (const auto& p : body.ports) {
             if (!node.parent.valid())
                 withElements(ports_, p.name, BitRef{inst, p.net, 0}, body.net(p.net));
             else {
+                if (gowinFlatPinPaths_ && !gowinAliases[i].empty()) {
+                    const auto [alias, inserted] = gowinPinAliases_.try_emplace(gowinAliases[i] + p.name, pins_.size());
+                    if (!inserted)
+                        alias->second.reset();
+                }
                 withElements(pins_, prefix[i] + p.name, BitRef{inst, p.net, 0}, body.net(p.net));
                 if (const auto vp = vivadoPrefix(d, prefix, i); !vp.empty())
                     withElements(pins_, vp + p.name, BitRef{inst, p.net, 0}, body.net(p.net));
@@ -408,9 +439,46 @@ std::vector<Object> DesignObjectResolver::ports(std::string_view pattern, bool n
     return match(ports_, ObjectKind::Port, pattern, false, nocase);
 }
 
+std::optional<Object> DesignObjectResolver::gowinFlatPin(std::string_view pattern, bool nocase) const {
+    if (gowinPinAliases_.empty() || pattern.find('/') == std::string_view::npos ||
+        pattern.find_first_of("*?\\") != std::string_view::npos)
+        return std::nullopt;
+    std::optional<std::size_t> found;
+    if (!nocase) {
+        const auto it = gowinPinAliases_.find(pattern);
+        if (it != gowinPinAliases_.end())
+            found = it->second;
+    }
+    else {
+        for (const auto& [alias, index] : gowinPinAliases_) {
+            if (!globMatch(pattern, alias, true))
+                continue;
+            if (!index || found)
+                return std::nullopt;
+            found = index;
+        }
+    }
+    if (!found)
+        return std::nullopt;
+    const auto& pin = pins_[*found];
+    Object result;
+    result.kind = ObjectKind::Pin;
+    result.name = pin.name;
+    result.item = static_cast<std::int32_t>(*found);
+    for (std::uint32_t b = 0; b < pin.width; ++b)
+        result.bits.push_back({pin.first.inst, pin.first.net, pin.first.bit + b});
+    return result;
+}
+
 std::vector<Object> DesignObjectResolver::pins(std::string_view pattern, bool hierarchical, bool nocase) {
     buildNames();
     auto out = match(pins_, ObjectKind::Pin, pattern, hierarchical, nocase);
+    const auto withGowinFallback = [&] {
+        if (out.empty())
+            if (auto pin = gowinFlatPin(pattern, nocase))
+                out.push_back(std::move(*pin));
+        return std::move(out);
+    };
     // Synthesized flip-flop pins: <reg>_reg[/bit]/Q and /C (Vivado naming).
     // "-hierarchical *" (a query narrowed by -filter): all flip-flop pins too
     const auto slash = pattern.rfind('/');
@@ -423,7 +491,7 @@ std::vector<Object> DesignObjectResolver::pins(std::string_view pattern, bool hi
     static constexpr std::array<std::string_view, 6> kInputs = {"D", "CE", "R", "S", "CLR", "PRE"};
     const bool other = std::ranges::any_of(kInputs, [&](std::string_view p) { return globMatch(pin, p, nocase); });
     if (!q && !c && !other)
-        return out;
+        return withGowinFallback();
     buildRegisters();
     const auto regPattern = slash == std::string_view::npos ? std::string_view("*") : pattern.substr(0, slash);
     std::vector<Object> regsMatched;
@@ -466,7 +534,7 @@ std::vector<Object> DesignObjectResolver::pins(std::string_view pattern, bool hi
                 out.push_back(std::move(co));
         }
     }
-    return out;
+    return withGowinFallback();
 }
 
 std::vector<graph::BitRef> DesignObjectResolver::physicalNet(std::vector<graph::BitRef> bits) {
@@ -1279,6 +1347,22 @@ public:
         return true;
     }
 
+    /// Peek past a physical newline for a literal command word. An explicit
+    /// semicolon, blank line, or comment line separates the commands.
+    [[nodiscard]] bool nextLineStartsWith(std::string_view word) const {
+        if (i_ == s_.size() || s_[i_] != '\n')
+            return false;
+        std::size_t start = i_ + 1;
+        while (start < s_.size() && isSpace(s_[start]))
+            ++start;
+        const auto tail = std::string_view(s_).substr(start);
+        if (!tail.starts_with(word))
+            return false;
+        const auto rest = tail.substr(word.size());
+        return rest.empty() || isSpace(rest.front()) || rest.front() == '\n' || rest.front() == ';' ||
+               rest.starts_with("\\\n");
+    }
+
 private:
     static bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\r'; }
 
@@ -1865,7 +1949,10 @@ public:
         Tokenizer tok(text, firstLine);
         Command cmd;
         Value last;
+        bool skipGroupFragment = false;
         for (;;) {
+            if (options_.cancellation)
+                options_.cancellation->checkpoint();
             std::string error;
             if (!tok.next(cmd, error))
                 break;
@@ -1873,8 +1960,25 @@ public:
                 diag("CON-PARSE", Severity::Error, error, cmd.line);
                 break;
             }
-            if (!cmd.words.empty())
+            if (skipGroupFragment) {
+                skipGroupFragment = tok.nextLineStartsWith("-group");
+                continue;
+            }
+            if (!cmd.words.empty()) {
+                // Applying only the first line could declare a lone group
+                // asynchronous or exclusive to every other clock.
+                if (cmd.words.front().raw == "set_clock_groups" && !procs_.contains("-group") &&
+                    tok.nextLineStartsWith("-group")) {
+                    diag("CON-CLOCK-GROUP-CONTINUATION", Severity::Warning,
+                         "set_clock_groups was skipped because a standalone -group follows it. Put the groups on one "
+                         "line or add a backslash immediately before each continued newline",
+                         cmd.line);
+                    skipGroupFragment = true;
+                    last = {};
+                    continue;
+                }
                 last = exec(cmd);
+            }
             if (ctl_ != Ctl::None)
                 break; // break / continue / return: unwind to the enclosing loop or procedure
         }
