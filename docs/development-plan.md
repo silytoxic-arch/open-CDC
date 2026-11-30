@@ -147,4 +147,8 @@ Cam2DVI 的原始 FIFO 使用 B-SRAM 输出寄存器和读使能控制。候选�
 
 ## Cam2DVI DVI TX 时钟配置
 
-Cam2DVI 的原始 DVI TX 封装已通过外部时钟配置验证。相同的 5:1 频率比在两种约束关系下分别产生 6 条及 0 条跨域路径。整板仍需支持帧缓冲和 DDR3 PHY。详见 [DVI TX 时钟验证](progress/stage-cam2dvi-dvi-clock-metadata.md)。
+Cam2DVI 的原始 DVI TX 封装已通过外部时钟配置验证。相同的 5:1 频率比在两种约束关系下分别产生 6 条及 0 条跨域路径。该阶段记录了帧缓冲和 DDR3 PHY 的导入缺口。详见 [DVI TX 时钟验证](progress/stage-cam2dvi-dvi-clock-metadata.md)。
+
+## Cam2DVI 视频帧缓冲网表
+
+原始布局布线后网表可从 Gowin 工程显式导入。帧缓冲报告覆盖摄像头到 DMA 和 DMA 到视频输出的存储体跨域。整板显式使用该网表后，DDR3 PHY 仍阻止分析。详见 [帧缓冲网表验证](progress/stage-gowin-frame-buffer-netlist.md)。

@@ -602,6 +602,64 @@ endmodule
     CHECK(result->cdc->stats.paths == 0); // outputs from the same PLL are related
 }
 
+TEST_CASE("Gowin netlist cells preserve enabled data and reset crossings", "[engine][gowin][primitives]") {
+    test::TempDir dir;
+    const auto netlist = dir.write("netlist.vo", R"(
+module top(input src_clk, dst_clk, d, e, r, output q0, q1, q2, q3);
+reg data_q, enable_q, reset_q;
+always @(posedge src_clk) begin
+    data_q <= d;
+    enable_q <= e;
+    reset_q <= r;
+end
+wire lut_out, high;
+VCC power(.V(high));
+LUT2 #(.INIT(4'h6)) xor_gate(.I0(data_q), .I1(high), .F(lut_out));
+DFFCE async_clear(.D(lut_out), .CLK(dst_clk), .CE(enable_q), .CLEAR(reset_q), .Q(q0));
+DFFPE async_set(.D(lut_out), .CLK(dst_clk), .CE(enable_q), .PRESET(reset_q), .Q(q1));
+DFFRE sync_clear(.D(lut_out), .CLK(dst_clk), .CE(enable_q), .RESET(reset_q), .Q(q2));
+DFFSE sync_set(.D(lut_out), .CLK(dst_clk), .CE(enable_q), .SET(reset_q), .Q(q3));
+GSR global_reset(.GSRI(high));
+endmodule
+)");
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.sources = {netlist};
+    cfg.constraints = {dir.write("clocks.sdc", "create_clock -name a -period 10 [get_ports src_clk]\n"
+                                            "create_clock -name b -period 15 [get_ports dst_clk]\n"
+                                            "set_clock_groups -asynchronous -group a -group b\n")};
+    const auto generic = run(cfg);
+    CHECK(generic->hasErrors());
+    CHECK(count(*generic, "FE-UNKNOWN-MODULE") > 0);
+    cfg.options.gowinPrimitives = true;
+    const auto gowin = run(cfg);
+    REQUIRE_FALSE(gowin->hasErrors());
+    CHECK(count(*gowin, "FE-PRIMITIVE-PORT") == 1);
+    REQUIRE(gowin->cdc);
+    const auto crosses = [&](std::string_view source, std::string_view destination, cdc::Pin pin) {
+        return std::ranges::any_of(gowin->cdc->paths, [&](const auto& path) {
+            return path.srcName == source && path.pin == pin && path.srcClockName == "a" && path.dstClockName == "b" &&
+                   (path.dstName == destination || std::ranges::find(path.groupMembers, destination) != path.groupMembers.end());
+        });
+    };
+    CHECK(crosses("top.data_q", "top.async_clear.Q", cdc::Pin::Data));
+    CHECK(crosses("top.enable_q", "top.async_clear.Q", cdc::Pin::Enable));
+    CHECK(crosses("top.reset_q", "top.async_clear.Q", cdc::Pin::AsyncReset));
+    CHECK(crosses("top.reset_q", "top.async_set.Q", cdc::Pin::AsyncReset));
+    CHECK(crosses("top.reset_q", "top.sync_clear.Q", cdc::Pin::SyncReset));
+    CHECK(crosses("top.reset_q", "top.sync_set.Q", cdc::Pin::SyncReset));
+
+    dir.write("netlist.vo", R"(
+module top(output [31:0] data);
+SDPB #(.BIT_WIDTH_0(3)) invalid_ram(.DO(data));
+endmodule
+)");
+    const auto invalid = run(cfg);
+    CHECK(invalid->hasErrors());
+    CHECK_FALSE(invalid->cdc);
+    CHECK(count(*invalid, "FE-UNKNOWN-MODULE") > 0);
+}
+
 TEST_CASE("Gowin DVI TX IPC preserves the connected clocks and rejects a modified wrapper", "[engine][gowin][dvi]") {
     test::TempDir dir;
     const std::string ipc = "[General]\nipc_version=4\nfile=dvi_tx\nmodule=display_tx\ntarget_device=gw2ar18c-000\n"

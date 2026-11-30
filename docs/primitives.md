@@ -138,7 +138,7 @@ Sources:
 
 | Primitive | Model |
 |---|---|
-| `SDPB` | Semi dual-port RAM: write port on `CLKA`, read port on `CLKB` |
+| `SDPB` | Semi dual-port RAM with the write port on `CLKA` and the read port on `CLKB`. Gowin projects select the 16 kbit model in the table below. |
 | `DPB` | True dual-port RAM: port A on `CLKA`, port B on `CLKB`, per-port write arrays |
 | `rPLL`, `PLLVR` | `CLKOUT`/`CLKOUTP` derived from `CLKIN`: f = f(in) × (`FBDIV_SEL`+1) / (`IDIV_SEL`+1); `CLKOUTD` = `CLKOUT` / `DYN_SDIV_SEL`, `CLKOUTD3` = `CLKOUT` / 3; input frequency from the input clock or `FCLKIN` (MHz); `LOCK` has no clock domain |
 
@@ -148,6 +148,11 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 |---|---|
 | `PLL` | GW5 static internal-feedback PLL, seven outputs; MDIV/ODIV0 fractional settings. In Gowin mode this replaces the unrelated Microchip `PLL` model. Dynamic division/external feedback/special mux modes remain independent clock sources; feedback-output timing is not modelled. |
 | `SP` | Single-port 16 kbit RAM, configurable 1/2/4/8/16/32-bit data, memory and output on `CLK`; optional output pipeline on `OCE`, synchronous/asynchronous output reset. Initial contents are not modelled (reported as ignored parameters). See [Gowin UG285](https://cdn.gowinsemi.com.cn/UG285E.pdf). |
+| `SDPB` | Semi dual-port 16 kbit RAM with separate 1/2/4/8/16/32-bit port widths, block select and wide-port byte enables. The read port supports bypass and `OCE` pipeline modes and synchronous or asynchronous output reset. Initialization parameters receive the standard ignored-parameter diagnostic. |
+| `DFFCE`, `DFFPE`, `DFFRE`, `DFFSE` | Positive-edge D flip-flops with clock enable. Clear and preset are asynchronous. Reset and set are synchronous. |
+| `LUT1`, `LUT2`, `LUT3`, `LUT4`, `INV`, `VCC` | CFU lookup tables with the Gowin `F` output, inverter and constant-high net. |
+| `ALU` | One arithmetic digit with separate carry and sum outputs and `ALU_MODE` 0–9. |
+| `GSR` | A connected `GSRI` receives the ignored-port diagnostic and blocks Strict CDC. |
 | `CLKDIV` | `CLKOUT` derived from `HCLKIN`, divided by `DIV_MODE` (`"2"`, `"3.5"`, `"4"`, `"5"`, `"8"`) |
 | `CLKDIV2` | `CLKOUT` = `HCLKIN` / 2 |
 | `DHCEN` | Clock enable of a high-speed clock: `CLKOUT` is `CLKIN` |
@@ -156,7 +161,9 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF` | Differential buffers (wires) |
 | `OSC` | Internal oscillator: a clock of its own, 250 MHz / `FREQ_DIV` (240 MHz on GW1N-1/GW1NZ-1) |
 
-`DFF`, `DFFE` and the other Gowin flip-flop cells are not modelled; Gowin `IDDR`/`ODDR` are not modelled either: the names are the Xilinx cells.
+The library uses the Xilinx variants of `IDDR` and `ODDR`.
+
+Select the public post-layout `.vo` as a Verilog source in the project to analyze the Cam2DVI frame buffer. The validation checks both storage crossing directions and records the remaining global reset and protocol checks. See [Gowin CFU UG288](https://cdn.gowinsemi.com.cn/UG288E.pdf), [B-SRAM UG285](https://cdn.gowinsemi.com.cn/UG285E.pdf) and the [frame buffer stage report](progress/stage-gowin-frame-buffer-netlist.md).
 
 ### Gowin FIFO IP
 

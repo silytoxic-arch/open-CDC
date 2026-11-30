@@ -48,6 +48,8 @@
 
 原始 Cam2DVI DVI TX 验证外部像素和串行时钟的依赖。相同的 5:1 频率比分别按异步和派生时钟测试 Strict CDC。详见 [DVI TX 时钟验证](progress/stage-cam2dvi-dvi-clock-metadata.md)。
 
+原始 Cam2DVI 帧缓冲网表验证三组时钟、双向 FIFO 的存储依赖及 Strict CDC 对全局复位和未验证协议的阻断。详见 [帧缓冲网表验证](progress/stage-gowin-frame-buffer-netlist.md)。
+
 ## 0.94.0 开发交付验收记录
 
 范围：接手开发计划 P0–P3，以及语料回归暴露的多驱动漏报修复。下表区分本机实测和远端检查；合并以 [PR #1 全部检查通过](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 为门禁，不能用单一平台结果替代。包作为验证/交付产物，不代表已发布 GitHub Release。
