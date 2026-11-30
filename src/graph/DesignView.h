@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ir/Design.h"
+#include "core/Progress.h"
 
 #include <cstdint>
 #include <functional>
@@ -56,7 +57,7 @@ struct Driver {
 /// walk the alias chain (typically a handful of steps).
 class DesignView {
 public:
-    explicit DesignView(const ir::Design& design);
+    explicit DesignView(const ir::Design& design, const CancellationToken& cancel = {});
 
     [[nodiscard]] const ir::Design& design() const noexcept { return design_; }
 

@@ -1137,11 +1137,12 @@ std::vector<SourceEdit> quartusCompatEdits(const slang::Diagnostics& diags, cons
 
 class InstanceCollector {
 public:
-    explicit InstanceCollector(const slang::SourceManager& sm) : sm_(sm) {}
+    InstanceCollector(const slang::SourceManager& sm, const FrontendInput& input) : sm_(sm), input_(input) {}
 
     std::size_t count() const noexcept { return count_; }
 
     InstanceInfo makeInstance(const sast::InstanceSymbol& inst, std::string_view parentPath) {
+        input_.checkpoint();
         InstanceInfo info;
         info.hierPath = inst.getHierarchicalPath();
         // Display name relative to the parent instance, so generate scopes
@@ -1169,6 +1170,7 @@ private:
 
     void collectSymbol(const sast::Symbol& sym, std::string_view parentPath,
                        std::vector<InstanceInfo>& out) {
+        input_.checkpoint();
         switch (sym.kind) {
             case sast::SymbolKind::Instance:
                 out.push_back(makeInstance(sym.as<sast::InstanceSymbol>(), parentPath));
@@ -1193,6 +1195,7 @@ private:
     }
 
     const slang::SourceManager& sm_;
+    const FrontendInput& input_;
     std::size_t count_ = 0;
 };
 
@@ -1204,6 +1207,7 @@ Result<FrontendOutput> SlangFrontend::elaborate(const FrontendInput& input, Diag
 
 Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, DiagnosticSink& sink,
                                                 const VerilogMixedOptions* mixed) {
+    input.checkpoint();
     if (input.sourceFiles.empty()) {
         return Diagnostic{"FE-NO-SOURCES", Severity::Error, "no HDL source files were given", {}, {}};
     }
@@ -1212,6 +1216,7 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
     std::vector<std::string> paths;
     std::vector<std::string> keywordPatterns;
     for (const auto& file : input.sourceFiles) {
+        input.checkpoint();
         std::error_code ec;
         if (!std::filesystem::is_regular_file(file, ec)) {
             return Diagnostic{"FE-FILE-NOT-FOUND", Severity::Error,
@@ -1313,6 +1318,7 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
     std::unique_ptr<slang::SourceManager> sourceManagerOwner;
     std::unique_ptr<sast::Compilation> compilationOwner;
     for (int pass = 0;; ++pass) {
+        input.checkpoint();
     ppOptions = basePpOptions;
     sourceManagerOwner = std::make_unique<slang::SourceManager>();
     auto& sourceManager = *sourceManagerOwner;
@@ -1361,6 +1367,7 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
     // All files form one compilation unit (macros flow from earlier files to
     // later ones), matching the behaviour of FPGA vendor tools.
     auto treeOrError = slang::syntax::SyntaxTree::fromFiles(pathViews, sourceManager, options);
+    input.checkpoint();
     if (!treeOrError) {
         const auto& [ec, path] = treeOrError.error();
         return Diagnostic{"FE-FILE-READ", Severity::Error,
@@ -1370,8 +1377,11 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
     compilationOwner = std::make_unique<sast::Compilation>(options);
     compilationOwner->addSyntaxTree(*treeOrError);
     (void)compilationOwner->getRoot();
+    input.checkpoint();
     if (pass < 3) {
-        auto edits = quartusCompatEdits(compilationOwner->getAllDiagnostics(), **treeOrError, sourceManager,
+        const auto& diagnostics = compilationOwner->getAllDiagnostics();
+        input.checkpoint();
+        auto edits = quartusCompatEdits(diagnostics, **treeOrError, sourceManager,
                                         compilationOwner->getRoot());
         // per file, from the end: earlier offsets stay valid
         std::ranges::sort(edits, [](const SourceEdit& x, const SourceEdit& y) {
@@ -1409,6 +1419,7 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
                          e.note.empty() ? std::vector<std::string>{} : std::vector<std::string>{e.note}});
 
     const auto& slangDiags = compilation.getAllDiagnostics();
+    input.checkpoint();
     std::vector<UnusedRange> unused;
     for (const auto* def : compilation.getUnreferencedDefinitions()) {
         const auto* syn = def->getSyntax();
@@ -1456,7 +1467,7 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
     }
     std::ranges::sort(summary.definitions, {}, &DefinitionInfo::name);
 
-    InstanceCollector collector(sourceManager);
+    InstanceCollector collector(sourceManager, input);
     for (const auto* top : root.topInstances)
         summary.topInstances.push_back(collector.makeInstance(*top, {}));
     summary.instanceCount = collector.count();
@@ -1466,13 +1477,14 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
                      "RTL extraction skipped because the HDL sources contain errors", {}, {}});
     }
     else {
-        detail::IrBuilder builder(sourceManager, sink);
+        detail::IrBuilder builder(sourceManager, sink, input.cancellation);
         if (mixed) {
             builder.setForeignDefinitions(mixed->foreignModules, true);
             builder.setBlackBoxUnknown(mixed->blackBoxUnknown);
         }
         output.design = builder.build(root);
     }
+    input.checkpoint();
     return output;
 }
 

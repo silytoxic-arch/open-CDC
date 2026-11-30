@@ -140,24 +140,36 @@ std::shared_ptr<const AnalysisResult> AnalysisSession::run(const ProjectConfig& 
         pushStage({frontendStage, StageStatus::Cancelled, "cancelled before start"});
     }
     else {
-        progress.update(frontendStage, 0.0);
-        auto elab = frontend_->elaborate(config.toFrontendInput(), sink);
-        if (elab) {
-            auto output = std::move(elab).value();
-            result->elaboration = std::move(output.summary);
-            result->design = std::move(output.design);
-            const bool errors = sink.hasErrors();
-            pushStage(
-                {frontendStage, errors ? StageStatus::Failed : StageStatus::Completed,
-                 std::to_string(result->elaboration->definitions.size()) + " definitions, " +
-                     std::to_string(result->elaboration->instanceCount) + " instances" +
-                     (errors ? "; frontend reported errors" : "")});
+        try {
+            progress.update(frontendStage, 0.0);
+            cancel.checkpoint();
+            auto input = config.toFrontendInput();
+            input.cancellation = &cancel;
+            CollectingDiagnosticSink frontendSink;
+            auto elab = frontend_->elaborate(input, frontendSink);
+            cancel.checkpoint();
+            for (auto& diagnostic : frontendSink.take())
+                sink.report(std::move(diagnostic));
+            if (elab) {
+                auto output = std::move(elab).value();
+                result->elaboration = std::move(output.summary);
+                result->design = std::move(output.design);
+                const bool errors = sink.hasErrors();
+                pushStage({frontendStage, errors ? StageStatus::Failed : StageStatus::Completed,
+                           std::to_string(result->elaboration->definitions.size()) + " definitions, " +
+                               std::to_string(result->elaboration->instanceCount) + " instances" +
+                               (errors ? "; frontend reported errors" : "")});
+            }
+            else {
+                sink.report(std::move(elab).error());
+                pushStage({frontendStage, StageStatus::Failed, "frontend could not run"});
+            }
         }
-        else {
-            sink.report(std::move(elab).error());
-            pushStage({frontendStage, StageStatus::Failed, "frontend could not run"});
+        catch (const OperationCancelled&) {
+            pushStage({frontendStage, StageStatus::Cancelled, "analysis cancelled"});
         }
-        progress.update(frontendStage, 1.0);
+        if (result->stages.back().status != StageStatus::Cancelled)
+            progress.update(frontendStage, 1.0);
     }
 
     // ---- Stage: RTL extraction (performed by the frontend) ----
@@ -179,63 +191,111 @@ std::shared_ptr<const AnalysisResult> AnalysisSession::run(const ProjectConfig& 
     const std::string conStage = "Constraint reading (SDC/XDC subset)";
     const std::string clkStage = "Clock domain analysis";
     if (result->design && !cancel.cancelled()) {
-        progress.update(clkStage, 0.5);
-        auto view = std::make_shared<graph::DesignView>(*result->design);
-        auto cons = std::make_shared<constraints::ConstraintSet>();
-        std::size_t readFiles = 0;
-        if (!config.constraints.empty()) {
-            constraints::DesignObjectResolver resolver(*view);
-            // one interpreter for all files: procedures and variables carry over
-            constraints::SdcOptions sdcOptions{config.tclSourceDirs};
-            sdcOptions.quartus = engine::isQuartusProject(config);
-            constraints::SdcReader reader(resolver, *cons, sink, sdcOptions);
-            for (std::size_t i = 0; i < config.constraints.size(); ++i) {
-                const std::string ref = i < config.constraintScopes.size() ? config.constraintScopes[i] : std::string();
-                if (reader.readFile(config.constraints[i], ref))
-                    ++readFiles;
+        try {
+            progress.update(conStage, 0.0);
+            cancel.checkpoint();
+            CollectingDiagnosticSink constraintSink;
+            auto view = std::make_shared<graph::DesignView>(*result->design, cancel);
+            auto cons = std::make_shared<constraints::ConstraintSet>();
+            std::size_t readFiles = 0;
+            if (!config.constraints.empty()) {
+                constraints::DesignObjectResolver resolver(*view);
+                // Procedures and variables carry over across the files.
+                constraints::SdcOptions options{config.tclSourceDirs};
+                options.quartus = engine::isQuartusProject(config);
+                options.cancellation = &cancel;
+                constraints::SdcReader reader(resolver, *cons, constraintSink, options);
+                for (std::size_t i = 0; i < config.constraints.size(); ++i) {
+                    cancel.checkpoint();
+                    const std::string ref =
+                        i < config.constraintScopes.size() ? config.constraintScopes[i] : std::string();
+                    if (reader.readFile(config.constraints[i], ref))
+                        ++readFiles;
+                }
             }
-        }
-        pushStage(
-            {conStage, readFiles == config.constraints.size() ? StageStatus::Completed : StageStatus::Failed,
-             std::to_string(readFiles) + "/" + std::to_string(config.constraints.size()) + " file(s), " +
-                 std::to_string(cons->clocks.size()) + " clock definition(s), " +
-                 std::to_string(cons->groups.size()) + " clock group constraint(s)"});
+            cancel.checkpoint();
+            pushStage({conStage, readFiles == config.constraints.size() ? StageStatus::Completed : StageStatus::Failed,
+                       std::to_string(readFiles) + "/" + std::to_string(config.constraints.size()) + " file(s), " +
+                           std::to_string(cons->clocks.size()) + " clock definition(s), " +
+                           std::to_string(cons->groups.size()) + " clock group constraint(s)"});
+            for (auto& diagnostic : constraintSink.take())
+                sink.report(std::move(diagnostic));
+            result->view = std::move(view);
+            result->constraints = std::move(cons);
 
-        auto clocks = clock::analyzeClocks(*view, *cons, sink);
-        std::size_t unknownPairs = 0;
-        for (std::size_t i = 0; i < clocks->clocks.size(); ++i)
-            for (std::size_t j = i + 1; j < clocks->clocks.size(); ++j)
-                if (clocks->relation(clock::ClockId{static_cast<std::uint32_t>(i)},
-                                     clock::ClockId{static_cast<std::uint32_t>(j)}) == clock::ClockRelation::Unknown)
-                    ++unknownPairs;
-        pushStage(
-            {clkStage, StageStatus::Completed,
-             std::to_string(clocks->clocks.size()) + " clock(s), " + std::to_string(clocks->resolvedRegisters()) + "/" +
-                 std::to_string(clocks->registers.size()) + " registers resolved, " + std::to_string(unknownPairs) +
-                 " clock pair(s) with unknown relation (policy: " +
-                 std::string(toString(config.options.unknownClockRelation)) + ")"});
+            progress.update(clkStage, 0.5);
+            cancel.checkpoint();
+            CollectingDiagnosticSink clockSink;
+            auto clocks = clock::analyzeClocks(*result->view, *result->constraints, clockSink, cancel);
+            std::size_t unknownPairs = 0;
+            for (std::size_t i = 0; i < clocks->clocks.size(); ++i) {
+                cancel.checkpoint();
+                for (std::size_t j = i + 1; j < clocks->clocks.size(); ++j)
+                    if (clocks->relation(clock::ClockId{static_cast<std::uint32_t>(i)},
+                                         clock::ClockId{static_cast<std::uint32_t>(j)}) == clock::ClockRelation::Unknown)
+                        ++unknownPairs;
+            }
+            cancel.checkpoint();
+            pushStage({clkStage, StageStatus::Completed,
+                       std::to_string(clocks->clocks.size()) + " clock(s), " +
+                           std::to_string(clocks->resolvedRegisters()) + "/" +
+                           std::to_string(clocks->registers.size()) + " registers resolved, " +
+                           std::to_string(unknownPairs) + " clock pair(s) with unknown relation (policy: " +
+                           std::string(toString(config.options.unknownClockRelation)) + ")"});
+            for (auto& diagnostic : clockSink.take())
+                sink.report(std::move(diagnostic));
+            result->clocks = std::move(clocks);
+        }
+        catch (const OperationCancelled&) {
+            if (!result->constraints)
+                pushStage({conStage, StageStatus::Cancelled, "analysis cancelled"});
+            pushStage({clkStage, StageStatus::Cancelled, "not completed (analysis cancelled)"});
+        }
+    }
+    else {
+        const auto status = cancel.cancelled() ? StageStatus::Cancelled : StageStatus::Failed;
+        pushStage({conStage, status, "not run (no Design IR)"});
+        pushStage({clkStage, status, "not run (no Design IR)"});
+    }
+
+    if (result->clocks) {
+        const auto& view = result->view;
+        const auto& cons = result->constraints;
+        const auto& clocks = result->clocks;
         progress.update(clkStage, 1.0);
 
         // ---- Stage: comparison with Vivado's clock list (optional) ----
         if (!config.vivadoClockReports.empty()) {
-            const auto& d = *result->design;
-            const std::string top = d.tops.empty() ? std::string() : d.instances[d.tops.front().index()].hierPath;
-            std::size_t read = 0;
-            VivadoClockCheck total;
-            for (const auto& f : config.vivadoClockReports)
-                if (const auto c = checkVivadoClockReport(*clocks, top, f, sink)) {
-                    ++read;
-                    total.vivadoClocks += c->vivadoClocks;
-                    total.matched += c->matched;
-                    total.mismatched += c->mismatched;
-                    total.unmatched += c->unmatched;
+            const std::string reportStage = "Vivado clock report check";
+            try {
+                CollectingDiagnosticSink comparisonSink;
+                const auto& d = *result->design;
+                const std::string top = d.tops.empty() ? std::string() : d.instances[d.tops.front().index()].hierPath;
+                std::size_t read = 0;
+                VivadoClockCheck total;
+                for (const auto& f : config.vivadoClockReports) {
+                    cancel.checkpoint();
+                    if (const auto c = checkVivadoClockReport(*clocks, top, f, comparisonSink)) {
+                        ++read;
+                        total.vivadoClocks += c->vivadoClocks;
+                        total.matched += c->matched;
+                        total.mismatched += c->mismatched;
+                        total.unmatched += c->unmatched;
+                    }
                 }
-            pushStage({"Vivado clock report check",
-                       read == config.vivadoClockReports.size() ? StageStatus::Completed : StageStatus::Failed,
-                       std::to_string(read) + "/" + std::to_string(config.vivadoClockReports.size()) +
-                           " report(s), " + std::to_string(total.vivadoClocks) + " Vivado clock(s), " +
-                           std::to_string(total.matched) + " matched, " + std::to_string(total.mismatched) +
-                           " period mismatch(es), " + std::to_string(total.unmatched) + " unmatched"});
+                cancel.checkpoint();
+                pushStage({reportStage,
+                           read == config.vivadoClockReports.size() ? StageStatus::Completed : StageStatus::Failed,
+                           std::to_string(read) + "/" + std::to_string(config.vivadoClockReports.size()) + " report(s), " +
+                               std::to_string(total.vivadoClocks) + " Vivado clock(s), " +
+                               std::to_string(total.matched) + " matched, " + std::to_string(total.mismatched) +
+                               " period mismatch(es), " + std::to_string(total.unmatched) + " unmatched"});
+                for (auto& diagnostic : comparisonSink.take())
+                    sink.report(std::move(diagnostic));
+            }
+            catch (const OperationCancelled&) {
+                pushStage({reportStage, StageStatus::Cancelled, "analysis cancelled"});
+            }
         }
 
         // ---- Stages: CDC paths, synchronizers, rules and waivers ----
@@ -321,14 +381,6 @@ std::shared_ptr<const AnalysisResult> AnalysisSession::run(const ProjectConfig& 
         }
         if (result->cdc)
             progress.update(cdcStages.back(), 1.0);
-        result->view = std::move(view);
-        result->constraints = std::move(cons);
-        result->clocks = std::move(clocks);
-    }
-    else {
-        const auto status = cancel.cancelled() ? StageStatus::Cancelled : StageStatus::Failed;
-        pushStage({conStage, status, "not run (no Design IR)"});
-        pushStage({clkStage, status, "not run (no Design IR)"});
     }
     if (!result->cdc) {
         const auto status = cancel.cancelled() ? StageStatus::Cancelled : StageStatus::Failed;
