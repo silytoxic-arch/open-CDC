@@ -30,6 +30,10 @@
 
 验收检查阶段状态、取消后重试、混合语言临时文件清理及未取消运行的语料对照。详见 [前端与建域取消记录](progress/stage-pre-cdc-cancellation.md)。
 
+## 0.96.1 候选的 Gowin FIFO 占用量接口
+
+在原始 Tang Mega 138K Pro 音频工程中验证 Gowin FIFO 3.0 的写计数与近空标志，并用公开生成的网表核对端口时钟。原始 OV5640 工程的两个指针宽度已校正。详见 [Gowin FIFO 阶段记录](progress/stage-gowin-fifo-status.md)。
+
 ## 0.94.0 开发交付验收记录
 
 范围：接手开发计划 P0–P3，以及语料回归暴露的多驱动漏报修复。下表区分本机实测和远端检查；合并以 [PR #1 全部检查通过](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 为门禁，不能用单一平台结果替代。包作为验证/交付产物，不代表已发布 GitHub Release。

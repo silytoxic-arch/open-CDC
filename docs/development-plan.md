@@ -128,3 +128,7 @@ ctest --test-dir build/macos-cli --parallel 8 --output-on-failure --no-tests=err
 对固定百万寄存器工程复现了取消请求被忽略、阶段仍显示完成的问题。现在 CDC 分析及规则与豁免阶段会检查取消，界面能从取消恢复到空闲并重新分析同一项目。详见 [取消与重试阶段记录](progress/stage-cdc-cancellation.md)。
 
 前端、设计索引、约束解释及建域也各自响应取消。各阶段在完成后发布结果，第三方解析库调用保留调用边界。详见 [前端与建域取消记录](progress/stage-pre-cdc-cancellation.md)。
+
+## Gowin FIFO 占用量接口
+
+Tang Mega 138K Pro 的原始 SD 卡音频工程复现了 Gowin FIFO 写计数配置无法分析的问题。候选支持匹配公开封装的读写计数和单一常量近空阈值，并修正 FIFO 3.0 的深度编码。原始工程、端口时钟及回归范围见 [Gowin FIFO 阶段记录](progress/stage-gowin-fifo-status.md)。

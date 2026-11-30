@@ -152,8 +152,9 @@ printf '`define BUILD_DATE "261109"' > Atari800_MiSTer/build_id.v
 fetch_sparse TangNano-20K-example https://github.com/sipeed/TangNano-20K-example e23949a0a77381b94960cbc4e97a7c5e5ba8d222 nestang rgb_lcd/lcd_800_400/cross_bar hdmi
 # PicoTiny CPU and HDMI terminal, fetched only for analysis (not redistributed).
 fetch_sparse TangNano-9K-example https://github.com/sipeed/TangNano-9K-example c3b795799f23de91982be52db4273a8eea100cdb picotiny
-# OV5640 RGB camera crossing through the configured Gowin FIFO.
-fetch_sparse TangMega-138KPro-example https://github.com/sipeed/TangMega-138KPro-example d3cebf1703f1bcd06dca8a53bf2b660c86a5ec16 dvp_rgb/ov5640_480_272
+# OV5640 RGB camera and SD-card audio crossing through Gowin FIFOs.
+fetch_sparse TangMega-138KPro-example https://github.com/sipeed/TangMega-138KPro-example d3cebf1703f1bcd06dca8a53bf2b660c86a5ec16 \
+    dvp_rgb/ov5640_480_272 audio/audio_music
 # f32c/f32c (BSD-2-Clause): the f32c SoC on the ULX3S (ECP5) from its Lattice Diamond project (.ldf), VHDL: a CPU
 # whose clocked processes AND several enables with the edge, a true dual-port RAM in a shared variable, a ROM read from
 # an SREC file, two EHXPLLL; the preference file (.lpf) blocks the paths between the CPU and the pixel clock; rtl/ only
@@ -646,6 +647,8 @@ check TangNano-20K-example/nestang/nes.gprj "Instances: 122.*RTL     : 89 module
 # The original SDC declares the pixel clock independently of the serial PLL clock.
 check TangNano-20K-example/hdmi/hdmi.gprj "RTL     : 7 module bodies, 38 registers .* 0 unsupported construct\(s\).*Clocks  : 3 \(38/38 registers resolved\).*tmds_clk  \[constraint\].*period=13.468ns.*FE-GOWIN-IP-MODEL.*Gowin DVI TX 1.0.*Summary : 0 error\(s\), 2 warning\(s\).*CDC     : 11 crossing path\(s\), 0 synchronized, 11 unsynchronized.*6 path\(s\) need review"
 check TangMega-138KPro-example/dvp_rgb/ov5640_480_272/ov5640_480_272.gprj "RTL     : 14 module bodies, 84 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 5 \(84/84 registers resolved\).*period=111.111ns \(9 MHz\).*FE-GOWIN-IP-MODEL.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 7 crossing path\(s\), 5 synchronized, 2 unsynchronized"
+# The SD-card audio project has Wnum and a constant near-empty threshold. Its CST is physical-only.
+check TangMega-138KPro-example/audio/audio_music/audio_music.gprj "Clocks  : 3 \(78/78 registers resolved\).*10 source\(s\), 0 constraint file\(s\).*FE-GOWIN-IP-MODEL.*16 bits, depth 1024.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 6 crossing path\(s\), 2 synchronized, 4 unsynchronized.*4 path\(s\) at potential risk"
 check TangNano-9K-example/picotiny/project/picotiny.gprj "RTL     : 45 module bodies, 330 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 3 \(330/330 registers resolved\).*built-in models used for vendor primitives: CLKDIV, ELVDS_OBUF, OSER10, SP, rPLL.*Summary : 0 error\(s\), 1 warning\(s\).*CDC     : 2 crossing path\(s\), 0 synchronized, 2 unsynchronized.*2 path\(s\) at potential risk"
 # Original Gowin RGB LCD project: no timing file, PLL parameters supply 33 MHz.
 check TangNano-20K-example/rgb_lcd/lcd_800_400/cross_bar/800_480_cross_bar.gprj "RTL     : 4 module bodies, 12 registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 2 \\(12/12 registers resolved\\).*period=30.303ns \\(33 MHz\\).*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 0 crossing path"

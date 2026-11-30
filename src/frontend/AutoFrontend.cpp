@@ -959,11 +959,10 @@ public:
                     continue;
                 const bool fifo = type[2] == "fifo";
                 const auto stem = toUtf8(file.stem());
-                auto model = fifo ? modelFromGowinFifoText(config->utf8)
+                auto model = fifo ? modelFromGowinFifo(config->utf8, stem, source->utf8)
                                   : modelFromGowinDviTx(config->utf8, stem, source->utf8);
-                if (!model || (fifo && model.value().module != stem)) {
-                    auto d = model ? Diagnostic{"FE-GOWIN-IP", Severity::Error, "Gowin FIFO module does not match its source filename", {}, {}}
-                                   : std::move(model).error();
+                if (!model) {
+                    auto d = std::move(model).error();
                     d.location.file = toUtf8(ipc);
                     sink.report(std::move(d));
                     continue;
