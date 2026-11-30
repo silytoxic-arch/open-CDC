@@ -155,7 +155,11 @@ struct CdcPath {
     std::size_t structure = static_cast<std::size_t>(-1); ///< index into CdcResult::structures, if any
 
     std::vector<RuleHit> hits;
-    AnalysisStatus status = AnalysisStatus::Safe; ///< from the hits that are not waived
+    [[nodiscard]] bool toggleEventsNeedReview() const noexcept {
+        return syncType == SyncType::Toggle && !unverified.empty();
+    }
+
+    AnalysisStatus status = AnalysisStatus::Safe; ///< from unresolved conditions and hits that are not waived
     bool waived = false;           ///< every hit of this path is waived
     std::string fingerprint;       ///< stable id: hash of source, destination and pin names
 };

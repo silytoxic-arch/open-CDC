@@ -177,9 +177,15 @@ TEST_CASE("Toggle synchronizer with edge detection", "[cdc][toggle]") {
                      "endmodule\n");
     const auto& p = r.path("top.t", "top.s1");
     CHECK(p.syncType == SyncType::Toggle);
-    CHECK(p.syncStatus == SyncStatus::NecessaryConditionsVerified);
-    CHECK(noteContains(p, "detects toggles"));
+    CHECK(p.syncStatus == SyncStatus::ProtocolUnverified);
+    CHECK(p.status == AnalysisStatus::NeedsReview);
+    REQUIRE(p.unverified.size() == 1);
+    CHECK(p.unverified.front().find("minimum event spacing") != std::string::npos);
+    CHECK(noteContains(p, "possible edge detector"));
     CHECK(p.hits.empty());
+    const auto* structure = structureOf(r, p);
+    REQUIRE(structure);
+    CHECK(structure->status == SyncStatus::ProtocolUnverified);
 }
 
 TEST_CASE("Toggle without enable (t <= t ^ p) and without edge detector", "[cdc][toggle]") {
@@ -192,6 +198,8 @@ TEST_CASE("Toggle without enable (t <= t ^ p) and without edge detector", "[cdc]
     const auto& p = r.path("top.t", "top.s1");
     CHECK(p.syncType == SyncType::Toggle);
     CHECK(noteContains(p, "no register after the synchronizer compares"));
+    CHECK(p.syncStatus == SyncStatus::ProtocolUnverified);
+    CHECK(p.status == AnalysisStatus::NeedsReview);
 }
 
 TEST_CASE("Toggle negative: a level register is a plain two-flop path", "[cdc][toggle]") {
@@ -1000,7 +1008,10 @@ TEST_CASE("Toggle vector: independent event bits are not a multi-bit value", "[c
     const auto& p = r.path("top.t", "top.s1");
     CHECK(p.width == 2);
     CHECK(p.syncType == SyncType::Toggle);
-    CHECK(p.unverified.empty());
+    CHECK(p.syncStatus == SyncStatus::ProtocolUnverified);
+    CHECK(p.status == AnalysisStatus::NeedsReview);
+    REQUIRE(p.unverified.size() == 1);
+    CHECK(p.unverified.front().find("minimum event spacing") != std::string::npos);
     CHECK(r.hits("CDC-008") == 0);
 }
 

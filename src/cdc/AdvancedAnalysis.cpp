@@ -810,9 +810,13 @@ private:
             std::erase_if(p.unverified, [](const std::string& s) { return s.find("(CDC-008)") != std::string::npos; });
             p.notes.push_back("each of the " + std::to_string(p.width) +
                               " bits toggles on its own event: the bits are independent toggle synchronizers");
-            if (p.syncStatus == SyncStatus::ProtocolUnverified && p.unverified.empty())
-                p.syncStatus = SyncStatus::NecessaryConditionsVerified;
         }
+        // The chain can transfer a level, but two source transitions between
+        // destination samples cancel before any edge detector can see them.
+        p.unverified.push_back("when transitions carry events, each toggle must be sampled before the next source "
+                               "event; minimum event spacing and destination sampling are unverified");
+        if (p.syncStatus == SyncStatus::NecessaryConditionsVerified)
+            p.syncStatus = SyncStatus::ProtocolUnverified;
         return true;
     }
 
@@ -865,15 +869,15 @@ private:
                 for (const auto& bi : st_.sg.pinBits(c.reg, pin))
                     for (const auto& e : st_.sg.entries(bi, scratch))
                         if (stages.contains(e.node)) {
-                            p.notes.push_back("the destination detects toggles in '" + st_.sg.nodes()[c.reg].name +
-                                              "' (it compares two consecutive samples)");
+                            p.notes.push_back("destination logic in '" + st_.sg.nodes()[c.reg].name +
+                                              "' reads consecutive samples (possible edge detector)");
                             return;
                         }
             }
         }
         p.notes.push_back("no register after the synchronizer compares two consecutive samples (the edge "
-                          "detection may be combinational or outside the design): a level reader sees one change per "
-                          "event, not a pulse");
+                          "detection may be combinational or outside the design); a level reader observes only the "
+                          "sampled state");
     }
 
     /// Indexes for handshake / FIFO matching (built once).
