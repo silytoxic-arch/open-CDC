@@ -1,9 +1,11 @@
+#include "engine/Acceptance.h"
 #include "engine/AnalysisSession.h"
 #include "engine/ResultJson.h"
 
 #include "../TestUtil.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -31,6 +33,19 @@ public:
 
 private:
     std::mutex mutex_;
+};
+
+class CancelAtStage final : public ProgressSink {
+public:
+    CancelAtStage(CancellationToken& cancel, std::string_view target) : cancel_(cancel), target_(target) {}
+    void update(std::string_view stage, double) override {
+        if (stage == target_)
+            cancel_.cancel();
+    }
+
+private:
+    CancellationToken& cancel_;
+    std::string_view target_;
 };
 
 /// Frontend stub used to test the session independently of slang.
@@ -127,6 +142,91 @@ TEST_CASE("Session honours a cancelled token", "[engine][session]") {
     const auto* fe = findStage(*result, "Parse & elaborate");
     REQUIRE(fe);
     CHECK(fe->status == StageStatus::Cancelled);
+}
+
+TEST_CASE("Cancellation stops the frontend, constraints and clocks at their entry boundaries", "[engine][session]") {
+    const auto target = GENERATE("Parse & elaborate (frontend)", "Constraint reading (SDC/XDC subset)",
+                                 "Clock domain analysis");
+    const auto project = smokeProject();
+    AnalysisSession session;
+    CancellationToken cancel;
+    CancelAtStage progress(cancel, target);
+    const auto result = session.run(project, progress, cancel);
+    REQUIRE(result->wasCancelled());
+    CHECK_FALSE(result->clocks);
+    CHECK_FALSE(result->cdc);
+    CHECK(static_cast<bool>(result->design) == (std::string_view(target) != "Parse & elaborate (frontend)"));
+    CHECK(static_cast<bool>(result->constraints) == (std::string_view(target) == "Clock domain analysis"));
+    const auto* stopped = findStage(*result, target);
+    REQUIRE(stopped);
+    CHECK(stopped->status == StageStatus::Cancelled);
+    CHECK(std::ranges::count(result->stages, std::string(target), &StageReport::name) == 1);
+    CHECK_FALSE(evaluateAcceptance(*result).passed());
+
+    CancellationToken retryToken;
+    NullProgressSink retryProgress;
+    const auto retry = session.run(project, retryProgress, retryToken);
+    CHECK_FALSE(retry->wasCancelled());
+    REQUIRE(retry->cdc);
+    CHECK_FALSE(retry->cdc->paths.empty());
+}
+
+TEST_CASE("A cancelled frontend cannot publish partial diagnostics", "[engine][session]") {
+    class CancelWhileElaborating final : public frontend::IFrontend {
+    public:
+        explicit CancelWhileElaborating(CancellationToken& cancel) : cancel_(cancel) {}
+        Result<frontend::FrontendOutput> elaborate(const frontend::FrontendInput& input,
+                                                    DiagnosticSink& sink) override {
+            REQUIRE(input.cancellation == &cancel_);
+            sink.report({"FE-TEST-PARTIAL", Severity::Warning, "unfinished diagnostic", {}, {}});
+            cancel_.cancel();
+            input.checkpoint();
+            return frontend::FrontendOutput{};
+        }
+
+    private:
+        CancellationToken& cancel_;
+    };
+
+    CancellationToken cancel;
+    NullProgressSink progress;
+    AnalysisSession session(std::make_unique<CancelWhileElaborating>(cancel));
+    const auto result = session.run(smokeProject(), progress, cancel);
+    CHECK(result->wasCancelled());
+    CHECK_FALSE(result->elaboration);
+    CHECK(result->diagnostics.empty());
+}
+
+TEST_CASE("Cancellation with clocks available discards unfinished CDC and allows a fresh run", "[engine][session]") {
+    const auto cancelledStage = GENERATE("CDC path analysis", "CDC rule checks", "Waiver application");
+    const auto project = smokeProject();
+    AnalysisSession session;
+    CancellationToken cancel;
+    CancelAtStage progress(cancel, cancelledStage);
+    const auto cancelled = session.run(project, progress, cancel);
+    REQUIRE(cancelled->wasCancelled());
+    CHECK(cancelled->clocks);
+    CHECK_FALSE(cancelled->cdc);
+
+    const auto* stage = findStage(*cancelled, cancelledStage);
+    REQUIRE(stage);
+    CHECK(stage->status == StageStatus::Cancelled);
+    CHECK(std::ranges::count(cancelled->stages, std::string(cancelledStage), &StageReport::name) == 1);
+    const auto* cdcStage = findStage(*cancelled, "CDC path analysis");
+    REQUIRE(cdcStage);
+    CHECK(cdcStage->status == (stage == cdcStage ? StageStatus::Cancelled : StageStatus::Completed));
+    REQUIRE(findStage(*cancelled, "Waiver application"));
+    CHECK(findStage(*cancelled, "Waiver application")->status == StageStatus::Cancelled);
+    CHECK_FALSE(evaluateAcceptance(*cancelled).passed());
+    const auto report = nlohmann::json::parse(toJson(*cancelled));
+    CHECK(report["cdcAnalysisAvailable"] == false);
+
+    CancellationToken retryToken;
+    NullProgressSink retryProgress;
+    const auto retry = session.run(project, retryProgress, retryToken);
+    CHECK_FALSE(retry->wasCancelled());
+    REQUIRE(retry->cdc);
+    CHECK_FALSE(retry->cdc->paths.empty());
 }
 
 TEST_CASE("Session reports frontend failure", "[engine][session]") {

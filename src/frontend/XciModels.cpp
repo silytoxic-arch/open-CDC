@@ -12,6 +12,7 @@
 #include <cctype>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <mutex>
@@ -279,6 +280,8 @@ struct Port {
     bool countMsbs = false; ///< data count: the most significant bits (FIFO Generator), else the low bits
 };
 
+enum class FifoReadOutput { Bypass, Registered, ReadEnableRegistered };
+
 struct FifoSpec {
     std::string module;
     bool independent = true;
@@ -286,6 +289,8 @@ struct FifoSpec {
     unsigned memWidth = 1;
     unsigned stages = 2;
     bool fwft = false;
+    bool registeredOccupancy = false;
+    FifoReadOutput readOutput = FifoReadOutput::Bypass;
     long long progFull = 0, progEmpty = 0;
     std::vector<Port> ports;
 };
@@ -450,9 +455,25 @@ std::string generate(const FifoSpec& s, std::vector<std::string>& notes) {
     v << "  wire [AW:0] oc_rbin_n = oc_rbin + {{AW{1'b0}}, oc_re};\n"
       << "  always @(posedge " << R << ")\n"
       << "    if (" << rrst << ") begin oc_rbin <= 0; oc_rgray <= 0; end\n"
-      << "    else begin oc_rbin <= oc_rbin_n; oc_rgray <= (oc_rbin_n >> 1) ^ oc_rbin_n; end\n"
-      << "  always @(posedge " << R << ") if (oc_re) oc_rdata <= oc_mem[oc_rbin[AW-1:0]];\n"
-      << "  wire [AW:0] oc_rcount = oc_wqb - oc_rbin;\n";
+      << "    else begin oc_rbin <= oc_rbin_n; oc_rgray <= (oc_rbin_n >> 1) ^ oc_rbin_n; end\n";
+    std::string readData = "oc_rdata";
+    if (s.readOutput == FifoReadOutput::Bypass) {
+        v << "  always @(posedge " << R << ") if (oc_re) oc_rdata <= oc_mem[oc_rbin[AW-1:0]];\n";
+    }
+    else {
+        // In the generated Gowin B-SRAM, the read and the output clocks
+        // are the same. RdEn control connects OCE to the accepted read.
+        const auto outputEnable = s.readOutput == FifoReadOutput::ReadEnableRegistered ? "oc_re" : "oc_ov";
+        v << "  always @(posedge " << R << " or posedge " << rrst << ")\n"
+          << "    if (" << rrst << ") oc_rdata <= 0;\n"
+          << "    else if (oc_re) oc_rdata <= oc_mem[oc_rbin[AW-1:0]];\n"
+          << "  reg " << vec(MW) << " oc_registered_q = 0;\n"
+          << "  always @(posedge " << R << " or posedge " << rrst << ")\n"
+          << "    if (" << rrst << ") oc_registered_q <= 0;\n"
+          << "    else if (" << outputEnable << ") oc_registered_q <= oc_rdata;\n";
+        readData = "oc_registered_q";
+    }
+    v << "  wire [AW:0] oc_rcount = oc_wqb - oc_rbin;\n";
     const std::string emptyOut = s.fwft ? "~oc_ov" : "oc_empty";
 
     // registered status outputs
@@ -475,7 +496,7 @@ std::string generate(const FifoSpec& s, std::vector<std::string>& notes) {
             return c + "[" + std::to_string(p.width - 1) + ":0]";
         };
         switch (p.role) {
-            case Role::Dout: rhs = "oc_rdata[" + std::to_string(p.width - 1) + ":0]"; break;
+            case Role::Dout: rhs = readData + "[" + std::to_string(p.width - 1) + ":0]"; break;
             case Role::MField:
                 rhs = "oc_rdata[" + std::to_string(p.offset + p.width - 1) + ":" + std::to_string(p.offset) + "]";
                 break;
@@ -499,6 +520,17 @@ std::string generate(const FifoSpec& s, std::vector<std::string>& notes) {
                 rhs = p.vector ? std::to_string(p.width) + "'b0" : "1'b0";
                 zero.push_back(p.name);
                 break;
+        }
+        const bool writeStatus = p.role == Role::WrCount;
+        const bool readStatus = p.role == Role::RdCount || p.role == Role::ProgEmpty;
+        if (s.registeredOccupancy && (writeStatus || readStatus)) {
+            const auto reg = "oc_status_" + p.name;
+            v << "  reg " << (p.vector ? vec(p.width) + " " : std::string()) << reg << ";\n"
+              << "  always @(posedge " << (writeStatus ? W : R) << ")\n"
+              << "    if (" << (writeStatus ? wrst : rrst) << ") " << reg
+              << " <= " << (p.role == Role::ProgEmpty ? "1" : "0") << ";\n"
+              << "    else " << reg << " <= " << rhs << ";\n";
+            rhs = reg;
         }
         v << "  assign " << p.name << " = " << rhs << ";\n";
     }
@@ -5414,9 +5446,93 @@ Result<IpcFields> parseGowinIpc(std::string_view text) {
     return fields;
 }
 
+std::string withoutVerilogComments(const std::string& source) {
+    static const std::regex comments(R"(//[^\n]*|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)");
+    return std::regex_replace(source, comments, " ");
+}
+
+std::vector<std::string> gowinWrapperTokens(const std::string& source) {
+    static const std::regex token(R"(\\\S+|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|\S)");
+    const auto plain = withoutVerilogComments(source);
+    std::vector<std::string> result;
+    for (std::sregex_iterator it(plain.begin(), plain.end(), token), last; it != last; ++it)
+        result.push_back(it->str());
+    return result;
+}
+
+// Inspect only the plaintext around the protected body.
+std::optional<std::string> protectedGowinWrapper(const std::string& hdl) {
+    static const std::regex envelopeStart(R"((^|\n)[ \t]*`pragma protect begin_protected[ \t\r]*\n)");
+    static const std::regex envelopeEnd(R"((^|\n)[ \t]*`pragma protect end_protected[ \t\r]*\n)");
+    static const std::regex header(R"(\s*(?:`timescale[ \t]+[0-9]+[ \t]*[a-z]+[ \t]*/[ \t]*[0-9]+[ \t]*[a-z]+\s*)?)");
+    std::smatch begin, end;
+    if (!std::regex_search(hdl, begin, envelopeStart) ||
+        !std::regex_search(begin[0].second, hdl.cend(), end, envelopeEnd) ||
+        !std::regex_match(withoutVerilogComments(begin.prefix().str()), header) ||
+        end.suffix().length() > 4096)
+        return std::nullopt;
+    return end.suffix().str();
+}
+
+bool matchGowinFifoWrapper(const std::string& wrapper, FifoSpec& spec) {
+    const auto tokens = gowinWrapperTokens(wrapper);
+    auto next = tokens.begin();
+    auto take = [&](std::initializer_list<std::string_view> expected) {
+        for (const auto token : expected) {
+            if (next == tokens.end() || *next != token)
+                return false;
+            ++next;
+        }
+        return true;
+    };
+    auto takePort = [&](const std::vector<Port>& ports) -> const Port* {
+        if (next == tokens.end())
+            return nullptr;
+        const auto it = std::ranges::find(ports, *next++, &Port::name);
+        return it == ports.end() ? nullptr : &*it;
+    };
+    auto takeRange = [&](const Port& port) {
+        return !port.vector || take({"[", std::to_string(port.width - 1), ":", "0", "]"});
+    };
+    if (!take({"module", spec.module, "("}))
+        return false;
+    std::vector<Port> ordered;
+    std::set<std::string> names;
+    for (std::size_t i = 0; i < spec.ports.size(); ++i) {
+        const Port* port = takePort(spec.ports);
+        if (!port || !names.insert(port->name).second || !take({i + 1 == spec.ports.size() ? ")" : ","}))
+            return false;
+        ordered.push_back(*port);
+    }
+    if (!take({";"}))
+        return false;
+    for (const auto& port : ordered) {
+        if (!take({port.output ? "output" : "input"}) || !takeRange(port) || !take({port.name, ";"}))
+            return false;
+    }
+    if (!take({"wire", "VCC", ";", "wire", "GND", ";", "\\~fifo." + spec.module, "fifo_inst", "("}))
+        return false;
+    names.clear();
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+        if (!take({"."}))
+            return false;
+        const Port* port = takePort(ordered);
+        if (!port || !names.insert(port->name).second || !take({"(", port->name}) ||
+            !takeRange(*port) || !take({")", i + 1 == ordered.size() ? ")" : ","}))
+            return false;
+    }
+    if (!take({";", "VCC", "VCC_cZ", "(", ".", "V", "(", "VCC", ")", ")", ";",
+               "GND", "GND_cZ", "(", ".", "G", "(", "GND", ")", ")", ";",
+               "GSR", "GSR", "(", ".", "GSRI", "(", "VCC", ")", ")", ";", "endmodule"}) ||
+        next != tokens.end())
+        return false;
+    spec.ports = std::move(ordered);
+    return true;
+}
+
 } // namespace
 
-Result<XciModel> modelFromGowinFifoText(std::string_view text) {
+Result<XciModel> modelFromGowinFifo(std::string_view text, const std::string& stem, const std::string& hdl) {
     const auto parsed = parseGowinIpc(text);
     if (!parsed)
         return parsed.error();
@@ -5426,45 +5542,81 @@ Result<XciModel> modelFromGowinFifoText(std::string_view text) {
     };
     const std::map<std::string, std::string> required = {
         {"type", "fifo"}, {"version", "3.0"}, {"STANDARD_FIFO", "true"}, {"FWFT", "false"},
-        {"OUTPUT_REG", "false"}, {"RDEN_CTRL", "false"}, {"RESET", "true"}, {"RESET_SYNC", "true"},
-        {"COUNT_R", "false"}, {"COUNT_W", "false"}, {"ECC", "false"},
-        {"EN_ALEMPTY", "false"}, {"EN_ALFULL", "false"}, {"Read_Write_Check_on_RAM", "true"}};
+        {"RESET", "true"}, {"RESET_SYNC", "true"},
+        {"ECC", "false"}, {"EN_ALFULL", "false"}, {"Read_Write_Check_on_RAM", "true"}};
     for (const auto& [key, value] : required)
         if (!fields.contains(key) || fields.at(key) != value) return reject(key);
+    for (const std::string key : {"COUNT_R", "COUNT_W", "EN_ALEMPTY", "OUTPUT_REG", "RDEN_CTRL"})
+        if (!fields.contains(key) || (fields.at(key) != "true" && fields.at(key) != "false"))
+            return reject(key);
+    const bool almostEmpty = fields.at("EN_ALEMPTY") == "true";
+    const bool registeredOutput = fields.at("OUTPUT_REG") == "true";
+    const bool readEnableControl = fields.at("RDEN_CTRL") == "true";
+    if (readEnableControl && !registeredOutput)
+        return reject("RDEN_CTRL requires OUTPUT_REG");
+    if (registeredOutput && (!fields.contains("IMPL") || fields.at("IMPL") != "0"))
+        return reject("registered Q requires the B-SRAM implementation (IMPL=0)");
     const std::set<std::string> metadata = {"ipc_version", "file", "module", "target_device", "ALEMPTY", "ALFULL",
+        "ALEMPTY_SET", "COUNT_R", "COUNT_W", "EN_ALEMPTY", "OUTPUT_REG", "RDEN_CTRL",
         "DEPTH_R", "DEPTH_W", "SIZE_W", "IMPL", "IO_INSERTION", "LANG", "Synthesis_tool"};
     for (const auto& [key, value] : fields) {
         (void)value;
         if (!required.contains(key) && !metadata.contains(key)) return reject("unknown option " + key);
     }
-    if (!fields.contains("module") || !std::regex_match(fields.at("module"), std::regex("[A-Za-z_][A-Za-z0-9_]*")))
+    static const std::regex identifier("[A-Za-z_][A-Za-z0-9_]*");
+    if (!fields.contains("module") || fields.at("module") != stem || !std::regex_match(stem, identifier))
         return reject("module name");
-    auto integer = [&](const std::string& key) -> unsigned {
-        if (!fields.contains(key)) return 0;
+    auto integer = [&](const std::string& key) -> std::optional<unsigned> {
+        if (!fields.contains(key)) return std::nullopt;
         const auto& value = fields.at(key);
-        if (value.empty() || value.size() > 6 || value.find_first_not_of("0123456789") != std::string::npos) return 0;
+        if (value.empty() || value.size() > 6 || value.find_first_not_of("0123456789") != std::string::npos)
+            return std::nullopt;
         return static_cast<unsigned>(std::stoul(value));
     };
-    const auto depth = integer("DEPTH_W"), width = integer("SIZE_W");
-    if (depth < 2 || depth > 16 || integer("DEPTH_R") != depth || width < 1 || width > 1024)
+    const auto depthIndex = integer("DEPTH_W").value_or(0), width = integer("SIZE_W").value_or(0);
+    if (depthIndex < 2 || depthIndex > 16 || integer("DEPTH_R") != depthIndex || width < 1 || width > 1024)
         return reject("depth or width");
     FifoSpec spec;
-    spec.module = fields.at("module");
-    spec.depthBits = depth;
+    spec.module = stem;
+    // FIFO 3.0 encodes a depth selection index. For example, DEPTH_W=9
+    // generates WDEPTH=1024 and ASIZE=10.
+    spec.depthBits = depthIndex + 1;
     spec.memWidth = width;
+    spec.registeredOccupancy = true;
+    if (registeredOutput)
+        spec.readOutput = readEnableControl ? FifoReadOutput::ReadEnableRegistered : FifoReadOutput::Registered;
     spec.ports = {scalar("WrClk", false, Role::WrClk), scalar("RdClk", false, Role::RdClk),
                   scalar("Reset", false, Role::RstAsyncHigh), vectorPort("Data", false, width, Role::Din),
                   scalar("WrEn", false, Role::WrEn), scalar("RdEn", false, Role::RdEn),
                   vectorPort("Q", true, width, Role::Dout), scalar("Full", true, Role::Full),
                   scalar("Empty", true, Role::Empty)};
+    const unsigned depth = 1U << spec.depthBits;
+    if (fields.at("COUNT_W") == "true")
+        spec.ports.push_back(vectorPort("Wnum", true, spec.depthBits + 1, Role::WrCount));
+    if (fields.at("COUNT_R") == "true")
+        spec.ports.push_back(vectorPort("Rnum", true, spec.depthBits + 1, Role::RdCount));
+    if (almostEmpty) {
+        const auto threshold = integer("ALEMPTY_SET");
+        if (!fields.contains("ALEMPTY") || fields.at("ALEMPTY") != "0" || !threshold || *threshold >= depth)
+            return reject("expected an in-range single constant Almost_Empty threshold");
+        spec.progEmpty = *threshold;
+        spec.ports.push_back(scalar("Almost_Empty", true, Role::ProgEmpty));
+    }
+    const auto wrapper = protectedGowinWrapper(hdl);
+    if (!wrapper || !matchGowinFifoWrapper(*wrapper, spec))
+        return reject("public wrapper does not match the supported interface and wiring");
     XciModel model;
     model.module = spec.module;
     model.ip = "Gowin FIFO 3.0";
-    model.summary = "independent clocks, " + std::to_string(width) + " bits, depth " + std::to_string(1U << depth);
+    model.summary = "independent clocks, " + std::to_string(width) + " bits, depth " + std::to_string(depth);
     model.verilog = generate(spec, model.notes);
     model.verilog.erase(0, model.verilog.find('\n') + 1);
     model.verilog.insert(0, "// Generated by OpenCDC from a Gowin IPC: CDC model, not a functional model.\n");
     model.notes.push_back("CDC abstraction from IPC: Gray pointer synchronization and synchronized reset release; not a functional or implementation equivalence model");
+    if (registeredOutput)
+        model.notes.push_back(readEnableControl
+                                  ? "Q is registered in RdClk and advances on a successful read"
+                                  : "Q is registered in RdClk and advances one cycle after a successful read");
     return model;
 }
 
@@ -5476,9 +5628,15 @@ Result<XciModel> modelFromGowinDviTx(std::string_view text, const std::string& s
     auto reject = [](const std::string& why) -> Result<XciModel> {
         return Diagnostic{"FE-GOWIN-IP", Severity::Error, "Gowin DVI TX configuration not modelled: " + why, {}, {}};
     };
-    const IpcFields required = {{"ipc_version", "4"}, {"type", "dvi_tx"}, {"version", "1.0"},
-                                {"file", stem}, {"DISABLE_IO_INSERTION", "true"}, {"ELVDS", "false"},
-                                {"TLVDS", "true"}, {"LANG", "0"}, {"Synthesis_tool", "GowinSynthesis"}};
+    IpcFields required = {{"ipc_version", "4"}, {"type", "dvi_tx"}, {"version", "1.0"},
+                          {"file", stem}, {"DISABLE_IO_INSERTION", "true"}, {"ELVDS", "false"},
+                          {"TLVDS", "true"}, {"LANG", "0"}, {"Synthesis_tool", "GowinSynthesis"}};
+    // The Cam2DVI generator emits these two fields together. Its serializer
+    // uses the connected clocks, with the same public wrapper as the base mode.
+    if (fields.contains("USING_EXTERNAL_CLOCK") || fields.contains("RX_CLOCK_IN_FREQUENCY")) {
+        required.emplace("USING_EXTERNAL_CLOCK", "true");
+        required.emplace("RX_CLOCK_IN_FREQUENCY", "40");
+    }
     for (const auto& [key, value] : required)
         if (!fields.contains(key) || fields.at(key) != value)
             return reject(key);
@@ -5493,14 +5651,8 @@ Result<XciModel> modelFromGowinDviTx(std::string_view text, const std::string& s
     // Only substitute the known standalone generated wrapper. A stale IPC
     // must not replace a file with user logic, a different interface, or other
     // modules. Match the plaintext header and wrapper, never the encrypted body.
-    static const std::regex envelopeStart(R"((^|\n)[ \t]*`pragma protect begin_protected[ \t\r]*\n)");
-    static const std::regex envelopeEnd(R"((^|\n)[ \t]*`pragma protect end_protected[ \t\r]*\n)");
-    static const std::regex comments(R"(//[^\n]*|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)");
-    static const std::regex header(R"(\s*(?:`timescale[ \t]+[0-9]+[ \t]*[a-z]+[ \t]*/[ \t]*[0-9]+[ \t]*[a-z]+\s*)?)");
-    std::smatch begin, end;
-    if (!std::regex_search(hdl, begin, envelopeStart) ||
-        !std::regex_search(begin[0].second, hdl.cend(), end, envelopeEnd) ||
-        !std::regex_match(std::regex_replace(begin.prefix().str(), comments, ""), header))
+    const auto publicWrapper = protectedGowinWrapper(hdl);
+    if (!publicWrapper)
         return reject("expected a standalone protected source");
     static const std::pair<std::string_view, std::string_view> ports[] = {
         {"I_rst_n", "input"}, {"I_serial_clk", "input"}, {"I_rgb_clk", "input"}, {"I_rgb_vs", "input"},
@@ -5526,15 +5678,7 @@ Result<XciModel> modelFromGowinDviTx(std::string_view text, const std::string& s
                ".I_rgb_g(I_rgb_g[7:0]),.I_rgb_b(I_rgb_b[7:0]),.O_tmds_clk_p(O_tmds_clk_p),"
                ".O_tmds_clk_n(O_tmds_clk_n),.O_tmds_data_p(O_tmds_data_p[2:0]),.O_tmds_data_n(O_tmds_data_n[2:0]));"
                "VCC VCC_cZ(.V(VCC));GND GND_cZ(.G(GND));GSR GSR(.GSRI(VCC));endmodule";
-    auto tokens = [](const std::string& source) {
-        static const std::regex token(R"(\\\S+|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|\S)");
-        const auto plain = std::regex_replace(source, comments, " ");
-        std::vector<std::string> result;
-        for (std::sregex_iterator it(plain.begin(), plain.end(), token), last; it != last; ++it)
-            result.push_back(it->str());
-        return result;
-    };
-    if (end.suffix().length() > 4096 || tokens(end.suffix().str()) != tokens(wrapper))
+    if (gowinWrapperTokens(*publicWrapper) != gowinWrapperTokens(wrapper))
         return reject("public wrapper does not match the supported interface and wiring");
 
     XciModel model;

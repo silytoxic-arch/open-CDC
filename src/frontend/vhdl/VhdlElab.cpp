@@ -19,6 +19,7 @@ using ir::SigSpec;
 
 Elaborator::Elaborator(std::vector<SourceFileEntry>& files, DiagnosticSink& sink, ElabOptions opts)
     : files_(files), sink_(sink), opts_(std::move(opts)) {
+    checkpoint();
     root = newScope(nullptr, "root");
     createBuiltins();
     indexLibraries();
@@ -449,6 +450,7 @@ std::vector<Elaborator::PortSpec> Elaborator::portSpecs(const DesignUnit& entity
 ir::ModuleId Elaborator::bodyFor(const DesignUnit& entity, const DesignUnit& arch, const std::string& lib,
                                  Scope* entityScope, const std::vector<PortSpec>& ports, const std::string& canon,
                                  const std::string& params, Loc instLoc) {
+    checkpoint();
     std::string key = canon;
     for (const auto& p : ports) {
         if (p.type && p.type->isArray() && !p.type->indexRanges.empty() && p.type->indexRanges[0]) {
@@ -552,6 +554,7 @@ ir::ModuleId Elaborator::bodyFor(const DesignUnit& entity, const DesignUnit& arc
 
 void Elaborator::elaborateConcurrent(const std::vector<StmtPtr>& stmts, Scope& scope) {
     for (const auto& sp : stmts) {
+        checkpoint();
         const Stmt& s = *sp;
         switch (s.kind) {
             case StmtKind::Process: lowerProcess(s, scope); break;
@@ -625,6 +628,7 @@ void Elaborator::elaborateConcurrent(const std::vector<StmtPtr>& stmts, Scope& s
                 }
                 const std::string savedPrefix = body->prefix;
                 for (std::uint64_t k = 0; k < r->length(); ++k) {
+                    checkpoint();
                     const std::int64_t v = r->indexAt(k);
                     Scope* gsc = newScope(&scope, s.label.text);
                     Symbol* var = newSymbol(SymKind::Constant, s.loopVar.key, s.loopVar.text, s.loopVar.loc);
@@ -1257,10 +1261,11 @@ std::vector<frontend::DefinitionInfo> Elaborator::definitions() const {
 }
 
 std::shared_ptr<ir::Design> Elaborator::run(frontend::ElaborationSummary& summary) {
+    checkpoint();
     design_ = opts_.design ? opts_.design : std::make_shared<ir::Design>();
     summary.definitions = definitions();
     for (const ir::ModuleId id : elaborateTops())
-        design_->addTop(id);
+        design_->addTop(id, opts_.cancellation);
     for (auto top : design_->tops)
         summary.topInstances.push_back(makeInfo(*design_, top));
     summary.instanceCount = design_->instances.size();
