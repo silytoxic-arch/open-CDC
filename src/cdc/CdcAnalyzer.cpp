@@ -87,6 +87,8 @@ public:
         assignDomains();
         detail::findResetSynchronizers(st_);
         findCrossings();
+        if (!st_.result->paths.empty())
+            indexOutputReaders();
         checkOutputs();
         reportSourceSynchronous();
         buildChains();
@@ -94,7 +96,7 @@ public:
         detail::classifyResetPaths(st_);
         detail::recognizeProtocols(st_);
         detail::buildStructures(st_); // before convergence: reconvergence inside one FIFO is its protocol
-        detail::analyzeConvergence(st_);
+        detail::analyzeConvergence(st_, outputBits_);
         finish();
         st_.result->nodes = st_.sg.takeNodes();
         return st_.result;
@@ -719,6 +721,89 @@ private:
     // Synchronizer chains
     // ------------------------------------------------------------------
 
+    struct OutputReader {
+        std::uint32_t lo;
+        std::uint32_t hi;
+        std::uint32_t prefixHi;
+        BitRef port;
+    };
+
+    void indexOutputReaders() {
+        for (const auto top : st_.view.design().tops) {
+            const auto& body = st_.view.bodyOf(top);
+            for (const auto& p : body.ports) {
+                if (p.dir != PortDir::Out && p.dir != PortDir::InOut)
+                    continue;
+                for (std::uint32_t bit = 0; bit < body.net(p.net).width; ++bit) {
+                    const BitRef port{top, p.net, bit};
+                    const auto input = st_.sg.inputOf(st_.view.padInternal(port).value_or(port));
+                    ConeEntry scratch;
+                    bool readsRegister = false;
+                    bool readsMultipleBits = false;
+                    for (const auto& source : st_.sg.entries(input, scratch)) {
+                        if (!st_.isRegister(source.node))
+                            continue;
+                        readsMultipleBits = readsMultipleBits || readsRegister || source.lo != source.hi;
+                        readsRegister = true;
+                        if (st_.opt.minSyncStages > 1)
+                            outputReaders_[source.node].push_back({source.lo, source.hi, source.hi, port});
+                    }
+                    if (readsMultipleBits)
+                        outputBits_.push_back({port, input});
+                }
+            }
+        }
+        for (auto& [reg, reads] : outputReaders_) {
+            std::ranges::stable_sort(reads, {}, &OutputReader::lo);
+            for (std::size_t i = 1; i < reads.size(); ++i)
+                reads[i].prefixHi = std::max(reads[i].hi, reads[i - 1].prefixHi);
+        }
+    }
+
+    bool outputReadsStage(const BitRef& port, std::size_t reg, std::uint32_t bit) {
+        const auto root = st_.view.driver(st_.view.padInternal(port).value_or(port)).bit;
+        auto [entry, inserted] = exactOutputReads_.try_emplace(root);
+        if (inserted) {
+            // A cone's source interval can contain holes (q[0] ^ q[2]).
+            // Walk only the output cones queried for a multi-bit interval.
+            auto& bits = entry->second;
+            std::vector<BitRef> pending{root};
+            std::unordered_set<BitRef, graph::BitRefHash> seen;
+            while (!pending.empty()) {
+                const auto driver = st_.view.driver(pending.back());
+                pending.pop_back();
+                if (!seen.insert(driver.bit).second)
+                    continue;
+                if (driver.kind == DriverKind::Register) {
+                    const auto g = st_.view.globalRegister(driver.bit.inst, driver.index);
+                    bits.emplace_back(g, driver.bit.bit - st_.sg.nodes()[g].first.bit);
+                }
+                else if (driver.kind == DriverKind::Cell) {
+                    for (const auto& input : st_.sg.cellInputs(driver.bit.inst, driver.index, driver.bit.bit))
+                        pending.push_back(input.bit);
+                }
+            }
+            std::ranges::sort(bits);
+        }
+        return std::ranges::binary_search(entry->second, detail::StageRef{reg, bit});
+    }
+
+    std::optional<BitRef> outputReader(std::size_t reg, std::uint32_t bit) {
+        const auto readers = outputReaders_.find(SeqGraph::registerNode(reg));
+        if (readers == outputReaders_.end())
+            return std::nullopt;
+        const auto& reads = readers->second;
+        auto after = std::ranges::upper_bound(reads, bit, {}, &OutputReader::lo);
+        while (after != reads.begin()) {
+            const auto& reader = *--after;
+            if (reader.prefixHi < bit)
+                break;
+            if (reader.hi >= bit && (reader.lo == reader.hi || outputReadsStage(reader.port, reg, bit)))
+                return reader.port;
+        }
+        return std::nullopt;
+    }
+
     void buildChains() {
         // Level-by-level consumer queries: first stages, then the registers they feed directly.
         std::vector<std::uint32_t> level;
@@ -740,7 +825,7 @@ private:
         }
     }
 
-    Chain chainFrom(std::size_t g, std::uint32_t bit) const {
+    Chain chainFrom(std::size_t g, std::uint32_t bit) {
         Chain ch;
         ch.stages.emplace_back(g, bit);
         std::size_t curReg = g;
@@ -763,13 +848,16 @@ private:
                 else
                     others += c.bitEnd - c.bit + 1;
             }
-            if (others > 0) {
+            const auto earlyOutput = s + 1 < st_.opt.minSyncStages ? outputReader(curReg, curBit) : std::nullopt;
+            if (others > 0 || earlyOutput) {
                 // A stage read by other logic once the minimum number of stages
                 // is reached is the synchronizer output: the chain ends there
                 // (s1 -> s2 -> s3 with pulse = s2 ^ s3: s3 is an edge-detector delay).
                 if (s >= 1 && s + 1 >= st_.opt.minSyncStages)
                     break;
                 ch.fanoutIssueStages.push_back(s);
+                if (earlyOutput && !ch.earlyOutput)
+                    ch.earlyOutput = earlyOutput;
                 if (s == 0)
                     ch.extraFanoutFirst = others;
             }
@@ -852,8 +940,9 @@ private:
             // first register is qualified data (pass 2), not a chain behind logic.
             if (!st_.allDirect[i] && findQualifier(p))
                 continue;
-            const bool firstStageFanout =
-                std::ranges::any_of(chains, [](const Chain& c) { return c.extraFanoutFirst > 0; });
+            const bool firstStageFanout = std::ranges::any_of(chains, [](const Chain& c) {
+                return !c.fanoutIssueStages.empty() && c.fanoutIssueStages.front() == 0;
+            });
             bool middleFanout = false;
             for (const auto& c : chains)
                 for (const auto s : c.fanoutIssueStages)
@@ -878,9 +967,15 @@ private:
             const bool attrs = std::ranges::all_of(c0.stages, [&](const auto& stg) { return hasAsyncRegAttr(stg.first); });
             p.notes.push_back(attrs ? "all stages carry the ASYNC_REG attribute"
                                     : "not all stages carry an ASYNC_REG attribute (recommended for FPGA place & route)");
-            if (firstStageFanout)
+            if (c0.extraFanoutFirst > 0)
                 p.notes.push_back("the first stage also drives " + std::to_string(c0.extraFanoutFirst) +
                                   " other register input(s): those readers see a possibly metastable value");
+            const auto tapped = std::ranges::find_if(chains, [](const Chain& c) { return c.earlyOutput.has_value(); });
+            if (tapped != chains.end()) {
+                p.conditions.push_back({std::string(kConditionNoEarlyOutput), false});
+                p.notes.push_back("top-level output '" + st_.view.name(*tapped->earlyOutput) +
+                                  "' observes a stage before the required synchronizer depth");
+            }
             const bool ok = std::ranges::all_of(p.conditions, [](const Condition& c) { return c.satisfied; });
             if (!ok) {
                 p.syncStatus = SyncStatus::StructureRecognized;
@@ -1143,6 +1238,9 @@ private:
     static constexpr std::size_t kMaxGroupMembers = 8;
 
     State st_;
+    std::vector<detail::OutputBit> outputBits_;
+    std::unordered_map<std::uint32_t, std::vector<OutputReader>> outputReaders_;
+    std::unordered_map<BitRef, std::vector<detail::StageRef>, graph::BitRefHash> exactOutputReads_;
     std::map<std::tuple<std::uint32_t, std::uint32_t, int, std::size_t>, std::size_t> resetGroups_;
     struct Exception {
         std::set<std::uint32_t> from;

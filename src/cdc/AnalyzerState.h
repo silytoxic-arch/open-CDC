@@ -21,11 +21,17 @@ inline constexpr std::uint32_t kMaxStages = 8;
 
 using StageRef = std::pair<std::size_t, std::uint32_t>; ///< (global register, bit)
 
+struct OutputBit {
+    graph::BitRef port;
+    BitInput input;
+};
+
 /// One synchronizer chain starting at a destination register bit.
 struct Chain {
     std::vector<StageRef> stages;
     std::vector<std::uint32_t> fanoutIssueStages; ///< stage indexes (0-based) with extra fanout
-    std::size_t extraFanoutFirst = 0;             ///< other readers of the first stage
+    std::size_t extraFanoutFirst = 0;             ///< other register readers of the first stage
+    std::optional<graph::BitRef> earlyOutput;     ///< top-level output before the configured minimum stage
 };
 
 /// Output (stage >= 2) of a recognized flop-chain synchronizer.
@@ -40,6 +46,7 @@ struct SyncOut {
 struct ResetChain {
     std::vector<StageRef> stages;
     std::vector<Condition> conditions;
+    std::vector<std::string> unverified;
     std::size_t protectedRegisters = 0; ///< registers whose asynchronous reset is driven by the last stage
     [[nodiscard]] bool ok() const {
         for (const auto& c : conditions)
@@ -126,7 +133,7 @@ void classifyResetPaths(State& st);
 void recognizeProtocols(State& st);
 /// Reconvergence (CDC-005), combined bit-wise synchronized bits (CDC-008)
 /// and clocks mixed in a crossing's logic (CDC-009).
-void analyzeConvergence(State& st);
+void analyzeConvergence(State& st, std::span<const OutputBit> outputs);
 /// Groups the synchronized paths into CdcResult::structures.
 void buildStructures(State& st);
 

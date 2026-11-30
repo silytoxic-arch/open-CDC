@@ -1087,7 +1087,11 @@ SeqGraph::dataAlternatives(std::size_t globalReg, std::uint32_t bit, const Famil
     const auto root = view_.bitOf(inst0, reg.d, bit);
     if (!root)
         return Family{0};
+    return bitAlternatives(*root, ops, cache);
+}
 
+std::optional<std::vector<std::uint32_t>> SeqGraph::bitAlternatives(const BitRef& root, const FamilyOps& ops,
+                                                                   FamilyCache& cache) const {
     constexpr int kMaxDepth = 48; // logic levels; deeper cones fall back to the label union
     if (cache.used > cache.budget)
         return std::nullopt;
@@ -1305,7 +1309,7 @@ SeqGraph::dataAlternatives(std::size_t globalReg, std::uint32_t bit, const Famil
         return out;
     };
 
-    Family f = ofBit(*root, 0);
+    Family f = ofBit(root, 0);
     if (aborted)
         return std::nullopt;
     return capped(std::move(f));
