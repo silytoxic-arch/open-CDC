@@ -401,6 +401,7 @@ void BodyBuilder::assignTargets(const std::vector<LTarget>& targets, const SigSp
 // ============================================================================
 
 void BodyBuilder::exec(const sast::Statement& s, ProcState& st) {
+    owner_.checkpoint();
     using SK = sast::StatementKind;
     ProcGuard guard(proc_, &st);
     if (st.returned)

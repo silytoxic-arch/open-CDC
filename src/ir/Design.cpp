@@ -1,4 +1,5 @@
 #include "ir/Design.h"
+#include "core/Progress.h"
 
 #include <algorithm>
 #include <cassert>
@@ -262,9 +263,12 @@ void resolveInternalDrivers(ModuleBody& body) {
 
 } // namespace
 
-InstanceId Design::addTop(ModuleId topBody) {
-    for (auto& b : bodies)
+InstanceId Design::addTop(ModuleId topBody, const CancellationToken* cancellation) {
+    for (auto& b : bodies) {
+        if (cancellation)
+            cancellation->checkpoint();
         resolveInternalDrivers(b);
+    }
     const auto& tb = body(topBody);
     const InstanceId top = addInstance(tb.name, tb.name, topBody, InstanceId{}, 0);
     tops.push_back(top);
@@ -272,6 +276,8 @@ InstanceId Design::addTop(ModuleId topBody) {
     // Iterative depth-first expansion (deep hierarchies must not overflow the stack).
     std::vector<InstanceId> stack{top};
     while (!stack.empty()) {
+        if (cancellation)
+            cancellation->checkpoint();
         const InstanceId cur = stack.back();
         stack.pop_back();
         const ModuleId curBody = instances[cur.index()].body;
@@ -279,6 +285,8 @@ InstanceId Design::addTop(ModuleId topBody) {
         const auto childCount = body(curBody).children.size();
         std::vector<InstanceId> created;
         for (std::size_t i = 0; i < childCount; ++i) {
+            if (cancellation)
+                cancellation->checkpoint();
             const auto& child = body(curBody).children[i];
             if (!child.body.valid())
                 continue; // unknown module: listed in ChildInstance, no subtree
