@@ -64,3 +64,11 @@ module vector_word_register(input clk_a, clk_b, input [1:0] data, output reg inv
     always @(posedge clk_a) source <= data;
     always @(posedge clk_b) begin stage1 <= source; stage2 <= stage1; invalid <= ~^stage2; end
 endmodule
+
+module vector_word_dynamic(input clk_a, clk_b, input [31:0] data, input [4:0] index,
+                           output wire selected);
+    reg [31:0] source, stage1, stage2;
+    always @(posedge clk_a) source <= data;
+    always @(posedge clk_b) begin stage1 <= source; stage2 <= stage1; end
+    assign selected = stage2[index];
+endmodule

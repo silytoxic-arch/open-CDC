@@ -319,7 +319,8 @@ file(COPY "${CMAKE_CURRENT_LIST_DIR}/../reference/multibit-output/vector_output.
           "${CMAKE_CURRENT_LIST_DIR}/../reference/multibit-output/clocks.sdc" DESTINATION "${word_work}")
 file(READ "${word_work}/clocks.sdc" word_clocks)
 file(WRITE "${word_work}/pipelined.sdc" "${word_clocks}set_input_delay -clock clk_b 0 [get_ports mask]\n")
-foreach(top IN ITEMS vector_output vector_word vector_register vector_word_register vector_exclusive vector_separate)
+foreach(top IN ITEMS vector_output vector_word vector_register vector_word_register vector_word_dynamic
+                     vector_exclusive vector_separate)
     file(WRITE "${word_work}/${top}.ocdc.json"
         "{\"format\":\"opencdc-project\",\"version\":1,\"top\":\"${top}\","
         "\"sources\":[\"vector_output.v\"],\"constraints\":[\"clocks.sdc\"]}\n")
@@ -334,8 +335,8 @@ file(WRITE "${word_work}/vector_guarded.ocdc.json"
     "\"sources\":[\"vector_output.v\"],\"constraints\":[\"pipelined.sdc\"]}\n")
 
 foreach(case IN ITEMS vector_output vector_word vector_register vector_word_register vector_pipelined-1
-                      vector_exclusive vector_guarded vector_separate vector_pipelined-0)
-    if(case MATCHES "exclusive|guarded|separate|-0$")
+                      vector_exclusive vector_guarded vector_separate vector_word_dynamic vector_pipelined-0)
+    if(case MATCHES "exclusive|guarded|separate|dynamic|-0$")
         set(expected_status "needs-review")
         expect_blocked(multibit-output/${case} 5 paths-need-review)
     else()
