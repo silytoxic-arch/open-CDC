@@ -428,6 +428,7 @@ void findResetSynchronizers(State& st) {
     const auto& sg = st.sg;
     std::vector<ResetWalk> walks;
     for (std::size_t g = 0; g < st.view.registerCount(); ++g) {
+        st.checkpoint();
         if (st.domain[g].empty() || sg.pinBits(g, Pin::AsyncReset).empty())
             continue;
         if (!sg.pinBits(g, Pin::Enable).empty() || !sg.pinBits(g, Pin::SyncReset).empty())
@@ -455,6 +456,7 @@ void findResetSynchronizers(State& st) {
         level.erase(std::unique(level.begin(), level.end()), level.end());
         st.queryConsumers(level);
         for (auto& w : walks) {
+            st.checkpoint();
             if (w.done)
                 continue;
             const auto [curReg, curBit] = w.stages.back();
@@ -493,6 +495,7 @@ void findResetSynchronizers(State& st) {
     st.queryConsumers(lasts);
 
     for (auto& w : walks) {
+        st.checkpoint();
         const auto [lastReg, lastBit] = w.stages.back();
         std::set<std::size_t> protectedRegs;
         for (const auto& c : st.consumersOf(lastReg))
@@ -537,6 +540,7 @@ void findResetSynchronizers(State& st) {
 void classifyResetPaths(State& st) {
     const auto& nodes = st.sg.nodes();
     for (std::size_t i = 0; i < st.result->paths.size(); ++i) {
+        st.checkpoint();
         CdcPath& p = st.result->paths[i];
         if (p.pin != Pin::AsyncReset)
             continue;
@@ -601,6 +605,7 @@ public:
         std::vector<std::uint32_t> toggleLasts;
         checkSplitGray();
         for (std::size_t i = 0; i < paths.size(); ++i) {
+            st_.checkpoint();
             CdcPath& p = paths[i];
             if (p.pin != Pin::Data || !isChainType(p.syncType) || !st_.isRegister(p.srcNode) ||
                 st_.isConstantDataFlop(p.srcNode) || p.syncType == SyncType::Gray)
@@ -620,9 +625,11 @@ public:
         }
         indexBackPaths();
         prefetchDownstream(2);
-        for (std::size_t i = 0; i < paths.size(); ++i)
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            st_.checkpoint();
             if (paths[i].syncType == SyncType::QualifiedData)
                 checkHandshake(i);
+        }
     }
 
 private:
@@ -872,6 +879,7 @@ private:
         auto& paths = st_.result->paths;
         std::map<std::tuple<std::size_t, std::uint32_t, int>, std::vector<std::size_t>> groups;
         for (std::size_t i = 0; i < paths.size(); ++i) {
+            st_.checkpoint();
             const CdcPath& p = paths[i];
             const bool levelChain = p.syncType == SyncType::TwoFlop || p.syncType == SyncType::ThreeFlop ||
                                     p.syncType == SyncType::MultiFlop;
@@ -990,6 +998,7 @@ private:
     void indexBackPaths() {
         const auto& paths = st_.result->paths;
         for (std::size_t k = 0; k < paths.size(); ++k) {
+            st_.checkpoint();
             const CdcPath& p = paths[k];
             if (p.pin != Pin::Data || !isChainType(p.syncType) || p.srcUnclocked)
                 continue;
@@ -1007,6 +1016,7 @@ private:
         std::unordered_set<std::uint32_t> seen;
         std::vector<std::uint32_t> level;
         for (std::size_t i = 0; i < st_.result->paths.size(); ++i) {
+            st_.checkpoint();
             if (st_.result->paths[i].syncType != SyncType::QualifiedData)
                 continue;
             if (auto q = st_.qualifierPath.find(i); q != st_.qualifierPath.end())
@@ -1280,6 +1290,7 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
 
     // Clocks mixed into the crossing's logic (CDC-009).
     for (auto& p : paths) {
+        st.checkpoint();
         if (!p.throughLogic || p.srcUnclocked || p.pin == Pin::AsyncReset)
             continue;
         std::set<std::string> names;
@@ -1314,6 +1325,7 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
     // are one value, not reconvergence (and not CDC-008, which needs level chains).
     std::map<std::tuple<std::uint32_t, std::uint32_t, int>, std::vector<std::size_t>> split;
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        st.checkpoint();
         const CdcPath& p = paths[i];
         const bool levelChain = p.syncType == SyncType::TwoFlop || p.syncType == SyncType::ThreeFlop ||
                                 p.syncType == SyncType::MultiFlop || p.syncType == SyncType::Gray;
@@ -1348,6 +1360,7 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
     std::map<StageRef, std::vector<std::size_t>> lastOf; // last stage bit -> paths
     std::vector<std::uint32_t> lastRegs;
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        st.checkpoint();
         const CdcPath& p = paths[i];
         if (p.pin != Pin::Data || !isChainType(p.syncType) || st.isConstantDataFlop(p.srcNode))
             continue;
@@ -1395,6 +1408,7 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
     std::unordered_set<std::size_t> seenAtZero;
     std::vector<std::size_t> frontier;
     for (const auto reg : lastRegs) {
+        st.checkpoint();
         for (const auto& c : st.consumersOf(reg)) {
             if (c.pin == Pin::AsyncReset || st.domain[c.reg] != st.domain[reg])
                 continue;
@@ -1796,6 +1810,7 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
         st.queryConsumers(query);
         std::vector<std::size_t> next;
         for (const auto n : query) {
+            st.checkpoint();
             const std::size_t reg = n;
             const BitLabels src = labels[reg];
             const auto whole = src.contains(kWhole) ? src.at(kWhole) : 0U;
@@ -1904,6 +1919,7 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
     };
     std::size_t outputPoints = 0;
     for (const auto& out : outputs) {
+        st.checkpoint();
         std::vector<std::pair<std::size_t, std::uint32_t>> byDomain;
         ConeEntry scratch;
         for (const auto& source : st.sg.entries(out.input, scratch)) {
@@ -1987,6 +2003,7 @@ void buildStructures(State& st) {
     // Handshakes and FIFOs first: they include their request/acknowledge paths.
     std::map<std::tuple<SyncType, std::size_t, std::size_t>, std::size_t> protocol;
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        st.checkpoint();
         const CdcPath& p = paths[i];
         if (p.syncType != SyncType::Handshake && p.syncType != SyncType::AsyncFifo)
             continue;
@@ -2018,6 +2035,7 @@ void buildStructures(State& st) {
     // update/acknowledge flags, reset synchronizers between the same two
     // clocks, inside the instance of its memory) belong to the FIFO.
     for (std::size_t s = 0; s < res.structures.size(); ++s) {
+        st.checkpoint();
         if (res.structures[s].type != SyncType::AsyncFifo || res.structures[s].paths.empty())
             continue;
         const CdcPath& m = paths[res.structures[s].paths.front()];
@@ -2029,6 +2047,7 @@ void buildStructures(State& st) {
         if (std::ranges::count(scope, '.') < 2)
             continue;
         for (std::size_t i = 0; i < paths.size(); ++i) {
+            st.checkpoint();
             const CdcPath& p = paths[i];
             if (p.syncType == SyncType::None || p.pin == Pin::AsyncReset)
                 continue;
@@ -2044,6 +2063,7 @@ void buildStructures(State& st) {
         }
     }
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        st.checkpoint();
         const CdcPath& p = paths[i];
         if (p.syncType == SyncType::None || p.structure != kNoIndex)
             continue;

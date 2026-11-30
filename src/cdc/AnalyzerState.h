@@ -58,14 +58,16 @@ struct ResetChain {
 
 struct State {
     State(const graph::DesignView& v, const clock::ClockModel& c, const constraints::ConstraintSet& k,
-          const CdcOptions& o, DiagnosticSink& s)
-        : view(v), clocks(c), cons(k), opt(o), sink(s), sg(v, s), result(std::make_shared<CdcResult>()) {}
+          const CdcOptions& o, DiagnosticSink& s, const CancellationToken& token)
+        : view(v), clocks(c), cons(k), opt(o), sink(s), cancel(token), sg(v, s, &token),
+          result(std::make_shared<CdcResult>()) {}
 
     const graph::DesignView& view;
     const clock::ClockModel& clocks;
     const constraints::ConstraintSet& cons;
     const CdcOptions& opt;
     DiagnosticSink& sink;
+    const CancellationToken& cancel;
     SeqGraph sg;
     std::shared_ptr<CdcResult> result;
 
@@ -79,6 +81,8 @@ struct State {
     std::unordered_map<std::size_t, std::size_t> resetChainOf; ///< stage register -> reset chain
 
     // --- helpers -------------------------------------------------------
+
+    void checkpoint() const { cancel.checkpoint(); }
 
     /// Consumers of a register node (must have been queried).
     [[nodiscard]] const std::vector<Consumer>& consumersOf(std::size_t g) const {

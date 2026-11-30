@@ -80,24 +80,33 @@ std::string fingerprintOf(std::string_view a, std::string_view b, std::string_vi
 class Analyzer {
 public:
     Analyzer(const graph::DesignView& view, const clock::ClockModel& clocks, const constraints::ConstraintSet& cons,
-             const CdcOptions& options, DiagnosticSink& sink)
-        : st_(view, clocks, cons, options, sink) {}
+             const CdcOptions& options, DiagnosticSink& sink, const CancellationToken& cancel)
+        : st_(view, clocks, cons, options, sink, cancel) {}
 
     std::shared_ptr<CdcResult> run() {
         assignDomains();
+        st_.checkpoint();
         detail::findResetSynchronizers(st_);
+        st_.checkpoint();
         findCrossings();
+        st_.checkpoint();
         if (!st_.result->paths.empty())
             indexOutputReaders();
         checkOutputs();
         reportSourceSynchronous();
+        st_.checkpoint();
         buildChains();
+        st_.checkpoint();
         classify();
         detail::classifyResetPaths(st_);
+        st_.checkpoint();
         detail::recognizeProtocols(st_);
+        st_.checkpoint();
         detail::buildStructures(st_); // before convergence: reconvergence inside one FIFO is its protocol
+        st_.checkpoint();
         detail::analyzeConvergence(st_, outputBits_);
         finish();
+        st_.checkpoint();
         st_.result->nodes = st_.sg.takeNodes();
         return st_.result;
     }
@@ -111,6 +120,7 @@ private:
         const auto& nodes = st_.sg.nodes();
         st_.domain.assign(nodes.size(), {});
         for (std::size_t g = 0; g < st_.view.registerCount(); ++g) {
+            st_.checkpoint();
             const auto& rc = st_.clocks.registers.at(g);
             if (rc.status == clock::ClockStatus::Resolved)
                 st_.domain[g] = rc.clocks;
@@ -381,6 +391,7 @@ private:
         std::size_t unclocked = 0;
         const auto& nodes = st_.sg.nodes();
         for (std::size_t g = 0; g < st_.view.registerCount(); ++g) {
+            st_.checkpoint();
             const auto& dstDomain = st_.domain[g];
             // Whether a source node needs recording for this destination:
             // crossing, or without a clock domain on either side (reported).
@@ -423,11 +434,16 @@ private:
                             it->allDirect = false;
                     }
                 };
-                for (std::uint32_t i = 0; i < bits.size(); ++i)
+                for (std::uint32_t i = 0; i < bits.size(); ++i) {
+                    if (i != 0 && i % 256 == 0)
+                        st_.checkpoint();
                     if (!bits[i].isDirect() && bits[i].cone != 0)
                         byCone[bits[i].cone].push_back(i);
+                }
                 // in bit order, a cone at its first bit: the sources are met in the same order
                 for (std::uint32_t i = 0; i < bits.size(); ++i) {
+                    if (i != 0 && i % 256 == 0)
+                        st_.checkpoint();
                     const BitInput& bi = bits[i];
                     if (bi.isDirect() || bi.cone == 0)
                         record(bi, std::span<const std::uint32_t>(&i, 1));
@@ -438,6 +454,7 @@ private:
                     for (auto& a : aggs)
                         std::ranges::sort(a.dstBits);
                 for (auto& a : aggs) {
+                    st_.checkpoint();
                     const auto& srcDomain = st_.domain[a.node];
                     if (dstDomain.empty()) {
                         if (!srcDomain.empty())
@@ -735,6 +752,7 @@ private:
                 if (p.dir != PortDir::Out && p.dir != PortDir::InOut)
                     continue;
                 for (std::uint32_t bit = 0; bit < body.net(p.net).width; ++bit) {
+                    st_.checkpoint();
                     const BitRef port{top, p.net, bit};
                     const auto input = st_.sg.inputOf(st_.view.padInternal(port).value_or(port));
                     ConeEntry scratch;
@@ -770,6 +788,7 @@ private:
             std::vector<BitRef> pending{root};
             std::unordered_set<BitRef, graph::BitRefHash> seen;
             while (!pending.empty()) {
+                st_.checkpoint();
                 const auto driver = st_.view.driver(pending.back());
                 pending.pop_back();
                 if (!seen.insert(driver.bit).second)
@@ -922,6 +941,7 @@ private:
             if (!st_.allDirect[i])
                 order.push_back(i);
         for (const std::size_t i : order) {
+            st_.checkpoint();
             CdcPath& p = paths[i];
             if (p.pin != Pin::Data)
                 continue;
@@ -1217,6 +1237,7 @@ private:
         auto& stats = st_.result->stats;
         stats.paths = st_.result->paths.size();
         for (auto& p : st_.result->paths) {
+            st_.checkpoint();
             const bool multi = p.width > 1;
             const bool data = p.pin == Pin::Data &&
                               (p.syncType == SyncType::None || p.syncType == SyncType::QualifiedData ||
@@ -1261,8 +1282,9 @@ private:
 
 std::shared_ptr<CdcResult> analyzeCdc(const graph::DesignView& view, const clock::ClockModel& clocks,
                                       const constraints::ConstraintSet& constraints, const CdcOptions& options,
-                                      DiagnosticSink& sink) {
-    Analyzer a(view, clocks, constraints, options, sink);
+                                      DiagnosticSink& sink, const CancellationToken& cancel) {
+    cancel.checkpoint();
+    Analyzer a(view, clocks, constraints, options, sink, cancel);
     return a.run();
 }
 

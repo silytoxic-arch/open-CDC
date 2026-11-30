@@ -37,7 +37,9 @@ bool isPerBit(CellKind k) {
 
 } // namespace
 
-SeqGraph::SeqGraph(const graph::DesignView& view, DiagnosticSink& sink) : view_(view), sink_(sink) {
+SeqGraph::SeqGraph(const graph::DesignView& view, DiagnosticSink& sink, const CancellationToken* cancel)
+    : view_(view), sink_(sink), cancel_(cancel) {
+    checkpoint();
     offsets_ = {0, 0}; // id 0 = empty set
     nextInBucket_ = {0};
     const auto& d = view.design();
@@ -51,6 +53,7 @@ SeqGraph::SeqGraph(const graph::DesignView& view, DiagnosticSink& sink) : view_(
         const auto& node = d.instances[i];
         const auto& body = d.body(node.body);
         for (std::size_t r = 0; r < body.registers.size(); ++r) {
+            checkpoint();
             const auto& reg = body.registers[r];
             const auto g = view.globalRegister(inst, r);
             const auto& ch = reg.q.chunks().front();
@@ -72,6 +75,7 @@ SeqGraph::SeqGraph(const graph::DesignView& view, DiagnosticSink& sink) : view_(
         const auto& node = d.instances[i];
         const auto& body = d.body(node.body);
         for (std::size_t l = 0; l < body.latches.size(); ++l) {
+            checkpoint();
             const auto& lat = body.latches[l];
             const auto& ch = lat.q.chunks().front();
             SourceNode n;
@@ -90,6 +94,7 @@ SeqGraph::SeqGraph(const graph::DesignView& view, DiagnosticSink& sink) : view_(
     pins_.resize(view.registerCount());
     neverLoads_.assign(view.registerCount(), false);
     for (std::size_t g = 0; g < regLocal_.size(); ++g) {
+        checkpoint();
         const auto [inst, r] = regLocal_[g];
         const auto& reg = view.bodyOf(inst).registers[r];
         PinRange& pr = pins_[g];
@@ -110,6 +115,7 @@ SeqGraph::SeqGraph(const graph::DesignView& view, DiagnosticSink& sink) : view_(
                 continue;
             }
             for (std::uint32_t at = 0; at < ch.width;) {
+                checkpoint();
                 const BitRef first{inst, ch.net, ch.offset + at};
                 const auto [d0, n] = view.driverRun(first, ch.width - at);
                 if (d0.kind == DriverKind::Cell && keyFor(d0.bit.inst, d0.index, d0.bit.bit).bit == kAll) {
@@ -117,6 +123,8 @@ SeqGraph::SeqGraph(const graph::DesignView& view, DiagnosticSink& sink) : view_(
                 }
                 else {
                     for (std::uint32_t q = 0; q < n; ++q) {
+                        if (q != 0 && q % 256 == 0)
+                            checkpoint();
                         Driver dq = d0;
                         dq.bit.bit += q;
                         bits_.push_back(resolve(n == 1                           ? d0
@@ -489,6 +497,7 @@ BitInput SeqGraph::computeCell(const CellKey& root) {
     // stack). Each cell's inputs and their drivers are resolved once.
     std::vector<CellKey> stack{root};
     while (!stack.empty()) {
+        checkpoint();
         const CellKey k = stack.back();
         Memo& m = memo_[k];
         if (m.state == 2) {
@@ -601,12 +610,15 @@ BitInput SeqGraph::computeCell(const CellKey& root) {
                         if (ch.isConst())
                             continue;
                         for (std::uint32_t at = 0; at < ch.width;) {
+                            checkpoint();
                             const BitRef first{inst, ch.net, ch.offset + at};
                             const auto [d, n] = view_.driverRun(first, ch.width - at);
                             const bool perBitCell =
                                 d.kind == DriverKind::Cell && keyFor(d.bit.inst, d.index, d.bit.bit).bit != kAll;
                             if (n == 1 || perBitCell) {
                                 for (std::uint32_t q = 0; q < n; ++q) {
+                                    if (q != 0 && q % 256 == 0)
+                                        checkpoint();
                                     const BitRef bq{inst, ch.net, ch.offset + at + q};
                                     Driver dq = d;
                                     dq.bit.bit += q;
@@ -713,10 +725,12 @@ SeqGraph::consumersOf(const std::vector<std::uint32_t>& wanted) const {
         return out;
     const std::unordered_set<std::uint32_t> set(wanted.begin(), wanted.end());
     for (std::size_t g = 0; g < pins_.size(); ++g) {
+        checkpoint();
         for (const Pin pin : {Pin::Data, Pin::Enable, Pin::SyncReset, Pin::AsyncReset}) {
             const auto bits = pinBits(g, pin);
             ConeEntry scratch;
             for (std::uint32_t i = 0; i < bits.size();) {
+                checkpoint();
                 const BitInput& bi = bits[i];
                 // a run of bits with the same set of sources, none direct (the array
                 // register of a RAM: millions of bits fed by one wide cell): one pass,
@@ -1189,6 +1203,7 @@ std::optional<std::vector<std::uint32_t>> SeqGraph::bitAlternatives(const BitRef
     std::function<Family(const BitRef&, int)> ofBit;
     std::function<Family(InstanceId, std::size_t, std::uint32_t, int)> ofCell;
     ofBit = [&](const BitRef& b, int depth) -> Family {
+        checkpoint();
         const Driver d = view_.driver(b);
         switch (d.kind) {
             case DriverKind::Register: {

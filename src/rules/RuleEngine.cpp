@@ -466,9 +466,10 @@ RuleRegistry RuleRegistry::standard() {
 }
 
 void applyRules(const RuleRegistry& registry, CdcResult& result, const clock::ClockModel& clocks,
-                const CdcOptions& options) {
+                const CdcOptions& options, const CancellationToken& cancel) {
     const RuleContext ctx{result, clocks, options};
     for (auto& p : result.paths) {
+        cancel.checkpoint();
         p.hits.clear();
         for (const auto& rule : registry.rules())
             if (auto hit = rule->check(p, ctx))
@@ -492,11 +493,13 @@ void applyRules(const RuleRegistry& registry, CdcResult& result, const clock::Cl
     }
 }
 
-std::vector<std::pair<std::string, std::size_t>> countHits(const CdcResult& result) {
+std::vector<std::pair<std::string, std::size_t>> countHits(const CdcResult& result, const CancellationToken& cancel) {
     std::map<std::string, std::size_t> m;
-    for (const auto& p : result.paths)
+    for (const auto& p : result.paths) {
+        cancel.checkpoint();
         for (const auto& h : p.hits)
             ++m[h.ruleId];
+    }
     return {m.begin(), m.end()};
 }
 

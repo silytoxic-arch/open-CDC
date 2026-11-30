@@ -47,11 +47,11 @@ AnalysisController::~AnalysisController() {
 }
 
 bool AnalysisController::isRunning() const {
-    return watcher_.isRunning();
+    return cancel_ != nullptr;
 }
 
 void AnalysisController::start(const engine::ProjectConfig& config) {
-    if (watcher_.isRunning())
+    if (isRunning())
         return;
     cancel_ = std::make_shared<CancellationToken>();
     auto token = cancel_;

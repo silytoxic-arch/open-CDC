@@ -2,6 +2,7 @@
 
 #include "cdc/CdcModel.h"
 #include "core/Diagnostic.h"
+#include "core/Progress.h"
 #include "graph/DesignView.h"
 
 #include <cstdint>
@@ -65,7 +66,7 @@ struct Consumer {
 /// (`BitInput::direct*`) because synchronizer recognition needs them.
 class SeqGraph {
 public:
-    SeqGraph(const graph::DesignView& view, DiagnosticSink& sink);
+    SeqGraph(const graph::DesignView& view, DiagnosticSink& sink, const CancellationToken* cancel = nullptr);
 
     [[nodiscard]] const graph::DesignView& view() const noexcept { return view_; }
     [[nodiscard]] const std::vector<SourceNode>& nodes() const noexcept { return nodes_; }
@@ -236,8 +237,14 @@ private:
     BitInput computeCell(const CellKey& root);
     BitInput combine(const CellKey& k, const std::vector<ResolvedInput>& inputs);
 
+    void checkpoint() const {
+        if (cancel_)
+            cancel_->checkpoint();
+    }
+
     const graph::DesignView& view_;
     DiagnosticSink& sink_;
+    const CancellationToken* cancel_;
     std::vector<SourceNode> nodes_;
     std::unordered_map<graph::BitRef, std::uint32_t, graph::BitRefHash> extraNodes_; ///< inputs/black boxes, keyed by bit 0
     std::vector<std::uint32_t> latchNode_;  ///< global latch -> node

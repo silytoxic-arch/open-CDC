@@ -101,8 +101,9 @@ std::optional<std::int64_t> daysBetween(std::string_view from, std::string_view 
 }
 
 void applyWaivers(std::vector<WaiverRecord> waivers, CdcResult& result, std::string_view today,
-                  DiagnosticSink& sink, std::uint32_t expiryWarningDays) {
+                  DiagnosticSink& sink, std::uint32_t expiryWarningDays, const CancellationToken& cancel) {
     for (auto& w : waivers) {
+        cancel.checkpoint();
         w.uses = 0;
         w.expiresInDays = -1;
         w.expired = !w.expires.empty() && !today.empty() && w.expires < today;
@@ -121,10 +122,12 @@ void applyWaivers(std::vector<WaiverRecord> waivers, CdcResult& result, std::str
     }
     result.stats.waivedHits = 0;
     for (auto& p : result.paths) {
+        cancel.checkpoint();
         bool any = false;
         for (auto& h : p.hits) {
             h.waiver.clear();
             for (auto& w : waivers) {
+                cancel.checkpoint();
                 if (w.expired || !covers(w, p, h))
                     continue;
                 h.waiver = w.id;
@@ -149,8 +152,10 @@ void applyWaivers(std::vector<WaiverRecord> waivers, CdcResult& result, std::str
     // a waiver covers a record when its source and destination globs match
     // one of the drivers and one of the ports
     for (auto& o : result.outputs) {
+        cancel.checkpoint();
         o.waiver.clear();
         for (auto& w : waivers) {
+            cancel.checkpoint();
             // a timing-exception selector only covers crossings
             if (w.expired || !w.timingException.empty() || (!w.rule.empty() && !globMatch(w.rule, "CDC-OUTPUT-CLOCK")) ||
                 (!w.fingerprint.empty() && w.fingerprint != o.fingerprint) ||
@@ -172,7 +177,7 @@ void applyWaivers(std::vector<WaiverRecord> waivers, CdcResult& result, std::str
     result.waivers = std::move(waivers);
 }
 
-void reportOutputCrossings(CdcResult& result, DiagnosticSink& sink) {
+void reportOutputCrossings(CdcResult& result, DiagnosticSink& sink, const CancellationToken& cancel) {
     auto listOf = [](const std::vector<std::string>& v) {
         std::string t;
         for (std::size_t i = 0; i < v.size() && i < 4; ++i)
@@ -183,6 +188,7 @@ void reportOutputCrossings(CdcResult& result, DiagnosticSink& sink) {
     };
     result.stats.outputCrossings = 0;
     for (const auto& o : result.outputs) {
+        cancel.checkpoint();
         if (!o.waiver.empty())
             continue;
         ++result.stats.outputCrossings;

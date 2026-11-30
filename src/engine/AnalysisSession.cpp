@@ -10,6 +10,7 @@
 #include "rules/RuleEngine.h"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <chrono>
 #include <ctime>
@@ -29,6 +30,10 @@ std::string_view toString(StageStatus status) noexcept {
 
 bool AnalysisResult::hasErrors() const noexcept {
     return std::ranges::any_of(diagnostics, [](const Diagnostic& d) { return d.isError(); });
+}
+
+bool AnalysisResult::wasCancelled() const noexcept {
+    return std::ranges::any_of(stages, [](const StageReport& stage) { return stage.status == StageStatus::Cancelled; });
 }
 
 std::size_t AnalysisResult::violations(Severity severity) const noexcept {
@@ -116,6 +121,13 @@ std::shared_ptr<const AnalysisResult> AnalysisSession::run(const ProjectConfig& 
         stage.seconds = std::chrono::duration<double>(now - last).count();
         last = now;
         result->stages.push_back(std::move(stage));
+    };
+
+    constexpr std::array cdcStages{"CDC path analysis", "Synchronizer recognition", "Advanced CDC analysis",
+                                   "CDC rule checks", "Waiver application"};
+    std::size_t completedCdcStages = 0;
+    auto pushCdcStage = [&](std::string detail) {
+        pushStage({cdcStages[completedCdcStages++], StageStatus::Completed, std::move(detail)});
     };
 
     CollectingDiagnosticSink sink;
@@ -226,9 +238,11 @@ std::shared_ptr<const AnalysisResult> AnalysisSession::run(const ProjectConfig& 
                            " period mismatch(es), " + std::to_string(total.unmatched) + " unmatched"});
         }
 
-        // ---- Stages: CDC paths, synchronizers, rules ----
-        if (!cancel.cancelled()) {
-            progress.update("CDC path analysis", 0.0);
+        // ---- Stages: CDC paths, synchronizers, rules and waivers ----
+        try {
+            cancel.checkpoint();
+            progress.update(cdcStages[0], 0.0);
+            CollectingDiagnosticSink cdcSink;
             cdc::CdcOptions opt;
             opt.minSyncStages = config.options.minSyncStages;
             opt.reconvergenceDepth = config.options.reconvergenceDepth;
@@ -239,68 +253,74 @@ std::shared_ptr<const AnalysisResult> AnalysisSession::run(const ProjectConfig& 
                     break;
                 case UnknownClockPolicy::AssumeSync: opt.unknownRelation = cdc::UnknownRelationPolicy::AssumeSync; break;
             }
-            auto cdcResult = cdc::analyzeCdc(*view, *clocks, *cons, opt, sink);
+            auto cdcResult = cdc::analyzeCdc(*view, *clocks, *cons, opt, cdcSink, cancel);
             const auto& st = cdcResult->stats;
-            pushStage(
-                {"CDC path analysis", StageStatus::Completed,
-                 std::to_string(st.paths) + " crossing path(s), " + std::to_string(st.unknownRelation) +
-                     " with unknown clock relation; " + std::to_string(st.excludedNoDomainSources) +
-                     " source(s) without clock domain not checked; " + std::to_string(st.asyncResetCrossings) +
-                     " asynchronous reset connection(s) crossing domains"});
+            pushCdcStage(std::to_string(st.paths) + " crossing path(s), " + std::to_string(st.unknownRelation) +
+                         " with unknown clock relation; " + std::to_string(st.excludedNoDomainSources) +
+                         " source(s) without clock domain not checked; " + std::to_string(st.asyncResetCrossings) +
+                         " asynchronous reset connection(s) crossing domains");
             std::map<std::string, std::size_t> byType;
-            for (const auto& s : cdcResult->structures)
-                ++byType[std::string(cdc::toString(s.type))];
+            for (const auto& structure : cdcResult->structures)
+                ++byType[std::string(cdc::toString(structure.type))];
             std::string types;
-            for (const auto& [t, n] : byType)
-                types += (types.empty() ? "" : ", ") + t + " x" + std::to_string(n);
-            pushStage({"Synchronizer recognition", StageStatus::Completed,
-                                      std::to_string(cdcResult->structures.size()) + " synchronizer structure(s)" +
-                                          (types.empty() ? "" : " (" + types + ")") + "; " +
-                                          std::to_string(st.synchronized) + " synchronized and " +
-                                          std::to_string(st.unsynchronized) + " unsynchronized path(s)"});
-            pushStage({"Advanced CDC analysis", StageStatus::Completed,
-                                      std::to_string(st.resetSynchronizers) + " reset synchronizer(s), " +
-                                          std::to_string(st.reconvergencePoints) +
-                                          " reconvergence point(s) (depth " +
-                                          std::to_string(opt.reconvergenceDepth) + ")"});
+            for (const auto& [type, n] : byType)
+                types += (types.empty() ? "" : ", ") + type + " x" + std::to_string(n);
+            pushCdcStage(std::to_string(cdcResult->structures.size()) + " synchronizer structure(s)" +
+                         (types.empty() ? "" : " (" + types + ")") + "; " +
+                         std::to_string(st.synchronized) + " synchronized and " +
+                         std::to_string(st.unsynchronized) + " unsynchronized path(s)");
+            pushCdcStage(std::to_string(st.resetSynchronizers) + " reset synchronizer(s), " +
+                         std::to_string(st.reconvergencePoints) + " reconvergence point(s) (depth " +
+                         std::to_string(opt.reconvergenceDepth) + ")");
+
+            progress.update(cdcStages[3], 0.8);
+            cancel.checkpoint();
             const auto registry = rules::RuleRegistry::standard();
-            rules::applyRules(registry, *cdcResult, *clocks, opt);
+            rules::applyRules(registry, *cdcResult, *clocks, opt, cancel);
             std::string hits;
-            for (const auto& [id, n] : rules::countHits(*cdcResult))
+            for (const auto& [id, n] : rules::countHits(*cdcResult, cancel))
                 hits += (hits.empty() ? "" : ", ") + id + " x" + std::to_string(n);
             std::string ids;
-            for (const auto& r : registry.rules())
-                ids += (ids.empty() ? "" : ", ") + r->meta().id;
-            pushStage({"CDC rule checks", StageStatus::Completed,
-                                      std::to_string(registry.rules().size()) + " rules (" + ids + "); hits: " +
-                                          (hits.empty() ? "none" : hits)});
+            for (const auto& rule : registry.rules())
+                ids += (ids.empty() ? "" : ", ") + rule->meta().id;
+            cancel.checkpoint();
+            pushCdcStage(std::to_string(registry.rules().size()) + " rules (" + ids + "); hits: " +
+                         (hits.empty() ? "none" : hits));
 
-            // ---- Waivers ----
+            progress.update(cdcStages[4], 0.95);
+            cancel.checkpoint();
             std::vector<cdc::WaiverRecord> waivers;
-            for (const auto& f : config.waivers)
-                readWaiverFile(f, waivers, sink);
+            for (const auto& f : config.waivers) {
+                cancel.checkpoint();
+                readWaiverFile(f, waivers, cdcSink);
+            }
             const std::size_t defined = waivers.size();
-            rules::applyWaivers(std::move(waivers), *cdcResult, todayUtc(), sink,
-                                config.options.waiverExpiryWarningDays);
-            rules::reportOutputCrossings(*cdcResult, sink);
+            rules::applyWaivers(std::move(waivers), *cdcResult, todayUtc(), cdcSink,
+                                config.options.waiverExpiryWarningDays, cancel);
+            rules::reportOutputCrossings(*cdcResult, cdcSink, cancel);
             std::size_t expired = 0, unused = 0, expiring = 0;
             for (const auto& w : cdcResult->waivers) {
                 expired += w.expired ? 1 : 0;
                 expiring += w.expiresInDays >= 0 ? 1 : 0;
                 unused += !w.expired && w.uses == 0 ? 1 : 0;
             }
-            pushStage(
-                {"Waiver application", StageStatus::Completed,
-                 config.waivers.empty()
-                     ? std::string("no waiver file in the project")
-                     : std::to_string(defined) + " waiver(s) from " + std::to_string(config.waivers.size()) +
-                           " file(s); " + std::to_string(cdcResult->stats.waivedHits) + " rule hit(s) waived, " +
-                           std::to_string(expired) + " expired, " +
-                           (expiring > 0 ? std::to_string(expiring) + " expiring soon, " : std::string()) +
-                           std::to_string(unused) + " unused"});
+            cancel.checkpoint();
+            pushCdcStage(config.waivers.empty()
+                             ? std::string("no waiver file in the project")
+                             : std::to_string(defined) + " waiver(s) from " + std::to_string(config.waivers.size()) +
+                                   " file(s); " + std::to_string(cdcResult->stats.waivedHits) + " rule hit(s) waived, " +
+                                   std::to_string(expired) + " expired, " +
+                                   (expiring > 0 ? std::to_string(expiring) + " expiring soon, " : std::string()) +
+                                   std::to_string(unused) + " unused");
+            for (auto& diagnostic : cdcSink.take())
+                sink.report(std::move(diagnostic));
             result->cdc = std::move(cdcResult);
-            progress.update("CDC rule checks", 1.0);
         }
+        catch (const OperationCancelled&) {
+            // The frontend and clocks are complete. CDC is published only after waivers finish.
+        }
+        if (result->cdc)
+            progress.update(cdcStages.back(), 1.0);
         result->view = std::move(view);
         result->constraints = std::move(cons);
         result->clocks = std::move(clocks);
@@ -312,9 +332,10 @@ std::shared_ptr<const AnalysisResult> AnalysisSession::run(const ProjectConfig& 
     }
     if (!result->cdc) {
         const auto status = cancel.cancelled() ? StageStatus::Cancelled : StageStatus::Failed;
-        for (const char* name : {"CDC path analysis", "Synchronizer recognition", "Advanced CDC analysis",
-                                 "CDC rule checks", "Waiver application"})
-            pushStage({name, status, "not run (no clock analysis)"});
+        const char* detail = status == StageStatus::Cancelled ? "not completed (analysis cancelled)"
+                                                              : "not run (no clock analysis)";
+        for (std::size_t i = completedCdcStages; i < cdcStages.size(); ++i)
+            pushStage({cdcStages[i], status, detail});
     }
 
     for (const auto& [name, detail] : pendingStages())
