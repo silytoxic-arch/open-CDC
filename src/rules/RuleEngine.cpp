@@ -72,17 +72,17 @@ public:
             "CDC-002",
             "Crossing passes only one synchronizer stage",
             "Detect crossings that are captured by a single destination flop whose output is used directly, or "
-            "whose first synchronizer stage also feeds other logic. One stage leaves too little time for "
-            "metastability to resolve.",
+            "whose first synchronizer stage also feeds other logic, or whose early stages feed a top-level output. "
+            "One stage leaves too little time for metastability to resolve.",
             "Single-bit crossing captured directly (wire or inverter) by a destination register when the flop chain "
-            "is shorter than the configured minimum (default 2), or a recognized chain whose first stage has extra "
-            "fanout.",
+            "is shorter than the configured minimum (default 2), the first stage has extra fanout, or a stage "
+            "before that minimum drives a top-level output.",
             Severity::Warning,
             "A destination register used only as the first stage of a hand-written synchronizer in another module is "
             "still recognized (the chain is followed across the hierarchy). Very slow destination clocks can make "
             "one stage sufficient; review those cases.",
-            "Add a second register stage in the destination domain and use only the last stage; do not tap the "
-            "first stage."};
+            "Add enough register stages in the destination domain and connect consumers to a stage that meets "
+            "the required depth."};
         return m;
     }
     std::optional<RuleHit> check(const CdcPath& p, const RuleContext& ctx) const override {
@@ -94,12 +94,17 @@ public:
         const bool tappedFirst = std::ranges::any_of(p.conditions, [](const Condition& c) {
             return !c.satisfied && c.text == "the first stage drives only the second stage";
         });
-        if (!shortChain && !tappedFirst)
+        const bool tappedOutput = std::ranges::any_of(p.conditions, [](const Condition& c) {
+            return !c.satisfied && c.text == kConditionNoEarlyOutput;
+        });
+        if (!shortChain && !tappedFirst && !tappedOutput)
             return std::nullopt;
+        const auto fanout = tappedOutput ? "a stage before the minimum synchronizer depth drives a top-level output"
+                                         : "the first synchronizer stage also drives other logic";
         const std::string why = shortChain ? "only " + std::to_string(std::max<std::uint32_t>(p.syncStages, 1)) +
                                                  " synchronizer stage (minimum " +
                                                  std::to_string(ctx.options.minSyncStages) + ")"
-                                           : "the first synchronizer stage also drives other logic";
+                                           : fanout;
         return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::Violation,
                        why + " for crossing " + crossingText(p));
     }
@@ -460,7 +465,7 @@ void applyRules(const RuleRegistry& registry, CdcResult& result, const clock::Cl
 
         const bool unknown = p.relation == clock::ClockRelation::Unknown &&
                              options.unknownRelation == UnknownRelationPolicy::Report;
-        AnalysisStatus status = AnalysisStatus::Safe;
+        AnalysisStatus status = p.toggleEventsNeedReview() ? AnalysisStatus::NeedsReview : AnalysisStatus::Safe;
         for (auto& h : p.hits) {
             if (unknown && (h.status == AnalysisStatus::Violation || h.status == AnalysisStatus::PotentialRisk)) {
                 h.status = AnalysisStatus::NeedsReview;

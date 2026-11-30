@@ -35,6 +35,9 @@ void applyWaivers(std::vector<cdc::WaiverRecord> waivers, cdc::CdcResult& result
 /// nothing), "expiring" (used, expires within the warning period) or "active".
 [[nodiscard]] std::string_view waiverState(const cdc::WaiverRecord& w) noexcept;
 
+/// Validates a proleptic Gregorian expiry date in YYYY-MM-DD format.
+[[nodiscard]] bool isValidWaiverDate(std::string_view date) noexcept;
+
 /// Days from date `from` to date `to` (both YYYY-MM-DD, proleptic
 /// Gregorian); nullopt if either is malformed.
 [[nodiscard]] std::optional<std::int64_t> daysBetween(std::string_view from, std::string_view to) noexcept;
