@@ -22,6 +22,10 @@
 
 记录独立同步链在顶层输出的重汇聚，包括双向端口的驱动侧。故障注入、互斥分支和现有工程对照见 [输出重汇聚阶段记录](progress/stage-output-reconvergence.md)。
 
+## 0.96.1 候选的 CDC 取消与重试
+
+验证取消延迟、取消结果的严格验收、图形界面重新运行及常规报告对照。详见 [取消与重试阶段记录](progress/stage-cdc-cancellation.md)。
+
 ## 0.94.0 开发交付验收记录
 
 范围：接手开发计划 P0–P3，以及语料回归暴露的多驱动漏报修复。下表区分本机实测和远端检查；合并以 [PR #1 全部检查通过](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 为门禁，不能用单一平台结果替代。包作为验证/交付产物，不代表已发布 GitHub Release。

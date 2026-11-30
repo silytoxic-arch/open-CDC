@@ -122,3 +122,7 @@ ctest --test-dir build/macos-cli --parallel 8 --output-on-failure --no-tests=err
 ## 顶层输出重汇聚
 
 故障注入仿真确认，两条独立同步链的采样周期相差一拍时，直接组合两者的顶层输出可产生错误结果。CDC-005 已覆盖同一目的域的末级同步器在顶层输出位上的组合依赖。后续独立用例继续验证多比特数据一致性以及输出前有额外寄存器的情况。详见 [输出重汇聚阶段记录](progress/stage-output-reconvergence.md)。
+
+## 大工程的 CDC 取消与重试
+
+对固定百万寄存器工程复现了取消请求被忽略、阶段仍显示完成的问题。现在 CDC 分析及规则与豁免阶段会检查取消，界面能从取消恢复到空闲并重新分析同一项目。详见 [取消与重试阶段记录](progress/stage-cdc-cancellation.md)。
