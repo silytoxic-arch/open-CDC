@@ -97,6 +97,26 @@ TEST_CASE("Waivers cover hits, recompute status, and report expired/unused", "[w
     CHECK(r.cdc->waivers[2].uses == 0);
 }
 
+TEST_CASE("Waiving a toggle rule hit leaves its event protocol in review", "[waiver][toggle]") {
+    CdcResult result;
+    auto& path = result.paths.emplace_back();
+    path.syncType = SyncType::Toggle;
+    path.syncStatus = SyncStatus::StructureRecognized;
+    path.unverified.emplace_back("minimum event spacing");
+    path.status = AnalysisStatus::Violation;
+    auto& hit = path.hits.emplace_back();
+    hit.ruleId = "CDC-004";
+    hit.status = AnalysisStatus::Violation;
+
+    CollectingDiagnosticSink sink;
+    applyWaivers({waiver("W-1", "CDC-004")}, result, "2026-10-21", sink);
+
+    CHECK(path.hits.front().waiver == "W-1");
+    CHECK(path.waived);
+    CHECK(path.status == AnalysisStatus::NeedsReview);
+    CHECK(result.stats.waivedHits == 1);
+}
+
 TEST_CASE("Waiver by fingerprint and destination glob; partial waiver keeps the rest", "[waiver]") {
     auto r = test::cdc::analyze("module top(input clk_a, input clk_b, input clk_c, input x, input z, output y);\n"
                                 "  reg a, c, s1, s2;\n"

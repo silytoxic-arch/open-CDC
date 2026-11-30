@@ -137,9 +137,9 @@ void applyWaivers(std::vector<WaiverRecord> waivers, CdcResult& result, std::str
         p.waived = !p.hits.empty() && std::ranges::all_of(p.hits, [](const RuleHit& h) { return !h.waiver.empty(); });
         if (!any)
             continue;
-        // Status from the hits that remain. A recognized structure whose
-        // conditions fail keeps needing review unless a waiver covered it.
-        AnalysisStatus status = AnalysisStatus::Safe;
+        // A waiver applies to its rule hits. It cannot establish the event
+        // spacing required by a toggle protocol.
+        AnalysisStatus status = p.toggleEventsNeedReview() ? AnalysisStatus::NeedsReview : AnalysisStatus::Safe;
         for (const auto& h : p.hits)
             if (h.waiver.empty())
                 status = std::max(status, h.status);

@@ -151,6 +151,23 @@ if(NOT passed OR NOT paths MATCHES "necessary-conditions-verified")
     message(FATAL_ERROR "the two-flop path should pass strict acceptance")
 endif()
 
+set(toggle_fixture "${CMAKE_CURRENT_LIST_DIR}/../reference/toggle")
+file(COPY "${toggle_fixture}/toggle.v" "${toggle_fixture}/toggle.sdc"
+          "${toggle_fixture}/toggle.ocdc.json" DESTINATION "${WORK}")
+run_case(toggle 0)
+expect_blocked(toggle 5 unverified-protocol-paths)
+string(JSON toggle_paths LENGTH "${result}" cdc paths)
+string(JSON toggle_source GET "${result}" cdc paths 0 sourceRegister)
+string(JSON toggle_destination GET "${result}" cdc paths 0 destinationRegister)
+string(JSON toggle_status GET "${result}" cdc paths 0 status)
+string(JSON toggle_sync_status GET "${result}" cdc paths 0 synchronizerStatus)
+string(JSON toggle_assumptions GET "${result}" cdc paths 0 unverifiedConditions)
+if(NOT toggle_paths EQUAL 1 OR NOT toggle_source STREQUAL "toggle_bridge.source_toggle" OR
+   NOT toggle_destination STREQUAL "toggle_bridge.stage_1" OR NOT toggle_status STREQUAL "needs-review" OR
+   NOT toggle_sync_status STREQUAL "protocol-unverified" OR NOT toggle_assumptions MATCHES "minimum event spacing")
+    message(FATAL_ERROR "expected the toggle crossing at the first destination register with an event-spacing assumption")
+endif()
+
 file(WRITE "${WORK}/crossing.v" [=[
 module top(input a, b, input [7:0] d, output reg [7:0] q);
     reg [7:0] tx;

@@ -460,7 +460,7 @@ void applyRules(const RuleRegistry& registry, CdcResult& result, const clock::Cl
 
         const bool unknown = p.relation == clock::ClockRelation::Unknown &&
                              options.unknownRelation == UnknownRelationPolicy::Report;
-        AnalysisStatus status = AnalysisStatus::Safe;
+        AnalysisStatus status = p.toggleEventsNeedReview() ? AnalysisStatus::NeedsReview : AnalysisStatus::Safe;
         for (auto& h : p.hits) {
             if (unknown && (h.status == AnalysisStatus::Violation || h.status == AnalysisStatus::PotentialRisk)) {
                 h.status = AnalysisStatus::NeedsReview;
