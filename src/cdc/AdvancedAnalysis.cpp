@@ -332,12 +332,103 @@ struct ResetWalk {
     bool done = false;
 };
 
+enum class ResetCheck { Verified, Unverified, Failed }; ///< strongest result last
+
+ResetCheck sameResetAssertion(const State& st, std::size_t first, std::size_t next) {
+    if (first == next)
+        return ResetCheck::Verified;
+    const auto [ai, ar] = st.sg.localRegister(first);
+    const auto [bi, br] = st.sg.localRegister(next);
+    const auto& a = st.view.bodyOf(ai).registers[ar].asyncResets;
+    const auto& b = st.view.bodyOf(bi).registers[br].asyncResets;
+    if (a.size() != b.size())
+        return ResetCheck::Unverified;
+
+    ResetCheck result = ResetCheck::Verified;
+    const ResetCheck oppositePolarity = a.size() == 1 ? ResetCheck::Failed : ResetCheck::Unverified;
+    const auto aPins = st.sg.pinBits(first, Pin::AsyncReset);
+    const auto bPins = st.sg.pinBits(next, Pin::AsyncReset);
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (aPins[i].isDirect() && bPins[i].isDirect()) {
+            if (aPins[i].directNode != bPins[i].directNode || aPins[i].directBit != bPins[i].directBit) {
+                result = ResetCheck::Unverified;
+                continue;
+            }
+            const bool aActiveHigh = a[i].activeHigh != aPins[i].directInverted;
+            const bool bActiveHigh = b[i].activeHigh != bPins[i].directInverted;
+            if (aActiveHigh != bActiveHigh)
+                return oppositePolarity;
+            continue;
+        }
+        const auto aBit = st.view.bitOf(ai, a[i].signal, 0);
+        const auto bBit = st.view.bitOf(bi, b[i].signal, 0);
+        if (aBit && bBit) {
+            const auto aDriver = st.view.driver(*aBit);
+            const auto bDriver = st.view.driver(*bBit);
+            if (aDriver.kind == DriverKind::Cell && bDriver.kind == DriverKind::Cell && aDriver.bit == bDriver.bit) {
+                if (a[i].activeHigh != b[i].activeHigh)
+                    return oppositePolarity;
+                continue;
+            }
+        }
+        result = ResetCheck::Unverified;
+    }
+    return result;
+}
+
+std::optional<Logic> knownResetValue(const graph::DesignView& view, InstanceId inst, const SigSpec& signal,
+                                     std::uint32_t bit) {
+    if (const auto literal = constantBit(signal, bit))
+        return *literal == Logic::L0 || *literal == Logic::L1 ? literal : std::nullopt;
+    const auto ref = view.bitOf(inst, signal, bit);
+    return ref ? constValue(view, *ref) : std::nullopt;
+}
+
+ResetCheck resetReleaseSequence(const State& st, const ResetWalk& walk) {
+    std::optional<Logic> released;
+    ResetCheck result = ResetCheck::Verified;
+    for (std::size_t i = 0; i < walk.stages.size(); ++i) {
+        const auto [reg, bit] = walk.stages[i];
+        const auto [inst, local] = st.sg.localRegister(reg);
+        const auto& flop = st.view.bodyOf(inst).registers[local];
+        if (i == 0)
+            released = knownResetValue(st.view, inst, flop.d, bit);
+        else if (released && st.sg.pinBits(reg, Pin::Data)[bit].directInverted)
+            released = *released == Logic::L1 ? Logic::L0 : Logic::L1;
+
+        for (const auto& reset : flop.asyncResets) {
+            const auto asserted = knownResetValue(st.view, inst, reset.value, bit);
+            if (asserted && released) {
+                if (asserted == released)
+                    return ResetCheck::Failed;
+            }
+            else
+                result = ResetCheck::Unverified;
+        }
+    }
+    return result;
+}
+
+void recordResetCheck(ResetChain& chain, const char* text, ResetCheck result) {
+    if (result == ResetCheck::Unverified)
+        chain.unverified.emplace_back(text);
+    else
+        chain.conditions.push_back({text, result == ResetCheck::Verified});
+}
+
+ResetCheck resetCheck(const ResetChain& chain) {
+    if (!chain.ok())
+        return ResetCheck::Failed;
+    return chain.unverified.empty() ? ResetCheck::Verified : ResetCheck::Unverified;
+}
+
 } // namespace
 
 void findResetSynchronizers(State& st) {
     const auto& sg = st.sg;
     std::vector<ResetWalk> walks;
     for (std::size_t g = 0; g < st.view.registerCount(); ++g) {
+        st.checkpoint();
         if (st.domain[g].empty() || sg.pinBits(g, Pin::AsyncReset).empty())
             continue;
         if (!sg.pinBits(g, Pin::Enable).empty() || !sg.pinBits(g, Pin::SyncReset).empty())
@@ -365,6 +456,7 @@ void findResetSynchronizers(State& st) {
         level.erase(std::unique(level.begin(), level.end()), level.end());
         st.queryConsumers(level);
         for (auto& w : walks) {
+            st.checkpoint();
             if (w.done)
                 continue;
             const auto [curReg, curBit] = w.stages.back();
@@ -403,6 +495,7 @@ void findResetSynchronizers(State& st) {
     st.queryConsumers(lasts);
 
     for (auto& w : walks) {
+        st.checkpoint();
         const auto [lastReg, lastBit] = w.stages.back();
         std::set<std::size_t> protectedRegs;
         for (const auto& c : st.consumersOf(lastReg))
@@ -418,16 +511,27 @@ void findResetSynchronizers(State& st) {
         ResetChain rc;
         rc.stages = w.stages;
         rc.protectedRegisters = protectedRegs.size();
-        rc.conditions.push_back({"the first stage has a constant data input", true});
-        rc.conditions.push_back({"all stages share the same asynchronous reset", true});
+        rc.conditions.push_back({"the first stage has no data-domain source", true});
+        ResetCheck commonReset = ResetCheck::Verified;
+        for (const auto& stage : w.stages)
+            commonReset = std::max(commonReset, sameResetAssertion(st, w.stages.front().first, stage.first));
+        recordResetCheck(rc, "all stages share the same asynchronous reset assertion", commonReset);
+        recordResetCheck(rc, "each stage's asynchronous reset value differs from its released value",
+                         resetReleaseSequence(st, w));
         rc.conditions.push_back({"at least " + std::to_string(st.opt.minSyncStages) + " stages (found " +
                                      std::to_string(w.stages.size()) + ")",
                                  w.stages.size() >= st.opt.minSyncStages});
         rc.conditions.push_back({"stages before the last drive only the next stage", !middleFanout});
         rc.conditions.push_back({"all stages are clocked by the same clock and edge", true});
         const std::size_t idx = st.resetChains.size();
-        for (const auto& [reg, bit] : rc.stages)
-            st.resetChainOf.try_emplace(reg, idx);
+        const ResetCheck check = resetCheck(rc);
+        for (const auto& stage : rc.stages) {
+            auto [it, inserted] = st.resetChainOf.try_emplace(stage.first, idx);
+            // One word-level register can contain several bit-level chains.
+            // A passing bit must not hide a failing or unverified bit.
+            if (!inserted && it->second != idx && check > resetCheck(st.resetChains[it->second]))
+                it->second = idx;
+        }
         st.resetChains.push_back(std::move(rc));
     }
     st.result->stats.resetSynchronizers = st.resetChains.size();
@@ -436,6 +540,7 @@ void findResetSynchronizers(State& st) {
 void classifyResetPaths(State& st) {
     const auto& nodes = st.sg.nodes();
     for (std::size_t i = 0; i < st.result->paths.size(); ++i) {
+        st.checkpoint();
         CdcPath& p = st.result->paths[i];
         if (p.pin != Pin::AsyncReset)
             continue;
@@ -455,9 +560,14 @@ void classifyResetPaths(State& st) {
             p.syncType = SyncType::ResetSync;
             p.syncStages = static_cast<std::uint32_t>(rc.stages.size());
             p.conditions = rc.conditions;
+            p.unverified = rc.unverified;
             for (const auto& [reg, bit] : rc.stages)
                 p.syncRegisters.push_back(st.stageName(reg, bit));
-            p.syncStatus = rc.ok() ? SyncStatus::NecessaryConditionsVerified : SyncStatus::StructureRecognized;
+            switch (resetCheck(rc)) {
+                case ResetCheck::Verified: p.syncStatus = SyncStatus::NecessaryConditionsVerified; break;
+                case ResetCheck::Unverified: p.syncStatus = SyncStatus::ProtocolUnverified; break;
+                case ResetCheck::Failed: p.syncStatus = SyncStatus::StructureRecognized; break;
+            }
             p.notes.push_back(rc.protectedRegisters > 0
                                   ? "reset synchronizer (asynchronous assertion, synchronous release); its output "
                                     "drives the asynchronous reset of " +
@@ -495,6 +605,7 @@ public:
         std::vector<std::uint32_t> toggleLasts;
         checkSplitGray();
         for (std::size_t i = 0; i < paths.size(); ++i) {
+            st_.checkpoint();
             CdcPath& p = paths[i];
             if (p.pin != Pin::Data || !isChainType(p.syncType) || !st_.isRegister(p.srcNode) ||
                 st_.isConstantDataFlop(p.srcNode) || p.syncType == SyncType::Gray)
@@ -514,9 +625,11 @@ public:
         }
         indexBackPaths();
         prefetchDownstream(2);
-        for (std::size_t i = 0; i < paths.size(); ++i)
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            st_.checkpoint();
             if (paths[i].syncType == SyncType::QualifiedData)
                 checkHandshake(i);
+        }
     }
 
 private:
@@ -766,6 +879,7 @@ private:
         auto& paths = st_.result->paths;
         std::map<std::tuple<std::size_t, std::uint32_t, int>, std::vector<std::size_t>> groups;
         for (std::size_t i = 0; i < paths.size(); ++i) {
+            st_.checkpoint();
             const CdcPath& p = paths[i];
             const bool levelChain = p.syncType == SyncType::TwoFlop || p.syncType == SyncType::ThreeFlop ||
                                     p.syncType == SyncType::MultiFlop;
@@ -810,9 +924,13 @@ private:
             std::erase_if(p.unverified, [](const std::string& s) { return s.find("(CDC-008)") != std::string::npos; });
             p.notes.push_back("each of the " + std::to_string(p.width) +
                               " bits toggles on its own event: the bits are independent toggle synchronizers");
-            if (p.syncStatus == SyncStatus::ProtocolUnverified && p.unverified.empty())
-                p.syncStatus = SyncStatus::NecessaryConditionsVerified;
         }
+        // The chain can transfer a level, but two source transitions between
+        // destination samples cancel before any edge detector can see them.
+        p.unverified.push_back("when transitions carry events, each toggle must be sampled before the next source "
+                               "event; minimum event spacing and destination sampling are unverified");
+        if (p.syncStatus == SyncStatus::NecessaryConditionsVerified)
+            p.syncStatus = SyncStatus::ProtocolUnverified;
         return true;
     }
 
@@ -865,21 +983,22 @@ private:
                 for (const auto& bi : st_.sg.pinBits(c.reg, pin))
                     for (const auto& e : st_.sg.entries(bi, scratch))
                         if (stages.contains(e.node)) {
-                            p.notes.push_back("the destination detects toggles in '" + st_.sg.nodes()[c.reg].name +
-                                              "' (it compares two consecutive samples)");
+                            p.notes.push_back("destination logic in '" + st_.sg.nodes()[c.reg].name +
+                                              "' reads consecutive samples (possible edge detector)");
                             return;
                         }
             }
         }
         p.notes.push_back("no register after the synchronizer compares two consecutive samples (the edge "
-                          "detection may be combinational or outside the design): a level reader sees one change per "
-                          "event, not a pulse");
+                          "detection may be combinational or outside the design); a level reader observes only the "
+                          "sampled state");
     }
 
     /// Indexes for handshake / FIFO matching (built once).
     void indexBackPaths() {
         const auto& paths = st_.result->paths;
         for (std::size_t k = 0; k < paths.size(); ++k) {
+            st_.checkpoint();
             const CdcPath& p = paths[k];
             if (p.pin != Pin::Data || !isChainType(p.syncType) || p.srcUnclocked)
                 continue;
@@ -897,6 +1016,7 @@ private:
         std::unordered_set<std::uint32_t> seen;
         std::vector<std::uint32_t> level;
         for (std::size_t i = 0; i < st_.result->paths.size(); ++i) {
+            st_.checkpoint();
             if (st_.result->paths[i].syncType != SyncType::QualifiedData)
                 continue;
             if (auto q = st_.qualifierPath.find(i); q != st_.qualifierPath.end())
@@ -1164,12 +1284,13 @@ struct GFact {
 
 } // namespace
 
-void analyzeConvergence(State& st) {
+void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
     auto& paths = st.result->paths;
     const auto& nodes = st.sg.nodes();
 
     // Clocks mixed into the crossing's logic (CDC-009).
     for (auto& p : paths) {
+        st.checkpoint();
         if (!p.throughLogic || p.srcUnclocked || p.pin == Pin::AsyncReset)
             continue;
         std::set<std::string> names;
@@ -1204,6 +1325,7 @@ void analyzeConvergence(State& st) {
     // are one value, not reconvergence (and not CDC-008, which needs level chains).
     std::map<std::tuple<std::uint32_t, std::uint32_t, int>, std::vector<std::size_t>> split;
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        st.checkpoint();
         const CdcPath& p = paths[i];
         const bool levelChain = p.syncType == SyncType::TwoFlop || p.syncType == SyncType::ThreeFlop ||
                                 p.syncType == SyncType::MultiFlop || p.syncType == SyncType::Gray;
@@ -1238,6 +1360,7 @@ void analyzeConvergence(State& st) {
     std::map<StageRef, std::vector<std::size_t>> lastOf; // last stage bit -> paths
     std::vector<std::uint32_t> lastRegs;
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        st.checkpoint();
         const CdcPath& p = paths[i];
         if (p.pin != Pin::Data || !isChainType(p.syncType) || st.isConstantDataFlop(p.srcNode))
             continue;
@@ -1285,6 +1408,7 @@ void analyzeConvergence(State& st) {
     std::unordered_set<std::size_t> seenAtZero;
     std::vector<std::size_t> frontier;
     for (const auto reg : lastRegs) {
+        st.checkpoint();
         for (const auto& c : st.consumersOf(reg)) {
             if (c.pin == Pin::AsyncReset || st.domain[c.reg] != st.domain[reg])
                 continue;
@@ -1686,6 +1810,7 @@ void analyzeConvergence(State& st) {
         st.queryConsumers(query);
         std::vector<std::size_t> next;
         for (const auto n : query) {
+            st.checkpoint();
             const std::size_t reg = n;
             const BitLabels src = labels[reg];
             const auto whole = src.contains(kWhole) ? src.at(kWhole) : 0U;
@@ -1730,9 +1855,9 @@ void analyzeConvergence(State& st) {
         return t == SyncType::Gray || t == SyncType::Handshake || t == SyncType::AsyncFifo || roles.contains(k);
     };
 
-    // Report: each path gets one record per meeting register, listing (up to
-    // kMaxListed of) the related paths it meets in any bit of that register.
-    for (const auto& [reg, meetingSets] : points) {
+    // Each path gets one record per meeting point, listing at most kMaxListed partners.
+    auto reportMeeting = [&](const std::string& name, const SourceLocation& location, std::uint32_t depth,
+                             const std::vector<std::uint32_t>& meetingSets, bool topLevelOutput) {
         std::unordered_map<std::size_t, std::vector<std::size_t>> listed;
         std::unordered_map<std::size_t, std::size_t> counted;
         for (const auto id : meetingSets) {
@@ -1762,22 +1887,77 @@ void analyzeConvergence(State& st) {
                 std::ranges::all_of(shown, [&](std::size_t k) {
                     return paths[k].structure == sp && protocolMember(k);
                 })) {
-                paths[pa].notes.push_back("reconverges at '" + nodes[reg].name + "' with other synchronized signals "
+                paths[pa].notes.push_back("reconverges at '" + name + "' with other synchronized signals "
                                           "of the same " + std::string(toString(st.result->structures[sp].type)) +
                                           " structure (part of its protocol, not reported)");
                 continue;
             }
             Reconvergence rv;
-            rv.at = nodes[reg].name;
-            rv.loc = nodes[reg].loc;
-            rv.depth = pointDepth[reg];
+            rv.at = name;
+            rv.loc = location;
+            rv.depth = depth;
+            rv.topLevelOutput = topLevelOutput;
             std::ranges::sort(shown);
             rv.paths = std::move(shown);
             rv.partners = std::max(counted[pa], rv.paths.size());
             paths[pa].reconvergences.push_back(std::move(rv));
         }
+    };
+    for (const auto& [reg, meetingSets] : points)
+        reportMeeting(nodes[reg].name, nodes[reg].loc, pointDepth.at(reg), meetingSets, false);
+
+    // A combinational output can read the final stages without an internal sampling register.
+    // Consider each bit separately and reuse the same alternative evaluation for muxes and gates.
+    familyCaches.clear();
+    ops.leaf = [&](std::uint32_t node, std::uint32_t bit) -> std::vector<std::uint32_t> {
+        std::uint32_t id = 0;
+        if (st.isRegister(node) && st.domain[node] == st.domain[evalDomainOf])
+            if (auto it = lastOf.find({node, bit}); it != lastOf.end())
+                for (const auto path : it->second)
+                    id = sets.unite(id, sets.single(path));
+        return {member(id, 0)};
+    };
+    std::size_t outputPoints = 0;
+    for (const auto& out : outputs) {
+        st.checkpoint();
+        std::vector<std::pair<std::size_t, std::uint32_t>> byDomain;
+        ConeEntry scratch;
+        for (const auto& source : st.sg.entries(out.input, scratch)) {
+            auto stage = lastOf.lower_bound({source.node, source.lo});
+            if (stage == lastOf.end() || stage->first.first != source.node || stage->first.second > source.hi)
+                continue;
+            auto group = std::ranges::find_if(byDomain, [&](const auto& entry) {
+                return st.domain[entry.first] == st.domain[source.node];
+            });
+            if (group == byDomain.end())
+                group = byDomain.emplace(byDomain.end(), source.node, 0);
+            for (; stage != lastOf.end() && stage->first.first == source.node && stage->first.second <= source.hi;
+                 ++stage)
+                for (const auto path : stage->second)
+                    group->second = sets.unite(group->second, sets.single(path));
+        }
+        std::vector<std::uint32_t> meetingSets;
+        for (const auto& [reg, labelsAtOutput] : byDomain) {
+            if (!meets(labelsAtOutput))
+                continue;
+            evalDomainOf = reg;
+            const auto root = st.view.padInternal(out.port).value_or(out.port);
+            if (const auto alternatives = st.sg.bitAlternatives(root, ops, cacheFor(reg))) {
+                for (const auto m : *alternatives) {
+                    const auto l = sets.intersect(members[m].first, labelsAtOutput);
+                    if (meets(l) && std::ranges::find(meetingSets, l) == meetingSets.end())
+                        meetingSets.push_back(l);
+                }
+            }
+            else
+                meetingSets.push_back(labelsAtOutput);
+        }
+        if (meetingSets.empty())
+            continue;
+        ++outputPoints;
+        reportMeeting(st.view.name(out.port), st.view.bodyOf(out.port.inst).net(out.port.net).loc, 0, meetingSets, true);
     }
-    st.result->stats.reconvergencePoints = points.size();
+    st.result->stats.reconvergencePoints = points.size() + outputPoints;
 }
 
 // ----------------------------------------------------------------------
@@ -1823,6 +2003,7 @@ void buildStructures(State& st) {
     // Handshakes and FIFOs first: they include their request/acknowledge paths.
     std::map<std::tuple<SyncType, std::size_t, std::size_t>, std::size_t> protocol;
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        st.checkpoint();
         const CdcPath& p = paths[i];
         if (p.syncType != SyncType::Handshake && p.syncType != SyncType::AsyncFifo)
             continue;
@@ -1854,6 +2035,7 @@ void buildStructures(State& st) {
     // update/acknowledge flags, reset synchronizers between the same two
     // clocks, inside the instance of its memory) belong to the FIFO.
     for (std::size_t s = 0; s < res.structures.size(); ++s) {
+        st.checkpoint();
         if (res.structures[s].type != SyncType::AsyncFifo || res.structures[s].paths.empty())
             continue;
         const CdcPath& m = paths[res.structures[s].paths.front()];
@@ -1865,6 +2047,7 @@ void buildStructures(State& st) {
         if (std::ranges::count(scope, '.') < 2)
             continue;
         for (std::size_t i = 0; i < paths.size(); ++i) {
+            st.checkpoint();
             const CdcPath& p = paths[i];
             if (p.syncType == SyncType::None || p.pin == Pin::AsyncReset)
                 continue;
@@ -1880,6 +2063,7 @@ void buildStructures(State& st) {
         }
     }
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        st.checkpoint();
         const CdcPath& p = paths[i];
         if (p.syncType == SyncType::None || p.structure != kNoIndex)
             continue;

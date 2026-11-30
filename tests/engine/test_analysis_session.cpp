@@ -1,9 +1,11 @@
+#include "engine/Acceptance.h"
 #include "engine/AnalysisSession.h"
 #include "engine/ResultJson.h"
 
 #include "../TestUtil.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -127,6 +129,51 @@ TEST_CASE("Session honours a cancelled token", "[engine][session]") {
     const auto* fe = findStage(*result, "Parse & elaborate");
     REQUIRE(fe);
     CHECK(fe->status == StageStatus::Cancelled);
+}
+
+TEST_CASE("Cancellation with clocks available discards unfinished CDC and allows a fresh run", "[engine][session]") {
+    class CancelAtStage final : public ProgressSink {
+    public:
+        CancelAtStage(CancellationToken& cancel, std::string_view target) : cancel_(cancel), target_(target) {}
+        void update(std::string_view stage, double) override {
+            if (stage == target_)
+                cancel_.cancel();
+        }
+
+    private:
+        CancellationToken& cancel_;
+        std::string_view target_;
+    };
+
+    const auto cancelledStage = GENERATE("CDC path analysis", "CDC rule checks", "Waiver application");
+    const auto project = smokeProject();
+    AnalysisSession session;
+    CancellationToken cancel;
+    CancelAtStage progress(cancel, cancelledStage);
+    const auto cancelled = session.run(project, progress, cancel);
+    REQUIRE(cancelled->wasCancelled());
+    CHECK(cancelled->clocks);
+    CHECK_FALSE(cancelled->cdc);
+
+    const auto* stage = findStage(*cancelled, cancelledStage);
+    REQUIRE(stage);
+    CHECK(stage->status == StageStatus::Cancelled);
+    CHECK(std::ranges::count(cancelled->stages, std::string(cancelledStage), &StageReport::name) == 1);
+    const auto* cdcStage = findStage(*cancelled, "CDC path analysis");
+    REQUIRE(cdcStage);
+    CHECK(cdcStage->status == (stage == cdcStage ? StageStatus::Cancelled : StageStatus::Completed));
+    REQUIRE(findStage(*cancelled, "Waiver application"));
+    CHECK(findStage(*cancelled, "Waiver application")->status == StageStatus::Cancelled);
+    CHECK_FALSE(evaluateAcceptance(*cancelled).passed());
+    const auto report = nlohmann::json::parse(toJson(*cancelled));
+    CHECK(report["cdcAnalysisAvailable"] == false);
+
+    CancellationToken retryToken;
+    NullProgressSink retryProgress;
+    const auto retry = session.run(project, retryProgress, retryToken);
+    CHECK_FALSE(retry->wasCancelled());
+    REQUIRE(retry->cdc);
+    CHECK_FALSE(retry->cdc->paths.empty());
 }
 
 TEST_CASE("Session reports frontend failure", "[engine][session]") {
