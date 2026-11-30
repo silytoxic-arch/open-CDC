@@ -177,9 +177,15 @@ TEST_CASE("Toggle synchronizer with edge detection", "[cdc][toggle]") {
                      "endmodule\n");
     const auto& p = r.path("top.t", "top.s1");
     CHECK(p.syncType == SyncType::Toggle);
-    CHECK(p.syncStatus == SyncStatus::NecessaryConditionsVerified);
-    CHECK(noteContains(p, "detects toggles"));
+    CHECK(p.syncStatus == SyncStatus::ProtocolUnverified);
+    CHECK(p.status == AnalysisStatus::NeedsReview);
+    REQUIRE(p.unverified.size() == 1);
+    CHECK(p.unverified.front().find("minimum event spacing") != std::string::npos);
+    CHECK(noteContains(p, "possible edge detector"));
     CHECK(p.hits.empty());
+    const auto* structure = structureOf(r, p);
+    REQUIRE(structure);
+    CHECK(structure->status == SyncStatus::ProtocolUnverified);
 }
 
 TEST_CASE("Toggle without enable (t <= t ^ p) and without edge detector", "[cdc][toggle]") {
@@ -192,6 +198,8 @@ TEST_CASE("Toggle without enable (t <= t ^ p) and without edge detector", "[cdc]
     const auto& p = r.path("top.t", "top.s1");
     CHECK(p.syncType == SyncType::Toggle);
     CHECK(noteContains(p, "no register after the synchronizer compares"));
+    CHECK(p.syncStatus == SyncStatus::ProtocolUnverified);
+    CHECK(p.status == AnalysisStatus::NeedsReview);
 }
 
 TEST_CASE("Toggle negative: a level register is a plain two-flop path", "[cdc][toggle]") {
@@ -414,6 +422,35 @@ TEST_CASE("CDC-005 negative: unrelated source clocks, packed bits, one synchroni
     CHECK(analyze(reconv("y <= {sa2, sb2}"), kAsync3).hits("CDC-005") == 0);
     // Only one synchronizer used.
     CHECK(analyze(reconv("y <= {sa2, m2}"), kAsync3).hits("CDC-005") == 0);
+}
+
+TEST_CASE("CDC-005 tracks a packed output path after another bit has already reconverged", "[CDC-005]") {
+    auto r = analyze(R"(
+module top(input clk_a, clk_b, x, z, enable, output same, output mixed);
+    reg a, b, a1, a2, b1, b2, gate;
+    reg [1:0] held;
+    always @(posedge clk_a) begin a <= x; b <= z; end
+    always @(posedge clk_b) begin
+        a1 <= a; a2 <= a1;
+        b1 <= b; b2 <= b1;
+        gate <= enable;
+        held <= {a2 & gate, a2 & b2};
+    end
+    assign same = held[0];
+    assign mixed = held[1] ^ b2;
+endmodule
+)", kAsync3);
+    const auto& a = r.path("top.a", "top.a1");
+    const auto& b = r.path("top.b", "top.b1");
+    for (const auto* path : {&a, &b}) {
+        REQUIRE(path->reconvergences.size() == 2);
+        CHECK(path->reconvergences[0].at == "top.held");
+        CHECK_FALSE(path->reconvergences[0].topLevelOutput);
+        CHECK(path->reconvergences[1].at == "top.mixed");
+        CHECK(path->reconvergences[1].topLevelOutput);
+        CHECK(path->reconvergences[1].depth == 1);
+    }
+    CHECK(r.cdc->stats.reconvergencePoints == 2);
 }
 
 namespace {
@@ -1000,7 +1037,10 @@ TEST_CASE("Toggle vector: independent event bits are not a multi-bit value", "[c
     const auto& p = r.path("top.t", "top.s1");
     CHECK(p.width == 2);
     CHECK(p.syncType == SyncType::Toggle);
-    CHECK(p.unverified.empty());
+    CHECK(p.syncStatus == SyncStatus::ProtocolUnverified);
+    CHECK(p.status == AnalysisStatus::NeedsReview);
+    REQUIRE(p.unverified.size() == 1);
+    CHECK(p.unverified.front().find("minimum event spacing") != std::string::npos);
     CHECK(r.hits("CDC-008") == 0);
 }
 

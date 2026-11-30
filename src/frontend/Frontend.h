@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Diagnostic.h"
+#include "core/Progress.h"
 #include "core/Result.h"
 #include "core/SourceLocation.h"
 #include "ir/Design.h"
@@ -61,6 +62,13 @@ struct FrontendInput {
     /// Directories searched for the component.xml of IP given as .xci that
     /// OpenCDC does not model (Vivado's ip_repo_paths): the IP's HDL is used.
     std::vector<std::filesystem::path> ipRepositories;
+
+    /// Runtime-only cancellation for the synchronous elaborate() call.
+    const CancellationToken* cancellation = nullptr;
+    void checkpoint() const {
+        if (cancellation)
+            cancellation->checkpoint();
+    }
 };
 
 /// A module (or primitive/interface/program) definition found in the sources.
@@ -109,6 +117,7 @@ public:
     /// source file cannot be read); a design with errors still yields output
     /// so the user can see what was parsed. If the HDL has errors, the IR is
     /// not built (it would be based on an invalid AST) and `design` is null.
+    /// A cancelled input may throw OperationCancelled before it returns an output.
     [[nodiscard]] virtual Result<FrontendOutput> elaborate(const FrontendInput& input, DiagnosticSink& sink) = 0;
 };
 

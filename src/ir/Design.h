@@ -13,6 +13,10 @@
 #include <utility>
 #include <vector>
 
+namespace opencdc {
+class CancellationToken;
+}
+
 namespace opencdc::ir {
 
 using ModuleId = Id<struct ModuleTag>;     ///< unique elaborated module body
@@ -266,7 +270,7 @@ public:
 
     /// Normalizes internal resolved nets, builds the instance tree below
     /// `topBody` (recursively via ChildInstance), and assigns flattening offsets.
-    InstanceId addTop(ModuleId topBody);
+    InstanceId addTop(ModuleId topBody, const CancellationToken* cancellation = nullptr);
 
     [[nodiscard]] DesignStats stats() const;
     /// Instance with this hierarchical path, if any.
