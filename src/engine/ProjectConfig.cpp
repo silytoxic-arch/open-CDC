@@ -367,13 +367,16 @@ bool isQuartusProject(const ProjectConfig& config) {
     return !config.importedFrom.empty() && isQuartusProjectFile(config.importedFrom);
 }
 
-Result<ProjectConfig> loadProjectFile(const std::filesystem::path& file, const std::string& coreTarget) {
+Result<ProjectConfig> loadProjectFile(const std::filesystem::path& file, const std::string& coreTarget,
+                                      std::span<const std::filesystem::path> gowinNetlists) {
+    if (isGowinProjectFile(file))
+        return projectFromGprjFile(file, gowinNetlists);
+    if (!gowinNetlists.empty())
+        return projectError("PRJ-GPRJ-NETLIST", "netlist selection requires a Gowin project (.gprj)", file);
     if (isVivadoProjectFile(file))
         return projectFromXprFile(file);
     if (isQuartusProjectFile(file))
         return projectFromQuartusFile(file);
-    if (isGowinProjectFile(file))
-        return projectFromGprjFile(file);
     if (isDiamondProjectFile(file))
         return projectFromLdfFile(file);
     if (isFuseSocCoreFile(file))

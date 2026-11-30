@@ -5,6 +5,7 @@
 
 #include <QMainWindow>
 #include <QString>
+#include <QStringList>
 
 #include <memory>
 #include <optional>
@@ -36,7 +37,7 @@ public:
     explicit MainWindow(QWidget* parent = nullptr);
 
     /// Loads a project file; shows errors in the message view. Returns success.
-    bool openProject(const QString& path);
+    bool openProject(const QString& path, const QStringList& gowinNetlists = {});
     /// Replaces the current project by an edited configuration (clears results).
     void setProject(engine::ProjectConfig config);
     /// Writes the current project to `path` and makes it the project file.
@@ -89,6 +90,7 @@ public:
 
 private slots:
     void onOpenProject();
+    void onOpenGowinNetlistProject();
     void onNewProject();
     void onEditProject();
     void onSaveProjectAs();
@@ -134,6 +136,7 @@ private:
     QMenu* viewMenu_ = nullptr;
 
     QAction* openAction_ = nullptr;
+    QAction* openGowinNetlistAction_ = nullptr;
     QAction* editProjectAction_ = nullptr;
     QAction* saveProjectAsAction_ = nullptr;
     QAction* runAction_ = nullptr;

@@ -6,7 +6,7 @@
 //                   [--vivado-clocks <report_clocks.txt>]... [--require-clean] [--quiet]
 //   opencdc analyze <project.xpr> ...            (a Vivado project, imported)
 //   opencdc analyze <project.qpf|.qsf> ...       (a Quartus project, imported)
-//   opencdc analyze <project.gprj> ...           (a Gowin project, imported)
+//   opencdc analyze <project.gprj> [--gowin-netlist <file.vo>] ...  (a Gowin project, imported)
 //   opencdc analyze <project.ldf> ...            (a Lattice Diamond project, imported)
 //   opencdc analyze <name.core> [--target <t>] ...  (a FuseSoC core, imported)
 //   opencdc import <project.xpr|.qpf|.qsf|.gprj|.ldf|.core> [-o <project.ocdc.json>] [--force]
@@ -79,10 +79,26 @@ struct Outputs {
     std::string csvDir;
     std::string suggestSdc;
     std::vector<std::string> vivadoClocks; ///< extra Vivado report_clocks outputs to compare with
+    std::vector<std::string> gowinNetlists;
     bool requireClean = false;
     bool blackBoxUnknown = false;          ///< --blackbox-unknown
     std::string coreTarget;                ///< --target (FuseSoC core)
 };
+
+void addGowinNetlistOption(CLI::App& command, std::vector<std::string>& netlists) {
+    command.add_option("--gowin-netlist", netlists,
+                       "Use a Gowin .vo in place of its enabled sibling .v or .sv (project-relative, repeatable)")
+        ->expected(1)->allow_extra_args(false)->take_all();
+}
+
+Result<engine::ProjectConfig> loadProject(const std::filesystem::path& file, const std::string& target,
+                                          const std::vector<std::string>& netlists) {
+    std::vector<std::filesystem::path> paths;
+    paths.reserve(netlists.size());
+    for (const auto& netlist : netlists)
+        paths.push_back(fromUtf8(netlist));
+    return engine::loadProjectFile(file, target, paths);
+}
 
 bool writeText(const std::filesystem::path& file, const std::string& text) {
     std::error_code ec;
@@ -105,7 +121,7 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
         std::cerr << "error: --target is for FuseSoC cores (*.core)\n";
         return kExitUsage;
     }
-    auto project = engine::loadProjectFile(fromUtf8(projectPath), outs.coreTarget);
+    auto project = loadProject(fromUtf8(projectPath), outs.coreTarget, outs.gowinNetlists);
     if (!project) {
         std::cerr << format(project.error()) << '\n';
         return kExitUsage;
@@ -449,6 +465,7 @@ struct ImportArgs {
     std::string project;
     std::string output;
     std::string coreTarget;
+    std::vector<std::string> gowinNetlists;
     bool force = false;
 };
 
@@ -463,7 +480,7 @@ int runImport(const ImportArgs& args) {
         std::cerr << "error: --target is for FuseSoC cores (*.core)\n";
         return kExitUsage;
     }
-    auto project = engine::loadProjectFile(in, args.coreTarget);
+    auto project = loadProject(in, args.coreTarget, args.gowinNetlists);
     if (!project) {
         std::cerr << format(project.error()) << '\n';
         return kExitUsage;
@@ -615,6 +632,7 @@ int main(int argc, char** argv) {
     analyze->add_option("project", projectPath, "Project file")->required();
     analyze->add_option("--target", outs.coreTarget,
                         "Target of a FuseSoC core (default: synth if the core has it, else default)");
+    addGowinNetlistOption(*analyze, outs.gowinNetlists);
     analyze->add_option("--json", outs.json, "Write the result as JSON to this file");
     analyze->add_option("--dump-ir", outs.ir, "Write a text dump of the extracted Design IR to this file");
     analyze->add_option("--html", outs.html, "Write a self-contained HTML report (with schematics) to this file");
@@ -671,6 +689,7 @@ int main(int argc, char** argv) {
         ->required();
     importCmd->add_option("--target", importArgs.coreTarget,
                           "Target of a FuseSoC core (default: synth if the core has it, else default)");
+    addGowinNetlistOption(*importCmd, importArgs.gowinNetlists);
     importCmd->add_option("-o,--output", importArgs.output,
                           "OpenCDC project to write (default: <name>.ocdc.json next to the vendor project)");
     importCmd->add_flag("--force", importArgs.force, "Replace the output file when it exists");

@@ -198,6 +198,95 @@ TEST_CASE("Gowin project: SystemVerilog 2017 setting, no top module, older setti
     CHECK(hasNote(bare.value(), "PRJ-GPRJ-IMPORT", "no synthesis settings file"));
 }
 
+TEST_CASE("Gowin netlist selection replaces enabled siblings in source order", "[engine][gowin]") {
+    test::TempDir dir;
+    const auto top = dir.write("top.v", "module top; endmodule\n");
+    const auto source = dir.write("hdl designs/a.v", "module a; endmodule\n");
+    const auto aNetlist = dir.write("hdl designs/a.vo", "module a; endmodule\n");
+    const auto bNetlist = dir.write("hdl designs/b.VO", "module b; endmodule\n");
+    const auto unrelated = dir.write("other/a.v", "module alias_a; endmodule\n");
+    const auto vhdl = dir.write("aux.vhd", "package aux is end package;\n");
+    const auto constraints = dir.write("original.sdc", "");
+    const auto project = dir.write("p.gprj", gprj(
+        "<File path=\"top.v\" type=\"file.verilog\" enable=\"1\"/>\n"
+        "<File path=\"hdl designs/a.v\" type=\"file.verilog\" enable=\"1\"/>\n"
+        "<File path=\"hdl designs/b.sv\" type=\"file.verilog\" enable=\"1\"/>\n"
+        "<File path=\"other/a.v\" type=\"file.verilog\" enable=\"1\"/>\n"
+        "<File path=\"aux.vhd\" type=\"file.vhdl\" library=\"aux_lib\" enable=\"1\"/>\n"
+        "<File path=\"original.sdc\" type=\"file.sdc\" enable=\"1\"/>\n"));
+    dir.write("impl/p_process_config.json", R"({"TopModule":"top","IncludePath":["hdl designs"]})");
+
+    const auto plain = loadProjectFile(project);
+    REQUIRE(plain);
+    CHECK(plain.value().sources == std::vector{top, source, unrelated, vhdl});
+    CHECK(hasNote(plain.value(), "PRJ-GPRJ-MISSING", "hdl designs/b.sv"));
+    CHECK_FALSE(hasNote(plain.value(), "PRJ-GPRJ-NETLIST"));
+
+    const std::vector selected{bNetlist, std::filesystem::path("hdl designs/./a.vo")};
+    const auto loaded = loadProjectFile(project, {}, selected);
+    REQUIRE(loaded);
+    const auto& cfg = loaded.value();
+    CHECK(cfg.sources == std::vector{top, aNetlist, bNetlist, unrelated, vhdl});
+    CHECK(cfg.sourceLibraries == std::vector<std::string>{"", "", "", "", "aux_lib"});
+    CHECK(cfg.constraints == std::vector{constraints});
+    CHECK(cfg.includeDirs == std::vector{dir.path() / "hdl designs"});
+    CHECK(cfg.top == "top");
+    CHECK(cfg.language == frontend::LanguageStd::SystemVerilog2017);
+    CHECK(cfg.options.gowinPrimitives);
+    CHECK_FALSE(hasNote(cfg, "PRJ-GPRJ-MISSING"));
+    CHECK(hasNote(cfg, "PRJ-GPRJ-NETLIST", "hdl designs/a.v"));
+    CHECK(hasNote(cfg, "PRJ-GPRJ-NETLIST", "hdl designs/b.sv"));
+
+    const auto saved = dir.path() / "out" / "saved.ocdc.json";
+    std::filesystem::create_directory(saved.parent_path());
+    REQUIRE_FALSE(saveProjectFile(cfg, saved));
+    const auto reloaded = loadProjectFile(saved);
+    REQUIRE(reloaded);
+    CHECK(reloaded.value().sources == cfg.sources);
+    CHECK(reloaded.value().sourceLibraries == cfg.sourceLibraries);
+    CHECK(reloaded.value().constraints == cfg.constraints);
+    CHECK(reloaded.value().top == cfg.top);
+}
+
+TEST_CASE("Gowin netlist selection reports invalid or ambiguous inputs", "[engine][gowin]") {
+    test::TempDir dir;
+    dir.write("src/a.v", "module a; endmodule\n");
+    const auto a = dir.write("src/a.vo", "module a; endmodule\n");
+    const auto unrelated = dir.write("other/a.vo", "module a; endmodule\n");
+    const auto disabled = dir.write("src/disabled.vo", "module disabled; endmodule\n");
+    constexpr const char* enabledSource = "<File path=\"src/a.v\" type=\"file.verilog\" enable=\"1\"/>\n";
+    constexpr const char* disabledSource =
+        "<File path=\"src/disabled.v\" type=\"file.verilog\" enable=\"0\"/>\n";
+    const auto project = dir.write("p.gprj", gprj(std::string(enabledSource) + disabledSource));
+    const auto expectError = [&](std::vector<std::filesystem::path> selected, std::string_view reason) {
+        const auto result = projectFromGprjFile(project, selected);
+        REQUIRE_FALSE(result);
+        CHECK(result.error().code == "PRJ-GPRJ-NETLIST");
+        CHECK(result.error().message.find(reason) != std::string::npos);
+    };
+    expectError({unrelated}, "no enabled sibling");
+    expectError({disabled}, "no enabled sibling");
+    expectError({"src/a.v"}, "expected an existing .vo file");
+    expectError({"missing.vo"}, "expected an existing .vo file");
+    std::filesystem::create_directory(dir.path() / "folder.vo");
+    expectError({"folder.vo"}, "expected an existing .vo file");
+    expectError({a, "src/../src/a.vo"}, "more than one selection");
+
+    dir.write("p.gprj", gprj(std::string(enabledSource) +
+                            "<File path=\"src/a.sv\" type=\"file.verilog\" enable=\"1\"/>\n"));
+    expectError({a}, "more than one enabled source");
+    dir.write("p.gprj", gprj(std::string(enabledSource) +
+                            "<File path=\"src/a.vo\" type=\"file.verilog\" enable=\"1\"/>\n"));
+    expectError({a}, "already enabled");
+    const auto plain = loadProjectFile(project);
+    REQUIRE(plain);
+    CHECK(plain.value().sources.size() == 2);
+
+    const auto invalid = loadProjectFile(dir.path() / "other.ocdc.json", {}, std::vector{a});
+    REQUIRE_FALSE(invalid);
+    CHECK(invalid.error().code == "PRJ-GPRJ-NETLIST");
+}
+
 TEST_CASE("Gowin project negative: malformed projects and settings", "[engine][gowin]") {
     test::TempDir dir;
     dir.write("src/a.v", "module a; endmodule\n");

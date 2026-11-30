@@ -168,3 +168,7 @@ Cam2DVI 的原始 DVI TX 封装已通过外部时钟配置验证。相同的 5:1
 ## SDC 时钟分组缺失续行
 
 紧随 `set_clock_groups` 的独立 `-group` 行会触发针对续行的告警。整条残缺声明暂停生效，防止全局单组语义隐藏路径或覆盖同源时钟关系。合法分组语义保留。原板约束和对照实验见 [SDC 续行验证](progress/stage-sdc-clock-group-continuation.md)。
+
+## Gowin 原始工程选择网表
+
+CLI 和 Qt 可直接打开原始 `.gprj` 并显式选择同目录、同名的公开 `.vo`。选择保留源文件顺序、约束和综合设置，保存后的 OpenCDC 工程可独立重开。Cam2DVI 整板回归覆盖直接分析和导出后重开。详见 [网表导入验证](progress/stage-gowin-netlist-import.md)。

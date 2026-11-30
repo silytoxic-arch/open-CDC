@@ -10,36 +10,39 @@ BOARD=cam2hdmi_alt/cam2dvi
 [ "$(git -C "$UPSTREAM" rev-parse HEAD)" = "$PIN" ] || { echo 'Unexpected Cam2DVI source revision' >&2; exit 1; }
 git -C "$UPSTREAM" diff --quiet HEAD -- "$BOARD"
 
-"$BIN/opencdc" import "$UPSTREAM/$BOARD/cam2dvi.gprj" --force -o "$WORK/imported.ocdc.json" > "$WORK/import.log" 2>&1
-python3 - "$WORK" <<'PY'
-import json
-from pathlib import Path
-import sys
+PROJECT="$UPSTREAM/$BOARD/cam2dvi.gprj"
+NETLISTS=(
+    --gowin-netlist src/video_frame_buffer/Video_Frame_Buffer_Top.vo
+    --gowin-netlist src/ddr3_memory_interface/DDR3MI_400M.vo
+)
+"$BIN/opencdc" import "$PROJECT" "${NETLISTS[@]}" --force -o "$WORK/cam2dvi-netlists.ocdc.json" > "$WORK/import.log" 2>&1
 
-work = Path(sys.argv[1])
-project = json.loads((work / 'imported.ocdc.json').read_text())
-assert project['top'] == 'top' and project['options']['gowinPrimitives']
-assert [Path(p).name for p in project['constraints']] == ['TMDS_60HZ.sdc']
-replacements = {'Video_Frame_Buffer_Top.v', 'DDR3MI_400M.v'}
-for index, path in enumerate(project['sources']):
-    source = Path(path)
-    if source.name in replacements:
-        replacements.remove(source.name)
-        candidate = source.with_suffix('.vo')
-        assert (work / candidate).is_file(), candidate
-        project['sources'][index] = candidate.as_posix()
-assert not replacements, replacements
-(work / 'cam2dvi-netlists.ocdc.json').write_text(json.dumps(project, indent=2))
-PY
-code=0
-"$BIN/opencdc" analyze "$WORK/cam2dvi-netlists.ocdc.json" --require-clean --json "$WORK/result.json" -q > "$WORK/analysis.log" 2>&1 || code=$?
-[ "$code" -eq 5 ] || { tail -n 60 "$WORK/analysis.log"; exit 1; }
+analyze_board() {
+    local report=$1
+    shift
+    local code=0
+    "$BIN/opencdc" analyze "$@" --require-clean --json "$WORK/$report.json" -q > "$WORK/$report.log" 2>&1 || code=$?
+    [ "$code" -eq 5 ] || { tail -n 60 "$WORK/$report.log"; exit 1; }
+}
+analyze_board result "$PROJECT" "${NETLISTS[@]}"
+analyze_board reloaded "$WORK/cam2dvi-netlists.ocdc.json"
 python3 - "$WORK/result.json" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-result = json.loads(Path(sys.argv[1]).read_text())
+path = Path(sys.argv[1])
+result = json.loads(path.read_text())
+project = json.loads(path.with_name('cam2dvi-netlists.ocdc.json').read_text())
+assert project['top'] == 'top' and project['options']['gowinPrimitives']
+assert [Path(p).name for p in project['constraints']] == ['TMDS_60HZ.sdc']
+names = {Path(p).name for p in project['sources']}
+assert {'Video_Frame_Buffer_Top.vo', 'DDR3MI_400M.vo'} <= names
+assert not names & {'Video_Frame_Buffer_Top.v', 'DDR3MI_400M.v'}
+assert sum(d['code'] == 'PRJ-GPRJ-NETLIST' for d in result['diagnostics']) == 2
+reloaded = json.loads(path.with_name('reloaded.json').read_text())
+for field in ('elaboration', 'clockAnalysis', 'cdc', 'acceptance'):
+    assert result[field] == reloaded[field], field
 assert result['cdcAnalysisAvailable'] and result['summary']['errors'] == 0
 assert not [d for d in result['diagnostics'] if d['code'] in {'FE-UNKNOWN-MODULE', 'FE-UNRESOLVED-INSTANCE'}]
 clock_analysis = result['clockAnalysis']

@@ -141,6 +141,13 @@ add_test(NAME cli.import_vivado
         "-DQEXAMPLE_DIR=${PROJECT_SOURCE_DIR}/examples/quartus_project"
         "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/import_work"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cli/RunImport.cmake")
+set(_gowin_netlist_work "${CMAKE_CURRENT_BINARY_DIR}/gowin netlist work")
+add_test(NAME cli.gowin_netlist_import
+    COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:opencdc>"
+        "-DWORK=${_gowin_netlist_work}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cli/RunGowinNetlistImport.cmake")
+set_tests_properties(cli.gowin_netlist_import PROPERTIES FIXTURES_SETUP gowin_netlist_project)
 add_test(NAME cli.waiver_audit
     COMMAND ${CMAKE_COMMAND}
         "-DEXE=$<TARGET_FILE:opencdc>"
@@ -229,6 +236,11 @@ if(TARGET opencdc-gui)
     add_test(NAME gui.vivado_project
         COMMAND opencdc-gui --smoke-test ${PROJECT_SOURCE_DIR}/examples/vivado_project/demo.xpr)
     set_tests_properties(gui.vivado_project PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_test(NAME gui.gowin_netlist_import
+        COMMAND opencdc-gui --smoke-test "${_gowin_netlist_work}/board.gprj"
+            --gowin-netlist "Gowin Source/a.vo" --gowin-netlist "Gowin Source/b.vo")
+    set_tests_properties(gui.gowin_netlist_import PROPERTIES
+        FIXTURES_REQUIRED gowin_netlist_project ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_test(NAME gui.primitives
         COMMAND opencdc-gui --smoke-test ${PROJECT_SOURCE_DIR}/examples/primitives/primitives.ocdc.json)
     set_tests_properties(gui.primitives PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -251,7 +263,7 @@ if(TARGET opencdc-gui)
     if(WIN32)
         # Let the test find the Qt DLLs (and, through them, the platform plugins)
         # without running windeployqt first.
-        set_tests_properties(gui.smoke gui.cdc_rules gui.cdc_advanced gui.cdc_advanced_waived gui.vhdl_mixed gui.project_edit gui.primitives gui.output_ports gui.waive_hit gui.waive_output PROPERTIES
+        set_tests_properties(gui.smoke gui.cdc_rules gui.cdc_advanced gui.cdc_advanced_waived gui.vhdl_mixed gui.project_edit gui.primitives gui.output_ports gui.waive_hit gui.waive_output gui.gowin_netlist_import PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     endif()
 endif()

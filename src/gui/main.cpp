@@ -264,8 +264,8 @@ bool checkSchematicAndHierarchy(MainWindow& window, const opencdc::engine::Analy
 
 /// Exercises the real GUI flow: open project -> background analysis ->
 /// populate views -> jump to source. Exit code 0 means every check passed.
-int runSmokeTest(MainWindow& window, const QString& project, const QString& screenshot) {
-    if (!window.openProject(project))
+int runSmokeTest(MainWindow& window, const QString& project, const QString& screenshot, const QStringList& netlists) {
+    if (!window.openProject(project, netlists))
         return fail("project could not be loaded");
 
     int exitCode = -1;
@@ -860,9 +860,17 @@ int main(int argc, char* argv[]) {
     QCommandLineOption waiveOption("waive-test", "Run a headless waiver self-test on a copy of <project> and exit.",
                                    "project");
     parser.addOption(waiveOption);
-    parser.addPositionalArgument("project", "Project file to open (*.ocdc.json).", "[project]");
+    QCommandLineOption netlistOption("gowin-netlist", "Select a sibling Gowin .vo netlist (project-relative, repeatable).",
+                                     "file");
+    parser.addOption(netlistOption);
+    parser.addPositionalArgument("project", "OpenCDC or vendor project file to open.", "[project]");
     parser.process(app);
 
+    const QStringList netlists = parser.values(netlistOption);
+    if (!netlists.isEmpty() && !parser.isSet(smokeOption) && parser.positionalArguments().isEmpty()) {
+        std::fputs("--gowin-netlist requires a Gowin project (.gprj)\n", stderr);
+        return 2;
+    }
     MainWindow window;
 
     if (parser.isSet(editOption))
@@ -872,13 +880,13 @@ int main(int argc, char* argv[]) {
     if (parser.isSet(cancelOption))
         return runCancellationTest(window, parser.value(cancelOption));
     if (parser.isSet(smokeOption))
-        return runSmokeTest(window, parser.value(smokeOption), parser.value(screenshotOption));
+        return runSmokeTest(window, parser.value(smokeOption), parser.value(screenshotOption), netlists);
 
     window.show();
     if (!parser.positionalArguments().isEmpty()) {
         const QString project = parser.positionalArguments().first();
-        QTimer::singleShot(0, &window, [&window, project] {
-            if (window.openProject(project))
+        QTimer::singleShot(0, &window, [&window, project, netlists] {
+            if (window.openProject(project, netlists))
                 window.runAnalysis();
         });
     }

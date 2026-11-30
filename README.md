@@ -333,7 +333,9 @@ Reported: missing files (`PRJ-GPRJ-MISSING`), disabled files, physical constrain
 
 Gowin `get_pins` also resolves an exact original hierarchy path when the post-layout netlist stores that path as one escaped instance. Direct matches take precedence, and multiple flattened matches leave the target unresolved. See the [Cam2DVI clock pin verification](docs/progress/stage-gowin-flat-netlist-clock-pins.md).
 
-For Cam2DVI, import `cam2dvi.gprj` with `opencdc import` and select the public `Video_Frame_Buffer_Top.vo` and `DDR3MI_400M.vo` in the imported project's sources. The board analysis uses the original `TMDS_60HZ.sdc` and reports the PHY timing and calibration gap for Strict CDC. See the [whole-board verification](docs/progress/stage-gowin-cam2dvi-ddr3-netlists.md).
+To use a generated Verilog netlist, repeat `--gowin-netlist <file.vo>` on `opencdc analyze` or `opencdc import` with a `.gprj` input. Paths can be absolute or relative to the Gowin project directory. OpenCDC replaces the enabled `.v` or `.sv` with the same directory and filename stem at its position in the source list. Each selection is reported as `PRJ-GPRJ-NETLIST`. In Qt, use **File → Open Gowin Project with Netlists**. Use **Add Netlists** for each directory, then click **Open**. **Save Project As** records the selected sources in the `.ocdc.json` file.
+
+For Cam2DVI, select the public `src/video_frame_buffer/Video_Frame_Buffer_Top.vo` and `src/ddr3_memory_interface/DDR3MI_400M.vo` when opening `cam2dvi.gprj`. The board analysis uses the original `TMDS_60HZ.sdc` and reports the PHY timing and calibration gap for Strict CDC. See the [Gowin netlist import verification](docs/progress/stage-gowin-netlist-import.md).
 
 Verified with NESTang on the Tang Nano 20K (GW2AR-18C: rPLL, CLKDIV, OSER10 HDMI output; 122 instances, 638 registers, all clocks resolved). An `input reg` port that its module assigns (NESTang's autofire) is read as an output (`FE-NET-PROCEDURAL-ASSIGN`).
 

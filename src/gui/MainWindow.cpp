@@ -20,6 +20,8 @@
 
 #include <fstream>
 #include <QApplication>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDockWidget>
 #include <QDir>
 #include <QFile>
@@ -27,10 +29,12 @@
 #include <QFileInfo>
 #include <QHeaderView>
 #include <QLabel>
+#include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QProgressBar>
+#include <QPushButton>
 #include <QStatusBar>
 #include <QStyle>
 #include <QTableWidget>
@@ -191,6 +195,8 @@ void MainWindow::createActions() {
     openAction_ = fileMenu->addAction(style()->standardIcon(QStyle::SP_DialogOpenButton),
                                       tr("&Open Project..."), this, &MainWindow::onOpenProject);
     openAction_->setShortcut(QKeySequence::Open);
+    openGowinNetlistAction_ = fileMenu->addAction(tr("Open Gowin Project with Netlists..."), this,
+                                                 &MainWindow::onOpenGowinNetlistProject);
     fileMenu->addAction(style()->standardIcon(QStyle::SP_FileIcon), tr("&New Project..."), this,
                         &MainWindow::onNewProject)
         ->setShortcut(QKeySequence::New);
@@ -411,8 +417,12 @@ bool MainWindow::showInstancePaths(const QTreeWidgetItem* item) {
     return true;
 }
 
-bool MainWindow::openProject(const QString& path) {
-    auto loaded = engine::loadProjectFile(fromUtf8(path.toStdString()));
+bool MainWindow::openProject(const QString& path, const QStringList& gowinNetlists) {
+    std::vector<std::filesystem::path> netlists;
+    netlists.reserve(static_cast<std::size_t>(gowinNetlists.size()));
+    for (const QString& netlist : gowinNetlists)
+        netlists.push_back(fromUtf8(netlist.toStdString()));
+    auto loaded = engine::loadProjectFile(fromUtf8(path.toStdString()), {}, netlists);
     messageTable_->setRowCount(0);
     if (!loaded) {
         appendMessage(loaded.error());
@@ -728,6 +738,57 @@ void MainWindow::onOpenProject() {
         runAnalysis();
 }
 
+void MainWindow::onOpenGowinNetlistProject() {
+    const QString project = QFileDialog::getOpenFileName(this, tr("Open Gowin Project"), {},
+                                                          tr("Gowin projects (*.gprj *.GPRJ)"));
+    if (project.isEmpty())
+        return;
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Select Gowin Netlists"));
+    dialog.resize(640, 320);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* files = new QListWidget(&dialog);
+    files->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    layout->addWidget(files);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Open | QDialogButtonBox::Cancel, &dialog);
+    auto* add = buttons->addButton(tr("Add Netlists..."), QDialogButtonBox::ActionRole);
+    auto* remove = buttons->addButton(tr("Remove Selected"), QDialogButtonBox::ActionRole);
+    auto* open = buttons->button(QDialogButtonBox::Open);
+    open->setEnabled(false);
+    remove->setEnabled(false);
+    layout->addWidget(buttons);
+
+    const QDir directory(QFileInfo(project).absolutePath());
+    connect(add, &QPushButton::clicked, &dialog, [&dialog, directory, files, open] {
+        const auto selected = QFileDialog::getOpenFileNames(
+            &dialog, tr("Add Gowin Netlists"), directory.absolutePath(), tr("Gowin Verilog netlists (*.vo *.VO)"));
+        for (const auto& file : selected) {
+            const QString path = directory.relativeFilePath(file);
+            if (files->findItems(path, Qt::MatchExactly).isEmpty())
+                files->addItem(path);
+        }
+        open->setEnabled(files->count() > 0);
+    });
+    connect(files, &QListWidget::itemSelectionChanged, remove,
+            [files, remove] { remove->setEnabled(!files->selectedItems().isEmpty()); });
+    connect(remove, &QPushButton::clicked, &dialog, [files, open] {
+        for (auto* item : files->selectedItems())
+            delete item;
+        open->setEnabled(files->count() > 0);
+    });
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    QStringList netlists;
+    for (int row = 0; row < files->count(); ++row)
+        netlists.push_back(files->item(row)->text());
+    if (openProject(project, netlists))
+        runAnalysis();
+}
+
 void MainWindow::onAnalysisStarted() {
     statusLabel_->setText(tr("Analyzing..."));
     progressBar_->setValue(0);
@@ -965,6 +1026,7 @@ bool MainWindow::jumpToItemLocation(const QTreeWidgetItem* item) {
 void MainWindow::updateActions() {
     const bool running = controller_->isRunning();
     openAction_->setEnabled(!running);
+    openGowinNetlistAction_->setEnabled(!running);
     runAction_->setEnabled(project_.has_value() && !running);
     editProjectAction_->setEnabled(project_.has_value() && !running);
     saveProjectAsAction_->setEnabled(project_.has_value() && !running);
