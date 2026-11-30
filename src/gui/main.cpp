@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <QPixmap>
 #include <QTextBrowser>
+#include <QFile>
 #include <QFileInfo>
 #include <QTemporaryDir>
 #include <QImage>
@@ -233,6 +234,24 @@ bool checkSchematicAndHierarchy(MainWindow& window, const opencdc::engine::Analy
             !QFileInfo::exists(dir.filePath(QStringLiteral("waivers.csv"))) ||
             !QFileInfo::exists(dir.filePath(QStringLiteral("outputs.csv"))))
             return (fail("report export failed"), false);
+        if (result.design) {
+            const auto inventory = dir.filePath(QStringLiteral("registers.jsonl"));
+            auto exportTask = window.exportRegisterInventory(inventory, std::make_shared<opencdc::CancellationToken>());
+            exportTask.waitForFinished();
+            QFile inventoryFile(inventory);
+            if (!exportTask.result().isEmpty() || !inventoryFile.open(QIODevice::ReadOnly) ||
+                !inventoryFile.readLine().contains("opencdc-register-inventory"))
+                return (fail("register inventory export failed"), false);
+            std::size_t rows = 0;
+            auto line = inventoryFile.readLine();
+            while (line.contains("\"record\":\"register\"")) {
+                ++rows;
+                line = inventoryFile.readLine();
+            }
+            if (rows != result.design->stats().registers || !line.contains("\"record\":\"end\"") ||
+                !inventoryFile.atEnd())
+                return (fail("register inventory is incomplete"), false);
+        }
     }
     auto* top = window.hierarchyTree()->topLevelItem(0);
     if (!top)

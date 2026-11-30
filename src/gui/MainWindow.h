@@ -66,6 +66,9 @@ public:
     /// Writes the HTML report / the CSV tables of the last result.
     bool exportHtmlReport(const QString& file) const;
     bool exportCsv(const QString& dir) const;
+    /// Writes an uncapped register inventory on a worker. The result is an error message or empty.
+    [[nodiscard]] QFuture<QString> exportRegisterInventory(const QString& file,
+                                                           std::shared_ptr<CancellationToken> cancel) const;
     /// Writes the suggested constraints (engine::suggestConstraints) of the last result.
     bool exportSuggestedSdc(const QString& file) const;
 
@@ -96,6 +99,7 @@ private slots:
     void onAnalysisProgress(const QString& stage, double fraction);
     void onAnalysisFinished(opencdc::gui::AnalysisController::ResultPtr result);
     void onAbout();
+    void onExportRegisterInventory();
 
 private:
     std::unique_ptr<WaiverDialog> waiverDialog(cdc::WaiverRecord proposal, const QString& what);
@@ -140,6 +144,8 @@ private:
     QAction* cancelAction_ = nullptr;
     QAction* exportHtmlAction_ = nullptr;
     QAction* exportCsvAction_ = nullptr;
+    QAction* exportRegisterInventoryAction_ = nullptr;
+    bool registerInventoryRunning_ = false;
     QAction* exportSdcAction_ = nullptr;
 };
 
