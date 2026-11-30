@@ -152,3 +152,7 @@ Cam2DVI 的原始 DVI TX 封装已通过外部时钟配置验证。相同的 5:1
 ## Cam2DVI 视频帧缓冲网表
 
 原始布局布线后网表可从 Gowin 工程显式导入。帧缓冲报告覆盖摄像头到 DMA 和 DMA 到视频输出的存储体跨域。整板显式使用该网表后，DDR3 PHY 仍阻止分析。详见 [帧缓冲网表验证](progress/stage-gowin-frame-buffer-netlist.md)。
+
+## Cam2DVI DDR3 分频器时钟目标
+
+原板 SDC 中 `clk_x1` 的目标现可定位到公开网表里的转义分频器实例。独立用例确认 2.5 ns 输入生成 10 ns DMA 时钟。整板分析还需要处理 DDR3 PHY 的剩余原语。详见 [时钟引脚验证](progress/stage-gowin-flat-netlist-clock-pins.md)。

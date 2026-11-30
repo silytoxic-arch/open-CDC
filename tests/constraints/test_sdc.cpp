@@ -318,6 +318,51 @@ TEST_CASE("Design resolver: ports, bits, hierarchical nets, pins and register pi
     CHECK(view.name(regc[0].bits.at(0)) == "top.g[0].u_leaf.ck");
 }
 
+TEST_CASE("Gowin pin aliases preserve direct matches and reject ambiguous flattened names", "[constraints][gowin]") {
+    auto b = test::buildDesign(R"(
+module divider(input clk, output CLKOUT); assign CLKOUT = clk; endmodule
+module local_alias(input clk);
+    divider \phy/serdes/divider (.clk(clk), .CLKOUT());
+endmodule
+module physical_leaf(input clk);
+    divider divider(.clk(clk), .CLKOUT());
+endmodule
+module physical_phy(input clk);
+    physical_leaf serdes(.clk(clk));
+endmodule
+module partial_phy(input clk);
+    divider \serdes/divider (.clk(clk), .CLKOUT());
+endmodule
+module preferred(input clk);
+    divider \phy/serdes/divider (.clk(clk), .CLKOUT());
+    physical_phy phy(.clk(clk));
+endmodule
+module ambiguous(input clk);
+    divider \phy/serdes/divider (.clk(clk), .CLKOUT());
+    partial_phy phy(.clk(clk));
+endmodule
+module top(input clk);
+    local_alias only_alias(.clk(clk));
+    preferred real_path(.clk(clk));
+    ambiguous collision(.clk(clk));
+endmodule
+)", "top");
+    graph::DesignView view(*b.design);
+    DesignObjectResolver general(view);
+    DesignObjectResolver gowin(view, true);
+    const auto alias = "only_alias/phy/serdes/divider/CLKOUT";
+    CHECK(general.pins(alias, false, false).empty());
+    const auto resolved = gowin.pins(alias, false, false);
+    REQUIRE(resolved.size() == 1);
+    CHECK(resolved[0].name == "only_alias/\\phy/serdes/divider /CLKOUT");
+    CHECK(gowin.pins("ONLY_ALIAS/PHY/SERDES/DIVIDER/clkout", false, true).size() == 1);
+    CHECK(gowin.pins("only_alias/phy/*/divider/CLKOUT", false, false).empty());
+    const auto direct = gowin.pins("real_path/phy/serdes/divider/CLKOUT", false, false);
+    REQUIRE(direct.size() == 1);
+    CHECK(direct[0].name == "real_path/phy/serdes/divider/CLKOUT");
+    CHECK(gowin.pins("collision/phy/serdes/divider/CLKOUT", false, false).empty());
+}
+
 TEST_CASE("Design resolver: ports of unpacked arrays are named per element, as in Vivado", "[constraints][array-port]") {
     // taxi: `output wire sfp_led[2]` constrained with get_ports {sfp_led[*]},
     // `output wire [1:0] sfp_rs[4]` with get_ports {sfp_rs[*][*]}

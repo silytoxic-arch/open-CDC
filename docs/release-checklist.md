@@ -50,6 +50,8 @@
 
 原始 Cam2DVI 帧缓冲网表验证三组时钟、双向 FIFO 的存储依赖及 Strict CDC 对全局复位和未验证协议的阻断。详见 [帧缓冲网表验证](progress/stage-gowin-frame-buffer-netlist.md)。
 
+Cam2DVI DDR3 分频器验证原板 SDC 可绑定公开网表中的转义实例。单测覆盖直接命中优先和歧义拒绝。详见 [时钟引脚验证](progress/stage-gowin-flat-netlist-clock-pins.md)。
+
 ## 0.94.0 开发交付验收记录
 
 范围：接手开发计划 P0–P3，以及语料回归暴露的多驱动漏报修复。下表区分本机实测和远端检查；合并以 [PR #1 全部检查通过](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 为门禁，不能用单一平台结果替代。包作为验证/交付产物，不代表已发布 GitHub Release。

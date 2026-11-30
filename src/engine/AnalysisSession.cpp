@@ -199,7 +199,7 @@ std::shared_ptr<const AnalysisResult> AnalysisSession::run(const ProjectConfig& 
             auto cons = std::make_shared<constraints::ConstraintSet>();
             std::size_t readFiles = 0;
             if (!config.constraints.empty()) {
-                constraints::DesignObjectResolver resolver(*view);
+                constraints::DesignObjectResolver resolver(*view, config.options.gowinPrimitives);
                 // Procedures and variables carry over across the files.
                 constraints::SdcOptions options{config.tclSourceDirs};
                 options.quartus = engine::isQuartusProject(config);

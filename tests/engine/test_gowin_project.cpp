@@ -660,6 +660,42 @@ endmodule
     CHECK(count(*invalid, "FE-UNKNOWN-MODULE") > 0);
 }
 
+TEST_CASE("Original Gowin DDR3 constraint reaches the flattened divider output", "[engine][gowin][constraints]") {
+    test::TempDir dir;
+    const auto model = dir.write("top.vo", R"(
+module top(input memory_clk, d, output reg q);
+wire dma_clk;
+ddr u_ddr3(.memory_clk(memory_clk), .clk_out(dma_clk));
+always @(posedge dma_clk) q <= d;
+endmodule
+module ddr(input memory_clk, output clk_out);
+CLKDIV #(.DIV_MODE("4")) \gw3_top/u_ddr_phy_top/fclkdiv
+    (.CLKOUT(clk_out), .HCLKIN(memory_clk), .RESETN(1'b1), .CALIB(1'b0));
+endmodule
+)");
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.sources = {model};
+    cfg.options.gowinPrimitives = true;
+    cfg.constraints = {dir.write("clocks.sdc", R"(
+create_clock -name mem_clk -period 2.5 [get_ports memory_clk]
+create_generated_clock -name clk_x1 -source [get_nets {memory_clk}] -master_clock mem_clk -divide_by 4 -multiply_by 1 [get_pins {u_ddr3/gw3_top/u_ddr_phy_top/fclkdiv/CLKOUT}]
+set_input_delay -clock clk_x1 0 [get_ports d]
+)")};
+    const auto result = run(cfg);
+    REQUIRE_FALSE(result->hasErrors());
+    CHECK(count(*result, "CON-UNMATCHED") == 0);
+    REQUIRE(result->clocks);
+    CHECK(result->clocks->unresolvedRegisters() == 0);
+    const auto& clocks = result->clocks->clocks;
+    const auto dma = std::ranges::find(clocks, "clk_x1", &clock::Clock::name);
+    REQUIRE(dma != clocks.end());
+    REQUIRE(dma->periodNs);
+    CHECK(*dma->periodNs == 10.0);
+    REQUIRE(result->cdc);
+    CHECK(result->cdc->paths.empty());
+}
+
 TEST_CASE("Gowin DVI TX IPC preserves the connected clocks and rejects a modified wrapper", "[engine][gowin][dvi]") {
     test::TempDir dir;
     const std::string ipc = "[General]\nipc_version=4\nfile=dvi_tx\nmodule=display_tx\ntarget_device=gw2ar18c-000\n"

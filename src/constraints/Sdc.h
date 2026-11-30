@@ -119,7 +119,7 @@ public:
 /// "<reg>_reg/C" are mapped to the register output and clock).
 class DesignObjectResolver final : public IObjectResolver {
 public:
-    explicit DesignObjectResolver(const graph::DesignView& view);
+    explicit DesignObjectResolver(const graph::DesignView& view, bool gowinFlatPinPaths = false);
     std::optional<std::string> blackBoxContaining(std::string_view pattern) override;
 
     std::vector<Object> ports(std::string_view pattern, bool nocase) override;
@@ -170,15 +170,19 @@ private:
     std::vector<Object> perBit(const Object& reg);
     std::vector<Object> match(const std::vector<Named>& items, ObjectKind kind, std::string_view pattern,
                               bool hierarchical, bool nocase) const;
+    std::optional<Object> gowinFlatPin(std::string_view pattern, bool nocase) const;
     void buildNames();      ///< ports, nets and instance pins (on first use)
     void buildRegisters();  ///< "<name>_reg" entries per register (on first register-pin query)
 
     const graph::DesignView& view_;
+    bool gowinFlatPinPaths_ = false;
     bool namesBuilt_ = false;
     bool registersBuilt_ = false;
     std::vector<Named> ports_;
     std::vector<Named> nets_;
     std::vector<Named> pins_;
+    // An empty index marks an ambiguous alias from distinct flattened pins.
+    std::map<std::string, std::optional<std::size_t>, std::less<>> gowinPinAliases_;
     std::vector<Named> regs_;      ///< per register: name "<prefix><net>_reg", bits = Q
     std::vector<graph::BitRef> regClock_; ///< clock bit of regs_[i]
     std::vector<CellInfo> regInfo_;       ///< parallel to regs_
