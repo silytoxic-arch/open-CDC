@@ -72,10 +72,12 @@ const char* logicText(Logic l) {
 
 class Analyzer {
 public:
-    Analyzer(const graph::DesignView& view, const constraints::ConstraintSet& cons, DiagnosticSink& sink)
-        : view_(view), cons_(cons), sink_(sink), model_(std::make_shared<ClockModel>()) {}
+    Analyzer(const graph::DesignView& view, const constraints::ConstraintSet& cons, DiagnosticSink& sink,
+             const CancellationToken& cancel)
+        : view_(view), cons_(cons), sink_(sink), cancel_(cancel), model_(std::make_shared<ClockModel>()) {}
 
     std::shared_ptr<const ClockModel> run() {
+        cancel_.checkpoint();
         createConstraintClocks();
         collectKnownRoots();
         traceAllRegisters();
@@ -85,6 +87,7 @@ public:
         computeRelations();
         checkConstraints();
         reportSummary();
+        cancel_.checkpoint();
         return model_;
     }
 
@@ -106,6 +109,7 @@ private:
 
     void createConstraintClocks() {
         for (std::size_t i = 0; i < cons_.clocks.size(); ++i) {
+            cancel_.checkpoint();
             const auto& def = cons_.clocks[i];
             Clock c;
             c.name = def.name;
@@ -415,6 +419,7 @@ private:
         // certainly clocks; they disambiguate gating logic later.
         const auto& d = view_.design();
         for (std::size_t i = 0; i < d.instances.size(); ++i) {
+            cancel_.checkpoint();
             const InstanceId inst{static_cast<std::uint32_t>(i)};
             for (const auto& r : view_.bodyOf(inst).registers) {
                 auto b = view_.bitOf(inst, r.clock.signal, 0);
@@ -477,6 +482,7 @@ private:
     }
 
     Trace trace(const BitRef& b, int depth) {
+        cancel_.checkpoint();
         if (auto it = memo_.find(b); it != memo_.end())
             return it->second;
         if (depth > 256)
@@ -736,6 +742,7 @@ private:
         std::size_t muxed = 0;
 
         for (std::size_t i = 0; i < d.instances.size(); ++i) {
+            cancel_.checkpoint();
             const InstanceId inst{static_cast<std::uint32_t>(i)};
             const auto& body = view_.bodyOf(inst);
             model_->latchCount += body.latches.size();
@@ -882,6 +889,7 @@ private:
     /// ...) when the master has none.
     void resolveDividerPeriods() {
         for (std::size_t round = 0; round < ratio_.size() + 1; ++round) {
+            cancel_.checkpoint();
             bool changed = false;
             for (const auto& [idv, r] : ratio_) {
                 auto& c = model_->clocks[idv];
@@ -935,6 +943,7 @@ private:
 
         // a constraint on a clock generator output that the generator does not produce
         for (std::size_t i = 0; i < n; ++i) {
+            cancel_.checkpoint();
             const auto& c = m.clocks[i];
             if ((c.kind != ClockKind::Constraint && c.kind != ClockKind::Generated) || !c.periodNs || !c.source.valid())
                 continue;
@@ -1198,6 +1207,7 @@ private:
         };
 
         for (std::size_t i = 0; i < n; ++i) {
+            cancel_.checkpoint();
             for (std::size_t j = i + 1; j < n; ++j) {
                 const ClockId a{static_cast<std::uint32_t>(i)};
                 const ClockId b{static_cast<std::uint32_t>(j)};
@@ -1283,6 +1293,7 @@ private:
         const auto& m = *model_;
         const std::size_t n = m.clocks.size();
         for (std::size_t i = 0; i < n; ++i) {
+            cancel_.checkpoint();
             for (std::size_t j = i + 1; j < n; ++j) {
                 const ClockId a{static_cast<std::uint32_t>(i)};
                 const ClockId b{static_cast<std::uint32_t>(j)};
@@ -1311,6 +1322,7 @@ private:
     const graph::DesignView& view_;
     const constraints::ConstraintSet& cons_;
     DiagnosticSink& sink_;
+    const CancellationToken& cancel_;
     std::shared_ptr<ClockModel> model_;
     std::set<std::string> unusedInterface_; ///< unresolved reasons: an unconnected clock input of a vendor model
     std::vector<std::vector<std::vector<ClockId>>> groupObjectClocks_;
@@ -1336,8 +1348,9 @@ private:
 } // namespace
 
 std::shared_ptr<const ClockModel> analyzeClocks(const graph::DesignView& view,
-                                                const constraints::ConstraintSet& constraints, DiagnosticSink& sink) {
-    Analyzer a(view, constraints, sink);
+                                                const constraints::ConstraintSet& constraints, DiagnosticSink& sink,
+                                                const CancellationToken& cancel) {
+    Analyzer a(view, constraints, sink, cancel);
     return a.run();
 }
 

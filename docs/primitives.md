@@ -158,9 +158,19 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 
 `DFF`, `DFFE` and the other Gowin flip-flop cells are not modelled; Gowin `IDDR`/`ODDR` are not modelled either: the names are the Xilinx cells.
 
+### Gowin FIFO IP
+
+OpenCDC can model a protected Gowin FIFO 3.0 from its adjacent IPC and matching public Verilog wrapper. The model covers independent clocks, equal-width standard reads, synchronized reset release, and selected occupancy ports. `Wnum` is registered in `WrClk`. `Rnum` and the single constant-threshold `Almost_Empty` flag are registered in `RdClk`. The generated interface follows the wrapper's port order and widths, including positional connections.
+
+The model preserves the write and read dependencies through synchronized Gray pointers. For B-SRAM (`IMPL=0`), `OUTPUT_REG=true` adds a stage to `Q` in `RdClk`. With `RDEN_CTRL=true`, that stage advances on an accepted read. With `RDEN_CTRL=false`, it advances on the following read clock edge even when `RdEn` has gone low. An unrecognized configuration or wrapper produces a diagnostic.
+
+The generated HDL is an abstraction for CDC analysis. First-word fall-through, asymmetric widths, almost-full, dynamic or dual thresholds, ECC, and registered output in other memory implementations are outside the supported configuration. See the [Gowin IPUG105 manual](https://www.gowinsemi.com/upload/database_doc/2574/document/68dc39a49d8ad.pdf) and the [Cam2DVI FIFO validation](progress/stage-gowin-registered-fifo.md).
+
 ### Gowin DVI TX IP
 
 For the supported Gowin DVI TX 1.0 configuration, OpenCDC uses the adjacent IPC and checks the standalone protected Verilog wrapper against its public interface and wiring. The supported configuration has separate RGB and serial clock inputs, RGB888, and TLVDS output with I/O insertion disabled. A modified wrapper or unrecognized option is reported. Readable HDL takes precedence.
+
+The Cam2DVI generator also emits `USING_EXTERNAL_CLOCK=true` and `RX_CLOCK_IN_FREQUENCY=40` together for this wrapper. OpenCDC accepts that specific pair and derives the analysis clocks from the design and its constraints. See the [Cam2DVI DVI TX verification](progress/stage-cam2dvi-dvi-clock-metadata.md).
 
 The CDC model captures RGB and video control signals in the connected pixel clock domain and represents TMDS data launch in the connected serial clock domain. The differential clock output follows the pixel clock. A 5:1 frequency ratio alone does not establish synchrony. The model covers the explicit active-low reset input. TMDS encoding, DDR edge timing, and device global reset behavior are outside its scope. See the [Gowin IPUG938 manual](https://www.gowinsemi.com/upload/database_doc/2720/document/69cab0e35c660.pdf) and [stage 95](progress/stage-95.md).
 

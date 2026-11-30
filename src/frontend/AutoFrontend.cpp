@@ -197,7 +197,8 @@ public:
     std::vector<Diagnostic> diags;
 };
 
-InstanceInfo makeInfo(const ir::Design& d, ir::InstanceId id) {
+InstanceInfo makeInfo(const ir::Design& d, ir::InstanceId id, const FrontendInput& input) {
+    input.checkpoint();
     const auto& n = d.instance(id);
     InstanceInfo info;
     info.name = n.name;
@@ -212,13 +213,14 @@ InstanceInfo makeInfo(const ir::Design& d, ir::InstanceId id) {
         info.location = d.body(n.body).loc;
     }
     for (auto c : n.children)
-        info.children.push_back(makeInfo(d, c));
+        info.children.push_back(makeInfo(d, c, input));
     return info;
 }
 
 /// New design with only the bodies reachable from `tops` (wrapper and stale
 /// rounds dropped), and the instance trees of the tops.
-std::shared_ptr<ir::Design> compact(const ir::Design& d, const std::vector<ir::ModuleId>& tops) {
+std::shared_ptr<ir::Design> compact(const ir::Design& d, const std::vector<ir::ModuleId>& tops,
+                                    const FrontendInput& input) {
     auto out = std::make_shared<ir::Design>();
     std::map<std::size_t, ir::ModuleId> remap;
     std::vector<std::size_t> work;
@@ -232,6 +234,7 @@ std::shared_ptr<ir::Design> compact(const ir::Design& d, const std::vector<ir::M
         visit(t);
     std::vector<std::size_t> order;
     while (!work.empty()) {
+        input.checkpoint();
         const std::size_t b = work.back();
         work.pop_back();
         order.push_back(b);
@@ -253,13 +256,14 @@ std::shared_ptr<ir::Design> compact(const ir::Design& d, const std::vector<ir::M
             out->unsupported.push_back(u);
     for (auto t : tops)
         if (t.valid())
-            out->addTop(remap.at(t.index()));
+            out->addTop(remap.at(t.index()), input.cancellation);
     return out;
 }
 
 class MixedLinker {
 public:
     MixedLinker(const FrontendInput& input, DiagnosticSink& sink) : input_(input), sink_(sink) {}
+    ~MixedLinker() { cleanup(); }
 
     Result<FrontendOutput> run() {
         FrontendOutput output;
@@ -271,6 +275,7 @@ public:
         std::vector<std::filesystem::path> vhdlPaths;
         std::vector<std::string> vhdlLibs;
         for (std::size_t i = 0; i < input_.sourceFiles.size(); ++i) {
+            input_.checkpoint();
             const auto& f = input_.sourceFiles[i];
             if (isVhdlFile(f)) {
                 vhdlPaths.push_back(f);
@@ -314,7 +319,7 @@ public:
             }
         }
         RoundSink parseSink;
-        auto ok = vhdl::loadSources(vhdlPaths, vhdlLibs, parseSink, files_);
+        auto ok = vhdl::loadSources(vhdlPaths, vhdlLibs, parseSink, files_, input_.cancellation);
         if (!ok.ok())
             return ok.error();
         for (auto& d : parseSink.diags)
@@ -328,6 +333,7 @@ public:
         {
             RoundSink scratch;
             vhdl::ElabOptions o;
+            o.cancellation = input_.cancellation;
             vhdl::Elaborator e(files_, scratch, o);
             vhdlDefs = e.definitions();
             for (const auto& d : vhdlDefs)
@@ -339,7 +345,6 @@ public:
         tmpDir_ = createUniqueTempDir("opencdc_mixed_");
         std::error_code ec;
         if (tmpDir_.empty()) {
-            cleanup();
             return Diagnostic{"FE-MIXED-TEMP", Severity::Error,
                               "cannot create a temporary directory for the mixed-language wrapper", {}, {}};
         }
@@ -358,6 +363,7 @@ public:
         std::shared_ptr<const ir::Design> lastDesign; ///< last converged round, also with errors
         bool converged = false;
         for (int round = 0; round < kMaxRounds && !converged; ++round) {
+            input_.checkpoint();
             const std::string wrapperUsed = wrapperText();
             writeWrapper(wrapperPath);
             vin.sourceFiles = userVerilog;
@@ -388,7 +394,6 @@ public:
             }
             auto vout = detail::elaborateVerilog(vin, rs, &mo);
             if (!vout.ok()) {
-                cleanup();
                 return vout.error();
             }
             for (auto& [m, ps] : params)
@@ -440,6 +445,7 @@ public:
 
             // VHDL elaborator adding to the same design
             vhdl::ElabOptions o;
+            o.cancellation = input_.cancellation;
             o.top = verilogTop ? std::string() : input_.top;
             o.generics = verilogTop ? std::vector<std::pair<std::string, std::string>>{} : input_.topParameters;
             o.design = design;
@@ -534,7 +540,7 @@ public:
                 const bool errors =
                     std::ranges::any_of(lastDiags, [](const Diagnostic& d) { return d.isError(); });
                 if (!errors) {
-                    finalDesign = compact(*design, tops);
+                    finalDesign = compact(*design, tops, input_);
                     for (auto& b : finalDesign->bodies)
                         b.vendorModel = models_.contains(b.name);
                 }
@@ -690,7 +696,6 @@ public:
                                   c.loc, {}});
                 }
         }
-        cleanup();
 
         // summary
         auto& sum = output.summary;
@@ -703,7 +708,7 @@ public:
         if (const ir::Design* shown = finalDesign ? finalDesign.get() : lastDesign.get()) {
             for (auto t : shown->tops)
                 if (shown->instance(t).name != kWrapper)
-                    sum.topInstances.push_back(makeInfo(*shown, t));
+                    sum.topInstances.push_back(makeInfo(*shown, t, input_));
             sum.instanceCount = shown->instances.size();
         }
         output.design = finalDesign;
@@ -879,6 +884,7 @@ private:
 class AutoFrontend final : public IFrontend {
 public:
     Result<FrontendOutput> elaborate(const FrontendInput& original, DiagnosticSink& sink) override {
+        original.checkpoint();
         if (original.deepestRootTop && original.top.empty()) {
             // no top: every root is elaborated once, then only the deepest one
             FrontendInput all = original;
@@ -889,6 +895,7 @@ public:
                 const auto& tops = r.value().summary.topInstances;
                 std::function<std::pair<std::size_t, std::size_t>(const InstanceInfo&)> measure =
                     [&](const InstanceInfo& i) -> std::pair<std::size_t, std::size_t> {
+                    original.checkpoint();
                     std::size_t depth = 0, count = 1;
                     for (const auto& c : i.children) {
                         const auto [d, n] = measure(c);
@@ -938,6 +945,7 @@ public:
             static const std::regex gowinType(R"((^|\n)type=(fifo|dvi_tx)\r?(\n|$))");
             static const std::regex protectedSource(R"((^|\n)[ \t]*`pragma protect begin_protected)");
             for (auto& file : input.sourceFiles) {
+                input.checkpoint();
                 if (file.extension() != ".v")
                     continue;
                 auto ipc = file;
@@ -951,11 +959,10 @@ public:
                     continue;
                 const bool fifo = type[2] == "fifo";
                 const auto stem = toUtf8(file.stem());
-                auto model = fifo ? modelFromGowinFifoText(config->utf8)
+                auto model = fifo ? modelFromGowinFifo(config->utf8, stem, source->utf8)
                                   : modelFromGowinDviTx(config->utf8, stem, source->utf8);
-                if (!model || (fifo && model.value().module != stem)) {
-                    auto d = model ? Diagnostic{"FE-GOWIN-IP", Severity::Error, "Gowin FIFO module does not match its source filename", {}, {}}
-                                   : std::move(model).error();
+                if (!model) {
+                    auto d = std::move(model).error();
                     d.location.file = toUtf8(ipc);
                     sink.report(std::move(d));
                     continue;

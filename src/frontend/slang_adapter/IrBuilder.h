@@ -3,6 +3,7 @@
 // OpenCDC Design IR. Not part of any public interface.
 
 #include "core/Diagnostic.h"
+#include "core/Progress.h"
 #include "core/SourceLocation.h"
 #include "ir/BodyEditor.h"
 #include "ir/Design.h"
@@ -276,7 +277,7 @@ private:
 /// Drives the conversion of the whole design.
 class IrBuilder {
 public:
-    IrBuilder(const slang::SourceManager& sm, DiagnosticSink& sink);
+    IrBuilder(const slang::SourceManager& sm, DiagnosticSink& sink, const CancellationToken* cancellation = nullptr);
     /// Definitions provided by another language (mixed designs): instances of
     /// them are kept as unresolved children with their parameters and ports.
     void setForeignDefinitions(std::set<std::string> names, bool mixed) {
@@ -297,12 +298,17 @@ public:
     }
     [[nodiscard]] SourceLocation loc(slang::SourceLocation l) const;
     void report(Diagnostic d) { sink_.report(std::move(d)); }
+    void checkpoint() const {
+        if (cancellation_)
+            cancellation_->checkpoint();
+    }
     DiagnosticSink& sink() { return sink_; }
     ir::Design& design() { return *design_; }
 
 private:
     const slang::SourceManager& sm_;
     DiagnosticSink& sink_;
+    const CancellationToken* cancellation_;
     std::shared_ptr<ir::Design> design_;
     std::unordered_map<const sast::InstanceBodySymbol*, ir::ModuleId> built_;
     std::vector<std::unordered_map<const sast::Symbol*, ir::NetId>> netMaps_;

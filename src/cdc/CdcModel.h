@@ -63,6 +63,10 @@ enum class CrossingClass : std::uint8_t { SingleBitControl, SingleBitData, Multi
 [[nodiscard]] std::string_view toString(AnalysisStatus v) noexcept;
 [[nodiscard]] std::string_view toString(CrossingClass v) noexcept;
 
+/// Condition text of the top-level output fanout check (judged by CDC-002).
+inline constexpr std::string_view kConditionNoEarlyOutput =
+    "no stage before the minimum synchronizer depth drives a top-level output";
+
 /// Condition text of the first-stage logic check (judged by CDC-004).
 inline constexpr std::string_view kConditionNoGlitchLogic =
     "the crossing enters the first stage without glitch-prone combinational logic";
@@ -91,11 +95,12 @@ struct RuleHit {
 /// Synchronized signals of different synchronizers that meet again in the
 /// destination domain (CDC-005).
 struct Reconvergence {
-    std::string at;                 ///< register where the synchronized signals meet
+    std::string at;                 ///< register or top-level output where the synchronized signals meet
     SourceLocation loc;
     std::uint32_t depth = 0;        ///< register levels after the synchronizer outputs (0 = first reader)
     std::vector<std::size_t> paths; ///< other paths (ids) whose synchronized signals meet there (at most 16 listed)
     std::size_t partners = 0;       ///< number of such paths (may exceed the listed ones)
+    bool topLevelOutput = false;
 };
 
 /// One clock domain crossing: a source node feeding (some bits of) one pin
@@ -155,7 +160,11 @@ struct CdcPath {
     std::size_t structure = static_cast<std::size_t>(-1); ///< index into CdcResult::structures, if any
 
     std::vector<RuleHit> hits;
-    AnalysisStatus status = AnalysisStatus::Safe; ///< from the hits that are not waived
+    [[nodiscard]] bool toggleEventsNeedReview() const noexcept {
+        return syncType == SyncType::Toggle && !unverified.empty();
+    }
+
+    AnalysisStatus status = AnalysisStatus::Safe; ///< from unresolved conditions and hits that are not waived
     bool waived = false;           ///< every hit of this path is waived
     std::string fingerprint;       ///< stable id: hash of source, destination and pin names
 };
