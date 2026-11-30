@@ -679,6 +679,15 @@ public:
                 list += (list.empty() ? "" : ", ") + m;
             sink_.report({"FE-PRIMITIVES", Severity::Info,
                           "built-in models used for vendor primitives: " + list, {}, {}});
+            if (input_.gowinPrimitives) {
+                std::string ddrCells;
+                for (const auto* name : {"DDRDLL", "DQS", "IDES8_MEM", "IODELAY", "OSER8_MEM"})
+                    if (models_.contains(name))
+                        ddrCells += (ddrCells.empty() ? "" : ", ") + std::string(name);
+                if (!ddrCells.empty())
+                    sink_.report({"FE-GOWIN-DDR-TIMING", Severity::Warning,
+                                  "Gowin DDR models leave calibration and PHY timing unverified: " + ddrCells, {}, {}});
+            }
         }
         // Every instance left without a body is reported (never silently a black box)
         if (finalDesign) {

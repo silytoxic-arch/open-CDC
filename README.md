@@ -331,6 +331,8 @@ Reported: missing files (`PRJ-GPRJ-MISSING`), disabled files, physical constrain
 
 Gowin `get_pins` also resolves an exact original hierarchy path when the post-layout netlist stores that path as one escaped instance. Direct matches take precedence, and multiple flattened matches leave the target unresolved. See the [Cam2DVI clock pin verification](docs/progress/stage-gowin-flat-netlist-clock-pins.md).
 
+For Cam2DVI, import `cam2dvi.gprj` with `opencdc import` and select the public `Video_Frame_Buffer_Top.vo` and `DDR3MI_400M.vo` in the imported project's sources. The board analysis uses the original `TMDS_60HZ.sdc` and reports the PHY timing and calibration gap for Strict CDC. See the [whole-board verification](docs/progress/stage-gowin-cam2dvi-ddr3-netlists.md).
+
 Verified with NESTang on the Tang Nano 20K (GW2AR-18C: rPLL, CLKDIV, OSER10 HDMI output; 122 instances, 638 registers, all clocks resolved). An `input reg` port that its module assigns (NESTang's autofire) is read as an output (`FE-NET-PROCEDURAL-ASSIGN`).
 
 #### FuseSoC cores

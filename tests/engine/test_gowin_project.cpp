@@ -696,6 +696,65 @@ set_input_delay -clock clk_x1 0 [get_ports d]
     CHECK(result->cdc->paths.empty());
 }
 
+TEST_CASE("Gowin DDR uses the external pad strobe for receive and a separate launch clock", "[engine][gowin][ddr]") {
+    test::TempDir dir;
+    const std::string source = R"(
+module top(input tx_clk, dma_clk, rst, oe, tx_data, dq, inout strobe, strobe_n,
+           output q0, q1, tx_q, tx_z);
+wire pad_rx, rx_clk, tx_launch;
+wire [2:0] waddr, raddr;
+ELVDS_IOBUF pad(.IO(strobe), .IOB(strobe_n), .I(tx_q), .OEN(oe), .O(pad_rx));
+DQS #(.DQS_MODE("X4")) phy(.DQSIN(pad_rx), .FCLK(tx_clk), .PCLK(dma_clk), .RESET(rst),
+    .DQSR90(rx_clk), .DQSW270(tx_launch), .WPOINT(waddr), .RPOINT(raddr));
+IDES8_MEM receive(.D(dq), .ICLK(rx_clk), .FCLK(tx_clk), .PCLK(dma_clk), .RESET(rst),
+    .WADDR(waddr), .RADDR(raddr), .CALIB(1'b0), .Q0(q0), .Q1(q1));
+OSER8_MEM #(.TCLK_SOURCE("DQSW270")) send(.D0(tx_data), .D1(tx_data), .D2(1'b0), .D3(1'b0),
+    .D4(1'b0), .D5(1'b0), .D6(1'b0), .D7(1'b0), .TX0(oe), .TX1(1'b0), .TX2(1'b0), .TX3(1'b0),
+    .PCLK(dma_clk), .FCLK(tx_clk), .TCLK(tx_launch), .RESET(rst), .Q0(tx_q), .Q1(tx_z));
+endmodule
+)";
+    ProjectConfig cfg;
+    cfg.options.gowinPrimitives = true;
+    cfg.top = "top";
+    cfg.sources = {dir.write("top.vo", source)};
+    cfg.constraints = {dir.write("ports.sdc", R"(
+create_clock -name mem_tx -period 2.5 [get_ports tx_clk]
+create_clock -name mem_read -period 2.5 [get_ports strobe]
+create_generated_clock -name dma -source [get_ports tx_clk] -divide_by 4 [get_ports dma_clk]
+set_clock_groups -asynchronous -group mem_read -group {mem_tx dma}
+set_input_delay -clock mem_read 0 [get_ports dq]
+set_input_delay -clock dma 0 [get_ports {tx_data oe}]
+)")};
+    const auto result = run(cfg);
+    REQUIRE_FALSE(result->hasErrors());
+    CHECK(count(*result, "FE-GOWIN-DDR-TIMING") == 1);
+    CHECK(count(*result, "FE-PRIMITIVE-PORT") == 0);
+    REQUIRE(result->clocks);
+    const auto& clocks = result->clocks->clocks;
+    const auto read = std::ranges::find(clocks, "top.phy.DQSR90", &clock::Clock::name);
+    const auto launch = std::ranges::find(clocks, "top.phy.DQSW270", &clock::Clock::name);
+    REQUIRE(read != clocks.end());
+    REQUIRE(launch != clocks.end());
+    REQUIRE(read->master.valid());
+    REQUIRE(launch->master.valid());
+    CHECK(clocks[read->master.index()].name == "mem_read");
+    CHECK(clocks[launch->master.index()].name == "mem_tx");
+    CHECK(read->posedgeRegisters > 0);
+    CHECK(read->negedgeRegisters > 0);
+    CHECK(launch->posedgeRegisters > 0);
+    CHECK(launch->negedgeRegisters > 0);
+    REQUIRE(result->cdc);
+    CHECK(std::ranges::any_of(result->cdc->paths, [](const auto& path) {
+        return path.srcName.starts_with("top.receive.") && path.srcClockName.starts_with("top.phy.DQSR90") &&
+               path.dstClockName == "dma" && path.pin == cdc::Pin::Data;
+    }));
+
+    dir.write("top.vo", replaceExpected(source, "DQS_MODE(\"X4\")", "DQS_MODE(\"X2_DDR3\")"));
+    const auto unsupported = run(cfg);
+    CHECK(unsupported->hasErrors());
+    CHECK_FALSE(unsupported->cdc);
+}
+
 TEST_CASE("Gowin DVI TX IPC preserves the connected clocks and rejects a modified wrapper", "[engine][gowin][dvi]") {
     test::TempDir dir;
     const std::string ipc = "[General]\nipc_version=4\nfile=dvi_tx\nmodule=display_tx\ntarget_device=gw2ar18c-000\n"

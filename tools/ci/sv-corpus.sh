@@ -153,10 +153,9 @@ printf '`define BUILD_DATE "261109"' > Atari800_MiSTer/build_id.v
 fetch_sparse TangNano-20K-example https://github.com/sipeed/TangNano-20K-example e23949a0a77381b94960cbc4e97a7c5e5ba8d222 nestang rgb_lcd/lcd_800_400/cross_bar hdmi
 # PicoTiny CPU and HDMI terminal, fetched only for analysis (not redistributed).
 fetch_sparse TangNano-9K-example https://github.com/sipeed/TangNano-9K-example c3b795799f23de91982be52db4273a8eea100cdb picotiny
-# OV5640 RGB camera, SD-card audio, and the Cam2DVI FIFO, DVI TX and frame buffer.
+# OV5640 RGB camera, SD-card audio, and the gate-level Cam2DVI project.
 fetch_sparse TangMega-138KPro-example https://github.com/sipeed/TangMega-138KPro-example d3cebf1703f1bcd06dca8a53bf2b660c86a5ec16 \
-    dvp_rgb/ov5640_480_272 audio/audio_music cam2hdmi_alt/cam2dvi/src/fifo_top cam2hdmi_alt/cam2dvi/src/dvi_tx \
-    cam2hdmi_alt/cam2dvi/src/video_frame_buffer
+    dvp_rgb/ov5640_480_272 audio/audio_music cam2hdmi_alt/cam2dvi
 # f32c/f32c (BSD-2-Clause): the f32c SoC on the ULX3S (ECP5) from its Lattice Diamond project (.ldf), VHDL: a CPU
 # whose clocked processes AND several enables with the edge, a true dual-port RAM in a shared variable, a ROM read from
 # an SREC file, two EHXPLLL; the preference file (.lpf) blocks the paths between the CPU and the pixel clock; rtl/ only
@@ -685,6 +684,8 @@ done
 check cam2dvi_tx-async.ocdc.json "Clocks  : 2 \(7/7 registers resolved\).*FE-GOWIN-IP-MODEL.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 6 crossing path\(s\), 0 synchronized, 6 unsynchronized"
 check cam2dvi_tx-derived.ocdc.json "Clocks  : 2 \(7/7 registers resolved\).*FE-GOWIN-IP-MODEL.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 0 crossing path\(s\)"
 bash "$SCRIPT_DIR/gowin-frame-buffer-netlist.sh" "$BIN" "$WORK/gowin-frame-buffer-netlist" \
+    "$WORK/TangMega-138KPro-example" || fail=1
+bash "$SCRIPT_DIR/gowin-cam2dvi-netlists.sh" "$BIN" "$WORK/gowin-cam2dvi-netlists" \
     "$WORK/TangMega-138KPro-example" || fail=1
 check TangNano-9K-example/picotiny/project/picotiny.gprj "RTL     : 45 module bodies, 330 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 3 \(330/330 registers resolved\).*built-in models used for vendor primitives: CLKDIV, ELVDS_OBUF, OSER10, SP, rPLL.*Summary : 0 error\(s\), 1 warning\(s\).*CDC     : 2 crossing path\(s\), 0 synchronized, 2 unsynchronized.*2 path\(s\) at potential risk"
 # Original Gowin RGB LCD project: no timing file, PLL parameters supply 33 MHz.

@@ -52,6 +52,8 @@
 
 Cam2DVI DDR3 分频器验证原板 SDC 可绑定公开网表中的转义实例。单测覆盖直接命中优先和歧义拒绝。详见 [时钟引脚验证](progress/stage-gowin-flat-netlist-clock-pins.md)。
 
+Cam2DVI 两份原始公开网表与原板 SDC 的整板用例验证四路读 DQS、写时钟来源和严格验收阻断。详见 [整板验证](progress/stage-gowin-cam2dvi-ddr3-netlists.md)。
+
 ## 0.94.0 开发交付验收记录
 
 范围：接手开发计划 P0–P3，以及语料回归暴露的多驱动漏报修复。下表区分本机实测和远端检查；合并以 [PR #1 全部检查通过](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 为门禁，不能用单一平台结果替代。包作为验证/交付产物，不代表已发布 GitHub Release。

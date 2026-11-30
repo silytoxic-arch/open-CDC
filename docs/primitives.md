@@ -149,8 +149,11 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 | `PLL` | GW5 static internal-feedback PLL, seven outputs; MDIV/ODIV0 fractional settings. In Gowin mode this replaces the unrelated Microchip `PLL` model. Dynamic division/external feedback/special mux modes remain independent clock sources; feedback-output timing is not modelled. |
 | `SP` | Single-port 16 kbit RAM, configurable 1/2/4/8/16/32-bit data, memory and output on `CLK`; optional output pipeline on `OCE`, synchronous/asynchronous output reset. Initial contents are not modelled (reported as ignored parameters). See [Gowin UG285](https://cdn.gowinsemi.com.cn/UG285E.pdf). |
 | `SDPB` | Semi dual-port 16 kbit RAM with separate 1/2/4/8/16/32-bit port widths, block select and wide-port byte enables. The read port supports bypass and `OCE` pipeline modes and synchronous or asynchronous output reset. Initialization parameters receive the standard ignored-parameter diagnostic. |
+| `SDPX9B` | Semi dual-port 18 kbit RAM with independent 9/18/36-bit ports, block select, and parity bits within each nine-bit group. Wide-port byte enables, read bypass and `OCE` pipeline modes, and synchronous or asynchronous read reset follow the public netlist interface. |
 | `DFFCE`, `DFFPE`, `DFFRE`, `DFFSE` | Positive-edge D flip-flops with clock enable. Clear and preset are asynchronous. Reset and set are synchronous. |
 | `LUT1`, `LUT2`, `LUT3`, `LUT4`, `INV`, `VCC` | CFU lookup tables with the Gowin `F` output, inverter and constant-high net. |
+| `MUX2_LUT5`, `MUX2_LUT6` | Two-input muxes with select `S0`. |
+| `TBUF`, `IOBUF`, `ELVDS_IOBUF` | Tri-state drivers. High `OEN` releases the external pad. The Gowin bidirectional buffer models identify reads of the external pin through nested modules. Differential input tracking uses the positive pin. |
 | `ALU` | One arithmetic digit with separate carry and sum outputs and `ALU_MODE` 0–9. |
 | `GSR` | A connected `GSRI` receives the ignored-port diagnostic and blocks Strict CDC. |
 | `CLKDIV` | `CLKOUT` derived from `HCLKIN`, divided by `DIV_MODE` (`"2"`, `"3.5"`, `"4"`, `"5"`, `"8"`) |
@@ -160,10 +163,17 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 | `IDES4`, `IDES8`, `IDES10` | Deserializers: shifted in on `FCLK`, the word is registered on `PCLK` |
 | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF` | Differential buffers (wires) |
 | `OSC` | Internal oscillator: a clock of its own, 250 MHz / `FREQ_DIV` (240 MHz on GW1N-1/GW1NZ-1) |
+| `DQS` | DDR memory X4 clock model. Receive strobe `DQSR90` derives from `DQSIN`. Launch strobes derive from `FCLK`. Calibration status and pointer outputs have no inferred clock domain. |
+| `DDRDLL` | Calibration step and lock outputs have no inferred clock domain. |
+| `IODELAY` | Static delay passes the data dependency and leaves the status domain unknown. Dynamic or adaptive modes report unsupported configuration. |
+| `IDES8_MEM` | Structural receive model with captures on both `ICLK` edges, the address dependencies `WADDR` and `RADDR`, and parallel output on `PCLK`. |
+| `OSER8_MEM` | Structural launch model with parallel capture on `PCLK`, serial dependencies on both `TCLK` edges, and the separate pad-enable output on its selected `TCLK` edge. |
 
 The library uses the Xilinx variants of `IDDR` and `ODDR`.
 
 Select the public post-layout `.vo` as a Verilog source in the project to analyze the Cam2DVI frame buffer. The validation checks both storage crossing directions and records the remaining global reset and protocol checks. See [Gowin CFU UG288](https://cdn.gowinsemi.com.cn/UG288E.pdf), [B-SRAM UG285](https://cdn.gowinsemi.com.cn/UG285E.pdf) and the [frame buffer stage report](progress/stage-gowin-frame-buffer-netlist.md).
+
+The Cam2DVI DDR3 PHY models preserve the connected strobe roots, register capture edges and address dependencies for CDC analysis. Delay calibration, exact phase and serial bit alignment require hardware timing evidence. The `FE-GOWIN-DDR-TIMING` warning blocks Strict CDC when these built-in PHY models are used. See the [Arora V GPIO guide](https://cdn.gowinsemi.com.cn/UG304E.pdf), [Arora V clock guide](https://cdn.gowinsemi.com.cn/UG306E.pdf) and the [whole-board verification](progress/stage-gowin-cam2dvi-ddr3-netlists.md).
 
 ### Gowin FIFO IP
 

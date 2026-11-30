@@ -155,4 +155,8 @@ Cam2DVI 的原始 DVI TX 封装已通过外部时钟配置验证。相同的 5:1
 
 ## Cam2DVI DDR3 分频器时钟目标
 
-原板 SDC 中 `clk_x1` 的目标现可定位到公开网表里的转义分频器实例。独立用例确认 2.5 ns 输入生成 10 ns DMA 时钟。整板分析还需要处理 DDR3 PHY 的剩余原语。详见 [时钟引脚验证](progress/stage-gowin-flat-netlist-clock-pins.md)。
+原板 SDC 中 `clk_x1` 的目标现可定位到公开网表里的转义分频器实例。独立用例确认 2.5 ns 输入生成 10 ns DMA 时钟。该阶段记录了整板分析所需的 DDR3 PHY 原语。详见 [时钟引脚验证](progress/stage-gowin-flat-netlist-clock-pins.md)。
+
+## Cam2DVI DDR3 整板网表
+
+可显式选择帧缓冲和 DDR3 PHY 的公开 `.vo`，保留原板约束直接进行整板 CDC 分析。覆盖寄存器归域、DDR 读写时钟来源和存储依赖。严格验收保留校准、时序、协议和原板约束问题。详见 [整板验证](progress/stage-gowin-cam2dvi-ddr3-netlists.md)。
