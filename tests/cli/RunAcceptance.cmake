@@ -99,6 +99,58 @@ if(NOT diagnostics MATCHES "CON-UNKNOWN-OPTION")
 endif()
 expect_blocked(quiet_option 5 ignored-constraint-options)
 
+set(qualified_rtl [=[
+module top(input clk_a, clk_b, input [7:0] data_in, input valid_in, output reg [7:0] result);
+    reg [7:0] source_data;
+    reg source_valid, valid_meta, valid_sync;
+    always @(posedge clk_a) begin
+        source_data <= data_in;
+        source_valid <= valid_in;
+    end
+    always @(posedge clk_b) begin
+        valid_meta <= source_valid;
+        valid_sync <= valid_meta;
+        if (valid_sync)
+            result <= source_data;
+    end
+endmodule
+]=])
+file(WRITE "${WORK}/qualified.v" "${qualified_rtl}")
+file(WRITE "${WORK}/protocol.sdc" [=[
+create_clock -name clk_a -period 10 [get_ports clk_a]
+create_clock -name clk_b -period 13 [get_ports clk_b]
+set_clock_groups -asynchronous -group clk_a -group clk_b
+set_input_delay -clock clk_a 0 [get_ports {data_in[*] valid_in}]
+]=])
+set(protocol_project [=[
+{"format":"opencdc-project","version":1,"name":"protocol","top":"top",
+ "sources":["qualified.v"],"constraints":["protocol.sdc"]}
+]=])
+file(WRITE "${WORK}/qualified.ocdc.json" "${protocol_project}")
+run_case(qualified 0)
+string(JSON paths GET "${result}" cdc paths)
+if(NOT paths MATCHES "protocol-unverified" OR NOT paths MATCHES "source data must be stable")
+    message(FATAL_ERROR "qualified-data fixture did not exercise the unverified protocol")
+endif()
+expect_blocked(qualified 5 unverified-protocol-paths)
+string(JSON blocker_count LENGTH "${result}" acceptance blockers)
+string(JSON path_count GET "${result}" acceptance blockers 0 count)
+if(NOT blocker_count EQUAL 1 OR NOT path_count EQUAL 1)
+    message(FATAL_ERROR "only one qualified-data path should block acceptance")
+endif()
+
+string(REPLACE "if (valid_sync)\n            result <= source_data;" "result <= {8{valid_sync}};"
+    verified_rtl "${qualified_rtl}")
+string(REPLACE "qualified.v" "verified.v" verified_project "${protocol_project}")
+file(WRITE "${WORK}/verified.v" "${verified_rtl}")
+file(WRITE "${WORK}/verified.ocdc.json" "${verified_project}")
+run_case(verified 0 --require-clean)
+string(JSON passed GET "${result}" acceptance passed)
+string(JSON paths GET "${result}" cdc paths)
+if(NOT passed OR NOT paths MATCHES "necessary-conditions-verified")
+    message(FATAL_ERROR "the two-flop path should pass strict acceptance")
+endif()
+
 file(WRITE "${WORK}/crossing.v" [=[
 module top(input a, b, input [7:0] d, output reg [7:0] q);
     reg [7:0] tx;

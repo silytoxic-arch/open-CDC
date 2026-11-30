@@ -48,6 +48,11 @@ AcceptanceResult evaluateAcceptance(const AnalysisResult& result) {
         add("excluded-destinations", stats.excludedUnclockedDestinations, "Connections skipped at unclocked destinations");
         add("unknown-clock-crossings", stats.unknownRelation, "Crossings with unknown clock relations");
         add("combinational-loops", stats.combLoops, "Combinational loops cut during analysis");
+        const auto unverifiedProtocols = std::ranges::count_if(result.cdc->paths, [](const cdc::CdcPath& path) {
+            return path.syncStatus == cdc::SyncStatus::ProtocolUnverified || !path.unverified.empty();
+        });
+        add("unverified-protocol-paths", static_cast<std::size_t>(unverifiedProtocols),
+            "Paths with unverified protocol conditions");
         add("paths-need-review", result.pathsWithStatus(cdc::AnalysisStatus::NeedsReview), "Paths needing review");
         add("paths-at-risk", result.pathsWithStatus(cdc::AnalysisStatus::PotentialRisk), "Paths at potential risk");
         add("violating-paths", result.pathsWithStatus(cdc::AnalysisStatus::Violation), "Paths with unwaived violations");
