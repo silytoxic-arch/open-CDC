@@ -205,14 +205,14 @@ TEST_CASE("Gowin netlist selection replaces enabled siblings in source order", "
     const auto aNetlist = dir.write("hdl designs/a.vo", "module a; endmodule\n");
     const auto bNetlist = dir.write("hdl designs/b.VO", "module b; endmodule\n");
     const auto unrelated = dir.write("other/a.v", "module alias_a; endmodule\n");
-    const auto vhdl = dir.write("aux.vhd", "package aux is end package;\n");
+    const auto vhdl = dir.write("library_pkg.vhd", "package library_pkg is end package;\n");
     const auto constraints = dir.write("original.sdc", "");
     const auto project = dir.write("p.gprj", gprj(
         "<File path=\"top.v\" type=\"file.verilog\" enable=\"1\"/>\n"
         "<File path=\"hdl designs/a.v\" type=\"file.verilog\" enable=\"1\"/>\n"
         "<File path=\"hdl designs/b.sv\" type=\"file.verilog\" enable=\"1\"/>\n"
         "<File path=\"other/a.v\" type=\"file.verilog\" enable=\"1\"/>\n"
-        "<File path=\"aux.vhd\" type=\"file.vhdl\" library=\"aux_lib\" enable=\"1\"/>\n"
+        "<File path=\"library_pkg.vhd\" type=\"file.vhdl\" library=\"aux_lib\" enable=\"1\"/>\n"
         "<File path=\"original.sdc\" type=\"file.sdc\" enable=\"1\"/>\n"));
     dir.write("impl/p_process_config.json", R"({"TopModule":"top","IncludePath":["hdl designs"]})");
 
