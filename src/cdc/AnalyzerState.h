@@ -25,7 +25,8 @@ using StageRef = std::pair<std::size_t, std::uint32_t>; ///< (global register, b
 struct Chain {
     std::vector<StageRef> stages;
     std::vector<std::uint32_t> fanoutIssueStages; ///< stage indexes (0-based) with extra fanout
-    std::size_t extraFanoutFirst = 0;             ///< other readers of the first stage
+    std::size_t extraFanoutFirst = 0;             ///< other register readers of the first stage
+    std::optional<graph::BitRef> earlyOutput;     ///< top-level output before the configured minimum stage
 };
 
 /// Output (stage >= 2) of a recognized flop-chain synchronizer.

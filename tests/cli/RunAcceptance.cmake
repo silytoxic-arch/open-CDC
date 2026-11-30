@@ -168,6 +168,44 @@ if(NOT toggle_paths EQUAL 1 OR NOT toggle_source STREQUAL "toggle_bridge.source_
     message(FATAL_ERROR "expected the toggle crossing at the first destination register with an event-spacing assumption")
 endif()
 
+set(output_tap_fixture "${CMAKE_CURRENT_LIST_DIR}/../reference/output-tap")
+# Keep the reference constraints separate from this script's other projects.
+set(output_tap_work "${WORK}/output-tap")
+file(MAKE_DIRECTORY "${output_tap_work}")
+file(COPY "${output_tap_fixture}/tap.v" "${output_tap_fixture}/clocks.sdc"
+          "${output_tap_fixture}/early_tap.ocdc.json" "${output_tap_fixture}/clean_chain.ocdc.json"
+     DESTINATION "${output_tap_work}")
+run_case(output-tap/early_tap 0)
+expect_blocked(output-tap/early_tap 5 violating-paths)
+string(JSON tapped_path GET "${result}" cdc paths 0)
+string(JSON tapped_source GET "${tapped_path}" sourceRegister)
+string(JSON tapped_destination GET "${tapped_path}" destinationRegister)
+string(JSON tapped_status GET "${tapped_path}" synchronizerStatus)
+if(NOT tapped_source STREQUAL "early_tap.c.tx" OR NOT tapped_destination STREQUAL "early_tap.c.meta" OR
+   NOT tapped_status STREQUAL "structure-recognized" OR NOT tapped_path MATCHES "CDC-002" OR
+   NOT tapped_path MATCHES "top-level output 'early_tap.early'")
+    message(FATAL_ERROR "expected CDC-002 with evidence of the first-stage output tap")
+endif()
+
+run_case(output-tap/clean_chain 0 --require-clean)
+file(WRITE "${output_tap_work}/middle_tap.ocdc.json" [=[
+{"format":"opencdc-project","version":1,"name":"middle_tap","top":"clean_chain",
+ "sources":["tap.v"],"constraints":["clocks.sdc"],"options":{"minSyncStages":3}}
+]=])
+expect_blocked(output-tap/middle_tap 5 violating-paths)
+string(JSON tapped_path GET "${result}" cdc paths 0)
+string(JSON stage_count GET "${tapped_path}" synchronizerStages)
+if(NOT stage_count EQUAL 3 OR NOT tapped_path MATCHES "CDC-002" OR
+   NOT tapped_path MATCHES "top-level output 'clean_chain.stable'")
+    message(FATAL_ERROR "expected a second-stage output tap in a three-stage synchronizer")
+endif()
+
+file(WRITE "${output_tap_work}/deep_chain.ocdc.json" [=[
+{"format":"opencdc-project","version":1,"name":"deep_chain","top":"deep_chain",
+ "sources":["tap.v"],"constraints":["clocks.sdc"],"options":{"minSyncStages":3}}
+]=])
+run_case(output-tap/deep_chain 0 --require-clean)
+
 file(WRITE "${WORK}/crossing.v" [=[
 module top(input a, b, input [7:0] d, output reg [7:0] q);
     reg [7:0] tx;
