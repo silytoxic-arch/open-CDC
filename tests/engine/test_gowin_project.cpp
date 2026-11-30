@@ -4,6 +4,7 @@
 // port driven by its module).
 
 #include "core/Progress.h"
+#include "engine/Acceptance.h"
 #include "engine/AnalysisSession.h"
 #include "engine/GowinProject.h"
 #include "engine/ProjectConfig.h"
@@ -600,6 +601,120 @@ endmodule
     CHECK(found18);
     REQUIRE(result->cdc);
     CHECK(result->cdc->stats.paths == 0); // outputs from the same PLL are related
+}
+
+TEST_CASE("Arora V PLL static bypasses and cascades retain the reference clock", "[engine][gowin][primitives]") {
+    test::TempDir dir;
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.options.gowinPrimitives = true;
+    const std::string rtl = R"(
+module top(input ref_clk, aux_clk, input d, output reg s, a, b, c, e, f);
+wire pre, post, cascade, post6, pre4;
+PLL #(.FCLKIN("50"), .MDIV_SEL(16), .ODIV0_SEL(5), .ODIV0_FRAC_SEL(4),
+      .CLK0_IN_SEL(1), .CLKOUT1_EN("TRUE"), .CLK1_OUT_SEL(1), .DYN_ODIV1_SEL("TRUE"),
+      .CLKOUT4_EN("TRUE"), .CLK4_IN_SEL(2'b01), .ODIV4_SEL(4),
+      .CLKOUT6_EN("TRUE"), .CLK6_OUT_SEL(1), .ODIV6_SEL(8)) pll (
+      .CLKIN(ref_clk), .CLKOUT0(pre), .CLKOUT1(post),
+      .CLKOUT4(cascade), .CLKOUT6(post6));
+PLL #(.FCLKIN("50"), .CLKOUT4_EN("TRUE"), .CLK4_IN_SEL(2'b10), .ODIV4_SEL(6),
+      .CLKFB_SEL("EXTERNAL")) ref_only (.CLKIN(ref_clk), .CLKOUT4(pre4));
+always @(posedge ref_clk) s <= d;
+always @(posedge pre) a <= s;
+always @(negedge post) b <= s;
+always @(posedge cascade) c <= s;
+always @(posedge post6) e <= s;
+always @(posedge pre4) f <= s;
+endmodule
+)";
+    const std::string constraints = "create_clock -name ref_clk -period 20 [get_ports ref_clk]\n"
+                                    "set_input_delay -clock ref_clk 1 [get_ports d]\n";
+    cfg.sources = {dir.write("top.v", rtl)};
+    cfg.constraints = {dir.write("clocks.sdc", constraints)};
+    const auto result = run(cfg);
+    REQUIRE_FALSE(result->hasErrors());
+    REQUIRE(result->clocks);
+    REQUIRE(result->cdc);
+    CHECK(count(*result, "CLK-VENDOR-UNVERIFIED") == 0);
+    const auto root = result->clocks->find("ref_clk");
+    REQUIRE(root);
+    const std::pair<std::string_view, double> expected[] = {
+        {"top.pll.CLKOUT0", 110.0}, {"top.pll.CLKOUT1", 20.0},
+        {"top.pll.CLKOUT4", 40.0}, {"top.pll.CLKOUT6", 20.0},
+        {"top.ref_only.CLKOUT4", 120.0},
+    };
+    for (const auto& [name, period] : expected) {
+        CAPTURE(name);
+        const auto id = result->clocks->find(name);
+        REQUIRE(id);
+        const auto& clk = result->clocks->clocks[id->index()];
+        CHECK(clk.master == *root);
+        CHECK(clk.periodNs == period);
+        CHECK(result->clocks->relation(*root, *id) == clock::ClockRelation::Synchronous);
+    }
+    const auto falling = result->clocks->find("top.pll.CLKOUT1");
+    REQUIRE(falling);
+    CHECK(result->clocks->clocks[falling->index()].negedgeRegisters == 1);
+    CHECK(result->clocks->unresolvedRegisters() == 0);
+    CHECK(result->cdc->stats.paths == 0);
+    CHECK(evaluateAcceptance(*result).passed());
+
+    cfg.sources = {dir.write("top.v", replaceExpected(rtl, "ref_only (.CLKIN(ref_clk)", "ref_only (.CLKIN(aux_clk)"))};
+    cfg.constraints = {dir.write("clocks.sdc", constraints +
+        "create_clock -name aux -period 20 [get_ports aux_clk]\n"
+        "set_clock_groups -asynchronous -group ref_clk -group aux\n")};
+    const auto independent = run(cfg);
+    REQUIRE_FALSE(independent->hasErrors());
+    REQUIRE(independent->cdc);
+    REQUIRE(independent->cdc->paths.size() == 1);
+    const auto& path = independent->cdc->paths.front();
+    CHECK(path.srcName == "top.s");
+    CHECK(path.dstName == "top.f");
+    CHECK(path.srcClockName == "ref_clk");
+    CHECK(path.dstClockName == "top.ref_only.CLKOUT4");
+}
+
+TEST_CASE("Arora V PLL variable or invalid rates remain unverified with or without SDC",
+          "[engine][gowin][primitives]") {
+    test::TempDir dir;
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.options.gowinPrimitives = true;
+    for (const std::string params : {
+             ".DYN_ODIV6_SEL(\"TRUE\")", ".SSC_EN(\"TRUE\")", ".CLKFB_SEL(\"EXTERNAL\")",
+             ".IDIV_SEL(0)", ".MDIV_SEL(128), .MDIV_FRAC_SEL(1)", ".ODIV4_SEL(129)",
+         }) {
+        cfg.sources = {dir.write("top.v", R"(
+module top(input ref_clk, output reg q = 0);
+wire cascade;
+PLL #(.CLKOUT4_EN("TRUE"), .CLK4_IN_SEL(2'b01), )" + params + R"() pll (
+    .CLKIN(ref_clk), .CLKOUT4(cascade));
+always @(posedge cascade) q <= ~q;
+endmodule
+)")};
+        for (const bool constrained : {false, true}) {
+            CAPTURE(params, constrained);
+            cfg.constraints = {dir.write("clocks.sdc",
+                "create_clock -name ref_clk -period 20 [get_ports ref_clk]\n" +
+                std::string(constrained ? "create_clock -name declared -period 40 [get_pins pll/CLKOUT4]\n" : ""))};
+            const auto result = run(cfg);
+            REQUIRE_FALSE(result->hasErrors());
+            REQUIRE(result->clocks);
+            REQUIRE(result->cdc);
+            const auto id = result->clocks->find(constrained ? "declared" : "top.pll.CLKOUT4");
+            REQUIRE(id);
+            const auto& clk = result->clocks->clocks[id->index()];
+            CHECK(clk.kind == (constrained ? clock::ClockKind::Constraint : clock::ClockKind::BlackBox));
+            CHECK(clk.periodNs.has_value() == constrained);
+            CHECK_FALSE(clk.master.valid());
+            CHECK(clk.registers() == 1);
+            CHECK(result->cdc->stats.paths == 0);
+            CHECK(count(*result, "CLK-VENDOR-UNVERIFIED") == 1);
+            const auto acceptance = evaluateAcceptance(*result);
+            REQUIRE(acceptance.blockers.size() == 1);
+            CHECK(acceptance.blockers.front().code == "analysis-warnings");
+        }
+    }
 }
 
 TEST_CASE("Gowin netlist cells preserve enabled data and reset crossings", "[engine][gowin][primitives]") {

@@ -146,7 +146,7 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 
 | Primitive (Gowin projects only) | Model |
 |---|---|
-| `PLL` | GW5 static internal-feedback PLL, seven outputs; MDIV/ODIV0 fractional settings. In Gowin mode this replaces the unrelated Microchip `PLL` model. Dynamic division/external feedback/special mux modes remain independent clock sources; feedback-output timing is not modelled. |
+| `PLL` | Arora V reference-clock model for seven outputs. Supports static internal feedback, fractional MDIV/ODIV0, bypass before or after the output divider, and the ODIV6 to ODIV4 cascade. A used output whose route or rate requires dynamic division, spread spectrum, external feedback, or an invalid selector raises `CLK-VENDOR-UNVERIFIED`. In Gowin mode this selects the Gowin definition of `PLL`. |
 | `SP` | Single-port 16 kbit RAM, configurable 1/2/4/8/16/32-bit data, memory and output on `CLK`; optional output pipeline on `OCE`, synchronous/asynchronous output reset. Initial contents are not modelled (reported as ignored parameters). See [Gowin UG285](https://cdn.gowinsemi.com.cn/UG285E.pdf). |
 | `SDPB` | Semi dual-port 16 kbit RAM with separate 1/2/4/8/16/32-bit port widths, block select and wide-port byte enables. The read port supports bypass and `OCE` pipeline modes and synchronous or asynchronous output reset. Initialization parameters receive the standard ignored-parameter diagnostic. |
 | `SDPX9B` | Semi dual-port 18 kbit RAM with independent 9/18/36-bit ports, block select, and parity bits within each nine-bit group. Wide-port byte enables, read bypass and `OCE` pipeline modes, and synchronous or asynchronous read reset follow the public netlist interface. |

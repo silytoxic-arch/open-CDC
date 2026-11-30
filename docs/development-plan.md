@@ -160,3 +160,7 @@ Cam2DVI 的原始 DVI TX 封装已通过外部时钟配置验证。相同的 5:1
 ## Cam2DVI DDR3 整板网表
 
 可显式选择帧缓冲和 DDR3 PHY 的公开 `.vo`，保留原板约束直接进行整板 CDC 分析。覆盖寄存器归域、DDR 读写时钟来源和存储依赖。严格验收保留校准、时序、协议和原板约束问题。详见 [整板验证](progress/stage-gowin-cam2dvi-ddr3-netlists.md)。
+
+## Arora V PLL 静态时钟路径
+
+候选使用输入时钟追踪分频前旁路、分频后旁路和通道 6 到通道 4 的级联。独立参考时钟之间的跨域仍报告。使用动态或无效频率路径时，严格验收报告未验证的时钟，即使已有显式 SDC 周期。详见 [PLL 路径验证](progress/stage-gowin-pll-static-routes.md)。

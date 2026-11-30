@@ -107,6 +107,22 @@ private:
 
     SourceLocation netLoc(const BitRef& b) const { return view_.bodyOf(b.inst).net(b.net).loc; }
 
+    void reportUnverifiedClock(const Driver& driver) {
+        const auto& bit = driver.bit;
+        const auto& body = view_.bodyOf(bit.inst);
+        if (!body.vendorModel)
+            return;
+        const auto& attrs = body.children[driver.index].attrs;
+        const auto reason = std::ranges::find(attrs, "OPENCDC_CLOCK_UNVERIFIED", &Attribute::name);
+        if (reason == attrs.end() || !unverifiedClocks_.insert(bit).second)
+            return;
+        const auto& node = view_.design().instance(bit.inst);
+        const auto loc = node.parent.valid() ? view_.bodyOf(node.parent).children[node.childIndex].loc : netLoc(bit);
+        std::string message = reason->value;
+        std::erase(message, '"');
+        sink_.report({"CLK-VENDOR-UNVERIFIED", Severity::Warning, view_.name(bit) + ": " + message, loc, {}});
+    }
+
     void createConstraintClocks() {
         for (std::size_t i = 0; i < cons_.clocks.size(); ++i) {
             cancel_.checkpoint();
@@ -124,8 +140,12 @@ private:
             const ClockId id = addClock(std::move(c));
             if (def.generated)
                 generated_.emplace_back(id, i);
-            for (const auto& b : def.sources)
+            for (const auto& b : def.sources) {
                 sourceClocks_[b].push_back(id);
+                const Driver driver = view_.driver(b);
+                if (driver.kind == DriverKind::UnresolvedInstance)
+                    reportUnverifiedClock(driver);
+            }
         }
     }
 
@@ -144,9 +164,11 @@ private:
         return id;
     }
 
-    ClockId blackBoxClock(const BitRef& b) {
+    ClockId blackBoxClock(const Driver& driver) {
+        const auto& b = driver.bit;
         if (auto it = blackBox_.find(b); it != blackBox_.end())
             return it->second;
+        reportUnverifiedClock(driver);
         Clock c;
         c.name = view_.name(b);
         c.kind = ClockKind::BlackBox;
@@ -504,7 +526,7 @@ private:
                     t.status = ClockStatus::Resolved;
                     break;
                 case DriverKind::UnresolvedInstance:
-                    t.sources.emplace_back(blackBoxClock(d.bit), false);
+                    t.sources.emplace_back(blackBoxClock(d), false);
                     t.status = ClockStatus::Resolved;
                     break;
                 case DriverKind::Constant:
@@ -1339,6 +1361,7 @@ private:
     std::vector<InputPeriodMismatch> inputPeriodMismatch_;
     std::unordered_map<BitRef, ClockId, BitRefHash> blackBox_;
     std::unordered_map<std::string, ClockId> sharedBlackBox_; ///< OPENCDC_CLOCK_SHARED key -> clock
+    std::unordered_set<BitRef, BitRefHash> unverifiedClocks_;
     std::unordered_set<BitRef, BitRefHash> knownRoots_;
     std::unordered_map<BitRef, Trace, BitRefHash> memo_;
     std::unordered_set<BitRef, BitRefHash> inProgress_;

@@ -585,80 +585,139 @@ module PLL #(
     parameter CLKOUT6_EN = "FALSE",
     parameter CLK6_IN_SEL = 0,
     parameter CLK6_OUT_SEL = 0,
-    parameter integer ODIV0_FRAC_SEL = 0)
+    parameter integer ODIV0_FRAC_SEL = 0,
+    parameter SSC_EN = "FALSE")
     (input CLKIN, input CLKFB, input RESET, input PLLPWD, input RESET_I, input RESET_O,
-     output LOCK, output CLKFBOUT, output CLKOUT0, output CLKOUT1, output CLKOUT2, output CLKOUT3, output CLKOUT4, output CLKOUT5, output CLKOUT6);
+     output LOCK, output CLKFBOUT, output CLKOUT0, output CLKOUT1, output CLKOUT2, output CLKOUT3,
+     output CLKOUT4, output CLKOUT5, output CLKOUT6);
+    localparam UNVERIFIED_CLOCK = "Gowin PLL clock routing or frequency is not statically verified";
     localparam real MULT = FBDIV_SEL * (MDIV_SEL + MDIV_FRAC_SEL / 8.0);
-    localparam STATIC = CLKFB_SEL == "INTERNAL" && DYN_IDIV_SEL == "FALSE" && DYN_FBDIV_SEL == "FALSE" && DYN_MDIV_SEL == "FALSE";
+    localparam STATIC_VCO = CLKFB_SEL == "INTERNAL" && SSC_EN == "FALSE" &&
+                            DYN_IDIV_SEL == "FALSE" && DYN_FBDIV_SEL == "FALSE" && DYN_MDIV_SEL == "FALSE" &&
+                            IDIV_SEL >= 1 && IDIV_SEL <= 64 && FBDIV_SEL >= 1 && FBDIV_SEL <= 64 &&
+                            MDIV_SEL >= 2 && MDIV_SEL <= 128 && MDIV_FRAC_SEL >= 0 && MDIV_FRAC_SEL <= 7 &&
+                            (MDIV_SEL != 128 || MDIV_FRAC_SEL == 0);
+    localparam real VCO_RATIO = STATIC_VCO ? 1.0 * IDIV_SEL / MULT : 0.0;
+
+    // Ratios are output period / CLKIN period. Zero leaves the rate and root
+    // unverified. An output bypass skips its divider, as well as the VCO.
+    function automatic real output_ratio;
+        input integer out_select;
+        input real input_ratio;
+        input integer divisor;
+        input integer fraction;
+        input static_division;
+        begin
+            if (out_select == 1)
+                output_ratio = 1.0;
+            else if (out_select == 0 && static_division && divisor >= 1 && divisor <= 128 &&
+                     fraction >= 0 && fraction <= 7 && (fraction == 0 || (divisor >= 2 && divisor <= 127)))
+                output_ratio = input_ratio * (divisor + fraction / 8.0);
+            else
+                output_ratio = 0.0;
+        end
+    endfunction
+
+    function automatic real direct_input_ratio;
+        input integer select;
+        input integer bypass_select;
+        begin
+            if (select == 0)
+                direct_input_ratio = VCO_RATIO;
+            else if (select == bypass_select)
+                direct_input_ratio = 1.0;
+            else
+                direct_input_ratio = 0.0;
+        end
+    endfunction
+
+    // Channel 4 can use the ODIV6 output before the channel 6 output mux.
+    localparam real ODIV6_INPUT = direct_input_ratio(CLK6_IN_SEL, 1);
+    localparam real CASCADE6 = output_ratio(0, ODIV6_INPUT, ODIV6_SEL, 0, DYN_ODIV6_SEL == "FALSE");
+    localparam real ODIV4_INPUT = CLK4_IN_SEL == 1 ? CASCADE6 : direct_input_ratio(CLK4_IN_SEL, 2);
+    localparam real OUT0_RATIO = output_ratio(CLK0_OUT_SEL, direct_input_ratio(CLK0_IN_SEL, 1),
+                                             ODIV0_SEL, ODIV0_FRAC_SEL, DYN_ODIV0_SEL == "FALSE");
     generate if (CLKOUT0_EN != "TRUE") begin
         assign CLKOUT0 = 1'b0;
-    end else if (STATIC && DYN_ODIV0_SEL == "FALSE" && CLK0_IN_SEL == 0 && CLK0_OUT_SEL == 0) begin
-        (* OPENCDC_CLOCK_PIN = "CLKOUT0", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV0_SEL + ODIV0_FRAC_SEL / 8.0) / MULT,
+    end else if (OUT0_RATIO > 0.0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT0", OPENCDC_CLOCK_RATIO = OUT0_RATIO,
            OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
         always @(posedge CLKIN) q <= ~q;
         assign CLKOUT0 = q;
     end else begin
-        opencdc_async_source u_dynamic(CLKOUT0);
+        (* OPENCDC_CLOCK_UNVERIFIED = UNVERIFIED_CLOCK *) opencdc_async_source u_dynamic(CLKOUT0);
     end endgenerate
+    localparam real OUT1_RATIO = output_ratio(CLK1_OUT_SEL, direct_input_ratio(CLK1_IN_SEL, 1),
+                                             ODIV1_SEL, 0, DYN_ODIV1_SEL == "FALSE");
     generate if (CLKOUT1_EN != "TRUE") begin
         assign CLKOUT1 = 1'b0;
-    end else if (STATIC && DYN_ODIV1_SEL == "FALSE" && CLK1_IN_SEL == 0 && CLK1_OUT_SEL == 0) begin
-        (* OPENCDC_CLOCK_PIN = "CLKOUT1", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV1_SEL) / MULT,
+    end else if (OUT1_RATIO > 0.0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT1", OPENCDC_CLOCK_RATIO = OUT1_RATIO,
            OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
         always @(posedge CLKIN) q <= ~q;
         assign CLKOUT1 = q;
     end else begin
-        opencdc_async_source u_dynamic(CLKOUT1);
+        (* OPENCDC_CLOCK_UNVERIFIED = UNVERIFIED_CLOCK *) opencdc_async_source u_dynamic(CLKOUT1);
     end endgenerate
+    localparam real OUT2_RATIO = output_ratio(CLK2_OUT_SEL, direct_input_ratio(CLK2_IN_SEL, 1),
+                                             ODIV2_SEL, 0, DYN_ODIV2_SEL == "FALSE");
     generate if (CLKOUT2_EN != "TRUE") begin
         assign CLKOUT2 = 1'b0;
-    end else if (STATIC && DYN_ODIV2_SEL == "FALSE" && CLK2_IN_SEL == 0 && CLK2_OUT_SEL == 0) begin
-        (* OPENCDC_CLOCK_PIN = "CLKOUT2", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV2_SEL) / MULT,
+    end else if (OUT2_RATIO > 0.0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT2", OPENCDC_CLOCK_RATIO = OUT2_RATIO,
            OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
         always @(posedge CLKIN) q <= ~q;
         assign CLKOUT2 = q;
     end else begin
-        opencdc_async_source u_dynamic(CLKOUT2);
+        (* OPENCDC_CLOCK_UNVERIFIED = UNVERIFIED_CLOCK *) opencdc_async_source u_dynamic(CLKOUT2);
     end endgenerate
+    localparam real OUT3_RATIO = output_ratio(CLK3_OUT_SEL, direct_input_ratio(CLK3_IN_SEL, 1),
+                                             ODIV3_SEL, 0, DYN_ODIV3_SEL == "FALSE");
     generate if (CLKOUT3_EN != "TRUE") begin
         assign CLKOUT3 = 1'b0;
-    end else if (STATIC && DYN_ODIV3_SEL == "FALSE" && CLK3_IN_SEL == 0 && CLK3_OUT_SEL == 0) begin
-        (* OPENCDC_CLOCK_PIN = "CLKOUT3", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV3_SEL) / MULT,
+    end else if (OUT3_RATIO > 0.0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT3", OPENCDC_CLOCK_RATIO = OUT3_RATIO,
            OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
         always @(posedge CLKIN) q <= ~q;
         assign CLKOUT3 = q;
     end else begin
-        opencdc_async_source u_dynamic(CLKOUT3);
+        (* OPENCDC_CLOCK_UNVERIFIED = UNVERIFIED_CLOCK *) opencdc_async_source u_dynamic(CLKOUT3);
     end endgenerate
+    localparam real OUT4_RATIO = output_ratio(CLK4_OUT_SEL, ODIV4_INPUT,
+                                             ODIV4_SEL, 0, DYN_ODIV4_SEL == "FALSE");
     generate if (CLKOUT4_EN != "TRUE") begin
         assign CLKOUT4 = 1'b0;
-    end else if (STATIC && DYN_ODIV4_SEL == "FALSE" && CLK4_IN_SEL == 0 && CLK4_OUT_SEL == 0) begin
-        (* OPENCDC_CLOCK_PIN = "CLKOUT4", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV4_SEL) / MULT,
+    end else if (OUT4_RATIO > 0.0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT4", OPENCDC_CLOCK_RATIO = OUT4_RATIO,
            OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
         always @(posedge CLKIN) q <= ~q;
         assign CLKOUT4 = q;
     end else begin
-        opencdc_async_source u_dynamic(CLKOUT4);
+        (* OPENCDC_CLOCK_UNVERIFIED = UNVERIFIED_CLOCK *) opencdc_async_source u_dynamic(CLKOUT4);
     end endgenerate
+    localparam real OUT5_RATIO = output_ratio(CLK5_OUT_SEL, direct_input_ratio(CLK5_IN_SEL, 1),
+                                             ODIV5_SEL, 0, DYN_ODIV5_SEL == "FALSE");
     generate if (CLKOUT5_EN != "TRUE") begin
         assign CLKOUT5 = 1'b0;
-    end else if (STATIC && DYN_ODIV5_SEL == "FALSE" && CLK5_IN_SEL == 0 && CLK5_OUT_SEL == 0) begin
-        (* OPENCDC_CLOCK_PIN = "CLKOUT5", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV5_SEL) / MULT,
+    end else if (OUT5_RATIO > 0.0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT5", OPENCDC_CLOCK_RATIO = OUT5_RATIO,
            OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
         always @(posedge CLKIN) q <= ~q;
         assign CLKOUT5 = q;
     end else begin
-        opencdc_async_source u_dynamic(CLKOUT5);
+        (* OPENCDC_CLOCK_UNVERIFIED = UNVERIFIED_CLOCK *) opencdc_async_source u_dynamic(CLKOUT5);
     end endgenerate
+    localparam real OUT6_RATIO = output_ratio(CLK6_OUT_SEL, ODIV6_INPUT,
+                                             ODIV6_SEL, 0, DYN_ODIV6_SEL == "FALSE");
     generate if (CLKOUT6_EN != "TRUE") begin
         assign CLKOUT6 = 1'b0;
-    end else if (STATIC && DYN_ODIV6_SEL == "FALSE" && CLK6_IN_SEL == 0 && CLK6_OUT_SEL == 0) begin
-        (* OPENCDC_CLOCK_PIN = "CLKOUT6", OPENCDC_CLOCK_RATIO = 1.0 * IDIV_SEL * (ODIV6_SEL) / MULT,
+    end else if (OUT6_RATIO > 0.0) begin
+        (* OPENCDC_CLOCK_PIN = "CLKOUT6", OPENCDC_CLOCK_RATIO = OUT6_RATIO,
            OPENCDC_CLOCK_FREQ_IN = FCLKIN *) reg q = 1'b0;
         always @(posedge CLKIN) q <= ~q;
         assign CLKOUT6 = q;
     end else begin
-        opencdc_async_source u_dynamic(CLKOUT6);
+        (* OPENCDC_CLOCK_UNVERIFIED = UNVERIFIED_CLOCK *) opencdc_async_source u_dynamic(CLKOUT6);
     end endgenerate
     opencdc_async_source u_lock(LOCK);
     opencdc_async_source u_feedback(CLKFBOUT);
