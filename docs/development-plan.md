@@ -105,3 +105,8 @@ ctest --test-dir build/macos-cli --parallel 8 --output-on-failure --no-tests=err
 | P2 | 以现有语料的真实缺口评估厂商支持 | 按可取得的 Arria 10 RX、Gowin FIFO 模式或 nEXO 配置排序。保留原始输入并验证接口与约束 |
 | P3–P4 | 大工程报告与跨平台质量 | [PR #5](https://github.com/silytoxic-arch/open-CDC/pull/5) 提供候选寄存器清单导出。独立评估大型工程的 GUI 响应、取消与稳定性 |
 | P5 | 安装、独立验收与商业准备 | 核对分发包、签名、产品与 Qt 授权。用授权试用记录成本及购买反馈，详见 [商业交付](commercial-readiness.md) |
+
+
+## 翻转同步器事件保真
+
+独立 RTL 仿真已覆盖事件间隔充足和两个事件落入同一目的采样间隔的正反例。OpenCDC 保留已识别的同步器结构，对事件间隔未验证的路径保留审查状态，并沿用严格策略的协议阻断项。下一批参考用例按独立单比特时钟对、缺级同步器、多比特汇聚及异步复位扩展。详见 [阶段记录](progress/stage-toggle-event-verification.md)。

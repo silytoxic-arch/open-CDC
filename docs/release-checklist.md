@@ -6,6 +6,10 @@
 
 跨平台 CI 和审查记录见 [PR #6](https://github.com/silytoxic-arch/open-CDC/pull/6)。正式发布另需干净环境的安装与升级、签名及授权证据，见 [商业交付与定价验证](commercial-readiness.md)。
 
+## 0.96.1 候选增量：翻转同步器事件保真
+
+使用独立 RTL 仿真复现目的端丢事件，对照基线严格门禁和固定真实工程的逐路径结果。相关回归、规模数据和适用范围见 [事件保真阶段记录](progress/stage-toggle-event-verification.md)。
+
 ## 0.94.0 开发交付验收记录
 
 范围：接手开发计划 P0–P3，以及语料回归暴露的多驱动漏报修复。下表区分本机实测和远端检查；合并以 [PR #1 全部检查通过](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 为门禁，不能用单一平台结果替代。包作为验证/交付产物，不代表已发布 GitHub Release。

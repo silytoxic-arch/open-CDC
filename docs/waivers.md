@@ -80,7 +80,7 @@ opencdc waivers my.ocdc.json --fail-on expiring --json waivers.json
 
 - A waiver covers a rule hit when every selector it specifies matches. Selectors it leaves out match anything.
 - For each hit, the waivers are tried in file order, and files are tried in project order. The first matching waiver that has not expired covers the hit.
-- The path's status is recomputed from the hits that are not waived. A path whose hits are all waived is marked "waived" and becomes safe.
+- The path's status is recomputed from the hits that are not waived. A path whose hits are all waived is marked "waived". It becomes safe when no independent review conditions remain. Toggle event-spacing assumptions remain in review after all rule hits are waived.
 - Waivers are applied after the rule checks, in the "Waiver application" stage. The stage's detail line reports how many hits were waived.
 - Output ports driven asynchronously to their `set_output_delay` clock (`CDC-OUTPUT-CLOCK`) can be waived as well: use `"rule": "CDC-OUTPUT-CLOCK"` (or a glob that matches it). `source` is matched against the driving registers, `destination` against the output ports (one match among them is enough), and `fingerprint` against the fingerprint printed in the warning. A waived output crossing is not reported; the JSON result and the HTML report list it with the waiver's id.
 
