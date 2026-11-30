@@ -1358,23 +1358,41 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
     }
 
     // Synchronizer outputs: the last stage of every chain (reset bridges excluded).
-    std::map<StageRef, std::vector<std::size_t>> lastOf; // last stage bit -> paths
-    std::vector<std::uint32_t> lastRegs;
+    using StageLabels = std::map<StageRef, std::vector<std::size_t>>;
+    StageLabels lastOf; // last stage bit -> paths
+    struct WordBit {
+        std::size_t path;
+        std::uint32_t sourceBit;
+        const Chain* chain;
+    };
+    std::vector<WordBit> wordBits;
+    StageLabels wordLastOf; // last stage bit -> indexes into wordBits
     for (std::size_t i = 0; i < paths.size(); ++i) {
         st.checkpoint();
         const CdcPath& p = paths[i];
         if (p.pin != Pin::Data || !isChainType(p.syncType) || st.isConstantDataFlop(p.srcNode))
             continue;
+        const bool checkWord = !outputs.empty() && p.syncType != SyncType::Gray && p.syncType != SyncType::Toggle &&
+                               (p.width > 1 || splitGroup[i] != kNoIndex);
         for (const auto& c : st.chains[i]) {
             lastOf[c.stages.back()].push_back(i);
-            lastRegs.push_back(SeqGraph::registerNode(c.stages.back().first));
+            if (!checkWord)
+                continue;
+            const auto [first, bit] = c.stages.front();
+            const auto inputs = st.sg.pinBits(first, Pin::Data);
+            if (bit >= inputs.size())
+                continue;
+            ConeEntry scratch;
+            const auto sources = st.sg.entries(inputs[bit], scratch);
+            const auto src = std::ranges::find(sources, p.srcNode, &ConeEntry::node);
+            if (src != sources.end() && src->lo == src->hi) {
+                wordLastOf[c.stages.back()].push_back(wordBits.size());
+                wordBits.push_back({i, src->lo, &c});
+            }
         }
     }
     if (lastOf.empty())
         return;
-    std::ranges::sort(lastRegs);
-    lastRegs.erase(std::unique(lastRegs.begin(), lastRegs.end()), lastRegs.end());
-    st.queryConsumers(lastRegs);
 
     // Labels: which synchronizers (paths) a register bit depends on. Data
     // pin bits are tracked per bit; enable / reset pins affect every bit of
@@ -1406,29 +1424,41 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
     };
 
     // Level 0: direct readers of synchronizer outputs.
-    std::unordered_set<std::size_t> seenAtZero;
-    std::vector<std::size_t> frontier;
-    for (const auto reg : lastRegs) {
-        st.checkpoint();
-        for (const auto& c : st.consumersOf(reg)) {
-            if (c.pin == Pin::AsyncReset || st.domain[c.reg] != st.domain[reg])
-                continue;
-            std::uint32_t read = 0;
-            for (auto it = lastOf.lower_bound({reg, c.lo}); it != lastOf.end() && it->first.first == reg &&
-                                                            it->first.second <= c.hi;
-                 ++it)
-                for (const auto pi : it->second) {
-                    read = sets.unite(read, sets.single(pi));
-                    perPathReads[{pi, c.reg}].insert(it->first);
-                }
-            if (read == 0)
-                continue;
-            const auto [lo, hi] = pinRange(c);
-            addSet(c.reg, lo, hi, read);
-            if (seenAtZero.insert(c.reg).second)
-                frontier.push_back(c.reg);
+    auto seedReaders = [&](const StageLabels& stages, bool recordDirectReads) {
+        std::vector<std::uint32_t> lastRegs;
+        for (const auto& [ref, unused] : stages) {
+            const auto reg = SeqGraph::registerNode(ref.first);
+            if (lastRegs.empty() || lastRegs.back() != reg)
+                lastRegs.push_back(reg);
         }
-    }
+        st.queryConsumers(lastRegs);
+        std::unordered_set<std::size_t> seen;
+        std::vector<std::size_t> readers;
+        for (const auto reg : lastRegs) {
+            st.checkpoint();
+            for (const auto& c : st.consumersOf(reg)) {
+                if (c.pin == Pin::AsyncReset || st.domain[c.reg] != st.domain[reg])
+                    continue;
+                std::uint32_t read = 0;
+                for (auto it = stages.lower_bound({reg, c.lo}); it != stages.end() && it->first.first == reg &&
+                                                                 it->first.second <= c.hi;
+                     ++it)
+                    for (const auto id : it->second) {
+                        read = sets.unite(read, sets.single(id));
+                        if (recordDirectReads)
+                            perPathReads[{id, c.reg}].insert(it->first);
+                    }
+                if (read == 0)
+                    continue;
+                const auto [lo, hi] = pinRange(c);
+                addSet(c.reg, lo, hi, read);
+                if (seen.insert(c.reg).second)
+                    readers.push_back(c.reg);
+            }
+        }
+        return readers;
+    };
+    auto frontier = seedReaders(lastOf, true);
     for (const auto& [key, bitsRead] : perPathReads)
         if (bitsRead.size() >= 2)
             paths[key.first].bitsCombined = true;
@@ -1580,12 +1610,13 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
         uniteMemo.emplace(key, id);
         return id;
     };
-    ops.restrict = [&](std::uint32_t m, const std::vector<SeqGraph::Fact>& facts) -> std::uint32_t {
+    auto restrictAt = [&](std::uint32_t m, const std::vector<SeqGraph::Fact>& facts,
+                          std::uint32_t delay) -> std::uint32_t {
         if (m == SeqGraph::kInfeasible)
             return m;
         std::vector<GFact> add;
         for (const auto& f : facts)
-            add.push_back({f.node, f.bit, 0, f.value});
+            add.push_back({f.node, f.bit, delay, f.value});
         std::ranges::sort(add);
         add.erase(std::unique(add.begin(), add.end()), add.end());
         for (std::size_t i = 1; i < add.size(); ++i)
@@ -1594,6 +1625,9 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
         const auto [l, g] = members[m];
         auto merged = mergeGuards(guards[g], add);
         return merged ? member(l, internGuard(std::move(*merged))) : SeqGraph::kInfeasible;
+    };
+    ops.restrict = [&](std::uint32_t m, const std::vector<SeqGraph::Fact>& facts) {
+        return restrictAt(m, facts, 0);
     };
     ops.labelsOnly = [&](std::uint32_t m) {
         return m == SeqGraph::kInfeasible ? m : member(members[m].first, 0);
@@ -1674,10 +1708,14 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
         f.resize(k);
         kept = f;
     };
+    bool forCoUse = false;
+    const StageLabels* activeLast = &lastOf;
     ops.either = [&](std::uint32_t a, std::uint32_t b) -> std::uint32_t {
         if (a == SeqGraph::kInfeasible)
             return b;
-        if (b == SeqGraph::kInfeasible || a == b)
+        // Retain a real alternative when checking co-use. A widened union
+        // could promote two mutually exclusive bits to a risk finding.
+        if (b == SeqGraph::kInfeasible || a == b || forCoUse)
             return a;
         const auto [la, ga] = members[a];
         const auto [lb, gb] = members[b];
@@ -1722,8 +1760,8 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
     };
     auto finalStageLabels = [&](std::size_t reg, std::uint32_t lo, std::uint32_t hi) {
         std::uint32_t id = 0;
-        for (auto it = lastOf.lower_bound({reg, lo}); it != lastOf.end() && it->first.first == reg &&
-                                                     it->first.second <= hi; ++it)
+        for (auto it = activeLast->lower_bound({reg, lo}); it != activeLast->end() && it->first.first == reg &&
+                                                         it->first.second <= hi; ++it)
             for (const auto path : it->second)
                 id = sets.unite(id, sets.single(path));
         return id;
@@ -1736,34 +1774,71 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
         }
         return sets.unite(id, wholeOf(node));
     };
-    // Cell families per clock domain (labels outside the domain do not count).
-    std::map<std::vector<std::pair<std::uint32_t, int>>, SeqGraph::FamilyCache> familyCaches;
+    std::set<StageRef> inProgress;
+    // The output co-use walk must not reuse a family proven with a larger
+    // remaining register budget.
+    auto walkDepth = [&] { return forCoUse ? inProgress.size() : 0U; };
+    using Domain = std::vector<std::pair<std::uint32_t, int>>;
+    std::map<std::pair<Domain, std::size_t>, SeqGraph::FamilyCache> familyCaches;
     auto cacheFor = [&](std::size_t reg) -> SeqGraph::FamilyCache& {
-        std::vector<std::pair<std::uint32_t, int>> key;
+        Domain key;
         for (const auto& ce : st.domain[reg])
             key.emplace_back(ce.clock.value, static_cast<int>(ce.edge));
-        return familyCaches[key];
+        return familyCaches[{std::move(key), walkDepth()}];
     };
     // Family of a register output bit, conditions shifted by one cycle.
-    std::map<StageRef, std::vector<std::uint32_t>> familyMemo;
-    std::set<StageRef> inProgress;
+    std::map<std::pair<StageRef, std::size_t>, std::vector<std::uint32_t>> familyMemo;
+    std::map<StageRef, std::vector<std::uint32_t>> wordFamilies;
+    auto wordFamily = [&](const StageRef& ref, const std::vector<std::size_t>& ids) {
+        auto [cached, inserted] = wordFamilies.try_emplace(ref);
+        auto& family = cached->second;
+        if (inserted) {
+            for (const auto id : ids) {
+                const auto& chain = wordBits[id].chain->stages;
+                auto live = member(sets.single(id), 0);
+                auto cycles = static_cast<std::uint32_t>(chain.size());
+                // A synchronous reset in any stage can replace its input.
+                // Account for when that stage loaded before labelling the output.
+                for (const auto& [reg, unused] : chain) {
+                    if (const auto off = st.sg.syncResetFacts(reg, false))
+                        live = restrictAt(live, *off, cycles);
+                    if (const auto on = st.sg.syncResetFacts(reg, true))
+                        family.push_back(restrictAt(0, *on, cycles));
+                    --cycles;
+                }
+                family.push_back(live);
+            }
+            std::erase(family, SeqGraph::kInfeasible);
+            std::ranges::sort(family);
+            family.erase(std::unique(family.begin(), family.end()), family.end());
+            if (family.empty())
+                family.push_back(0);
+        }
+        return family;
+    };
     std::size_t evalDomainOf = 0; // register whose clock domain the walk is in
     std::optional<std::uint32_t> outputDepth;
     ops.leaf = [&](std::uint32_t node, std::uint32_t bit) -> std::vector<std::uint32_t> {
         // labels only mean something inside the destination domain
         if (st.domain[node] != st.domain[evalDomainOf])
             return {0};
-        if (outputDepth && (*outputDepth == 0 || isMeetingBit(node, bit)))
-            return {member(finalStageLabels(node, bit, bit), 0)};
         const StageRef ref{node, bit};
-        if (auto it = familyMemo.find(ref); it != familyMemo.end())
+        if (forCoUse)
+            if (const auto found = activeLast->find(ref); found != activeLast->end())
+                return wordFamily(ref, found->second);
+        if (outputDepth && (*outputDepth == 0 || (!forCoUse && isMeetingBit(node, bit))))
+            return {member(finalStageLabels(node, bit, bit), 0)};
+        const auto key = std::pair{ref, walkDepth()};
+        if (auto it = familyMemo.find(key); it != familyMemo.end())
             return it->second;
         const std::uint32_t plain = member(plainLabel(node, bit), 0);
         // synchronizer outputs, unlabeled registers, latches, loops and deep
         // register nesting: as is
-        if (plain == 0 || lastOf.contains(ref) || !st.isRegister(node) || !labels.contains(node) ||
-            inProgress.contains(ref) || inProgress.size() >= 2)
+        if (plain == 0 || activeLast->contains(ref) || !st.isRegister(node) || !labels.contains(node))
             return {plain};
+        const auto depthLimit = forCoUse ? outputDepth.value_or(0) : 2U;
+        if (inProgress.contains(ref) || inProgress.size() >= depthLimit)
+            return {forCoUse ? 0U : plain};
         inProgress.insert(ref);
         auto fam = st.sg.dataAlternatives(node, bit, ops, cacheFor(evalDomainOf));
         inProgress.erase(ref);
@@ -1784,7 +1859,7 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
         };
         const auto srstOff = st.sg.syncResetFacts(node, false);
         if (!fam)
-            out = {plain};
+            out = {forCoUse ? 0U : plain};
         else
             for (auto m : *fam) {
                 if (srstOff) // the data input is taken while the reset is inactive
@@ -1797,8 +1872,8 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
         std::ranges::sort(out);
         out.erase(std::unique(out.begin(), out.end()), out.end());
         if (out.empty())
-            out = {plain};
-        familyMemo.emplace(ref, out);
+            out = {forCoUse ? 0U : plain};
+        familyMemo.emplace(key, out);
         return out;
     };
     struct MeetingSet {
@@ -1843,7 +1918,7 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
             cache.clear();
     };
     std::map<std::size_t, std::vector<MeetingSet>> outputPoints; // output bit index -> meeting label sets
-    auto inspectOutputs = [&](std::uint32_t depth) {
+    auto inspectOutputs = [&](std::uint32_t depth, const auto& qualifies, const auto& record) {
         clearFamilies();
         outputDepth = depth;
         for (std::size_t index = 0; index < outputs.size(); ++index) {
@@ -1854,7 +1929,7 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
             for (const auto& source : st.sg.entries(out.input, scratch)) {
                 auto read = finalStageLabels(source.node, source.lo, source.hi);
                 if (depth != 0)
-                    read = sets.unite(read, forwardedLabels(source.node, source.lo, source.hi, true));
+                    read = sets.unite(read, forwardedLabels(source.node, source.lo, source.hi, !forCoUse));
                 if (read == 0)
                     continue;
                 auto group = std::ranges::find_if(byDomain, [&](const auto& entry) {
@@ -1865,19 +1940,19 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
                 group->second = sets.unite(group->second, read);
             }
             for (const auto& [reg, labelsAtOutput] : byDomain) {
-                if (!meets(labelsAtOutput))
+                if (!qualifies(labelsAtOutput))
                     continue;
                 evalDomainOf = reg;
                 const auto root = st.view.padInternal(out.port).value_or(out.port);
                 if (const auto alternatives = st.sg.bitAlternatives(root, ops, cacheFor(reg))) {
                     for (const auto m : *alternatives) {
                         const auto l = sets.intersect(members[m].first, labelsAtOutput);
-                        if (meets(l))
-                            addMeeting(outputPoints[index], l, depth);
+                        if (qualifies(l))
+                            record(index, l, depth);
                     }
                 }
-                else
-                    addMeeting(outputPoints[index], labelsAtOutput, depth);
+                else if (!forCoUse)
+                    record(index, labelsAtOutput, depth);
             }
         }
         outputDepth.reset();
@@ -1903,7 +1978,7 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
             for (const auto& c : st.consumersOf(reg)) {
                 if (c.pin == Pin::AsyncReset || st.domain[c.reg] != st.domain[reg] || c.reg == reg)
                     continue;
-                const auto read = forwardedLabels(reg, c.lo, c.hi, forOutput);
+                const auto read = forwardedLabels(reg, c.lo, c.hi, forOutput && !forCoUse);
                 if (read == 0)
                     continue;
                 const auto [lo, hi] = pinRange(c);
@@ -1940,15 +2015,65 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
 
     // A direct output adds no register level. The outputs of the first readers
     // are one level past the final synchronizer stage.
-    inspectOutputs(0);
-    if (followOutputRegisters) {
-        labels = std::move(outputLabels);
-        inspectOutputs(1);
-        for (std::uint32_t depth = 2; depth <= st.opt.reconvergenceDepth && !outputFrontier.empty(); ++depth) {
-            outputFrontier = propagate(outputFrontier, true);
-            if (!outputFrontier.empty())
-                inspectOutputs(depth);
+    auto inspectOutputLevels = [&](std::vector<std::size_t> readers, const auto& qualifies, const auto& record) {
+        inspectOutputs(0, qualifies, record);
+        for (std::uint32_t depth = 1; depth <= st.opt.reconvergenceDepth && !readers.empty(); ++depth) {
+            inspectOutputs(depth, qualifies, record);
+            if (depth < st.opt.reconvergenceDepth)
+                readers = propagate(readers, true);
         }
+    };
+    labels = std::move(outputLabels);
+    inspectOutputLevels(std::move(outputFrontier), meets, [&](std::size_t index, std::uint32_t set, std::uint32_t depth) {
+        addMeeting(outputPoints[index], set, depth);
+    });
+
+    if (std::ranges::any_of(wordBits, [&](const WordBit& bit) { return !paths[bit.path].bitsCombined; })) {
+        // In this pass a label identifies a source bit, including when one
+        // CDC path represents the entire synchronizer vector.
+        forCoUse = true;
+        activeLast = &wordLastOf;
+        labels.clear();
+        auto readers = st.opt.reconvergenceDepth == 0 ? std::vector<std::size_t>{} : seedReaders(wordLastOf, false);
+        using Word = std::tuple<std::uint32_t, std::uint32_t, int>;
+        auto wordOf = [&](const WordBit& bit) {
+            const auto& p = paths[bit.path];
+            return Word{p.srcNode, p.dstClock.clock.value, static_cast<int>(p.dstClock.edge)};
+        };
+        std::unordered_map<std::uint32_t, std::vector<std::size_t>> combined;
+        auto combinedPaths = [&](std::uint32_t set) -> const std::vector<std::size_t>& {
+            auto [found, inserted] = combined.try_emplace(set);
+            if (!inserted || sets.get(set).size() < 2)
+                return found->second;
+            std::map<Word, std::uint32_t> firstBits;
+            std::set<Word> combinedWords;
+            for (const auto id : sets.get(set)) {
+                const auto& bit = wordBits[id];
+                const auto word = wordOf(bit);
+                const auto [first, fresh] = firstBits.try_emplace(word, bit.sourceBit);
+                if (!fresh && first->second != bit.sourceBit)
+                    combinedWords.insert(word);
+            }
+            for (const auto id : sets.get(set))
+                if (combinedWords.contains(wordOf(wordBits[id])))
+                    found->second.push_back(wordBits[id].path);
+            return found->second;
+        };
+        auto hasNewCoUse = [&](std::uint32_t set) {
+            return std::ranges::any_of(combinedPaths(set), [&](std::size_t path) { return !paths[path].bitsCombined; });
+        };
+        inspectOutputLevels(std::move(readers), hasNewCoUse,
+                            [&](std::size_t index, std::uint32_t set, std::uint32_t depth) {
+                                for (const auto path : combinedPaths(set)) {
+                                    auto& p = paths[path];
+                                    if (p.bitsCombined)
+                                        continue;
+                                    p.bitsCombined = true;
+                                    p.notes.push_back("synchronized source bits are used together at top-level output '" +
+                                                      st.view.name(outputs[index].port) + "' (register depth " +
+                                                      std::to_string(depth) + ")");
+                                }
+                            });
     }
 
     // Pointers, requests and acknowledges of FIFOs and handshakes: signals the

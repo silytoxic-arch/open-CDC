@@ -136,3 +136,7 @@ Tang Mega 138K Pro 的原始 SD 卡音频工程复现了 Gowin FIFO 写计数配
 ## 含流水寄存器的顶层输出重汇聚
 
 独立仿真确认，目的域增加一级流水寄存器会将错误输出推迟一拍。CDC-005 在配置的重汇聚深度内继续检查顶层组合输出，并保留独立输出位和互斥选择的判定。详见 [流水输出重汇聚阶段记录](progress/stage-pipelined-output-reconvergence.md)。
+
+## 逐位同步后的顶层多位读取
+
+独立仿真确认，两位编码经过逐位同步后，顶层校验逻辑可能看到源端未发送的组合。CDC-008 已覆盖在同一目的域中直接或经配置范围内流水读取多个源位的顶层输出。详见 [多位输出阶段记录](progress/stage-multibit-output-incoherency.md)。

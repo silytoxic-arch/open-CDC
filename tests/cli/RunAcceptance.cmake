@@ -313,6 +313,60 @@ foreach(case IN ITEMS pipelined_rejoin-1 pipelined_deep-2 pipelined_packed-3)
     endforeach()
 endforeach()
 
+set(word_work "${WORK}/multibit-output")
+file(MAKE_DIRECTORY "${word_work}")
+file(COPY "${CMAKE_CURRENT_LIST_DIR}/../reference/multibit-output/vector_output.v"
+          "${CMAKE_CURRENT_LIST_DIR}/../reference/multibit-output/clocks.sdc" DESTINATION "${word_work}")
+file(READ "${word_work}/clocks.sdc" word_clocks)
+file(WRITE "${word_work}/pipelined.sdc" "${word_clocks}set_input_delay -clock clk_b 0 [get_ports mask]\n")
+foreach(top IN ITEMS vector_output vector_word vector_register vector_word_register vector_exclusive vector_separate)
+    file(WRITE "${word_work}/${top}.ocdc.json"
+        "{\"format\":\"opencdc-project\",\"version\":1,\"top\":\"${top}\","
+        "\"sources\":[\"vector_output.v\"],\"constraints\":[\"clocks.sdc\"]}\n")
+endforeach()
+foreach(depth RANGE 0 1)
+    file(WRITE "${word_work}/vector_pipelined-${depth}.ocdc.json"
+        "{\"format\":\"opencdc-project\",\"version\":1,\"top\":\"vector_pipelined\","
+        "\"sources\":[\"vector_output.v\"],\"constraints\":[\"pipelined.sdc\"],\"options\":{\"reconvergenceDepth\":${depth}}}\n")
+endforeach()
+file(WRITE "${word_work}/vector_guarded.ocdc.json"
+    "{\"format\":\"opencdc-project\",\"version\":1,\"top\":\"vector_guarded\","
+    "\"sources\":[\"vector_output.v\"],\"constraints\":[\"pipelined.sdc\"]}\n")
+
+foreach(case IN ITEMS vector_output vector_word vector_register vector_word_register vector_pipelined-1
+                      vector_exclusive vector_guarded vector_separate vector_pipelined-0)
+    if(case MATCHES "exclusive|guarded|separate|-0$")
+        set(expected_status "needs-review")
+        expect_blocked(multibit-output/${case} 5 paths-need-review)
+    else()
+        set(expected_status "potential-risk")
+        expect_blocked(multibit-output/${case} 5 paths-at-risk)
+    endif()
+    string(JSON word_paths GET "${result}" cdc paths)
+    string(JSON word_count LENGTH "${word_paths}")
+    set(expected_count 2)
+    if(case MATCHES "^vector_word")
+        set(expected_count 1)
+    endif()
+    if(NOT word_count EQUAL expected_count)
+        message(FATAL_ERROR "${case} should retain its original CDC path count")
+    endif()
+    math(EXPR word_last "${word_count} - 1")
+    foreach(index RANGE 0 ${word_last})
+        string(JSON hits GET "${word_paths}" ${index} ruleHits)
+        string(JSON status GET "${word_paths}" ${index} status)
+        if(NOT hits MATCHES "CDC-008" OR hits MATCHES "CDC-005" OR NOT status STREQUAL expected_status)
+            message(FATAL_ERROR "${case} should report CDC-008 as ${expected_status}, got ${status}: ${hits}")
+        endif()
+        if(status STREQUAL "potential-risk" AND NOT case MATCHES "register")
+            string(JSON notes GET "${word_paths}" ${index} notes)
+            if(NOT notes MATCHES "used together at top-level output .*invalid")
+                message(FATAL_ERROR "${case} should identify the output that reads both synchronized bits")
+            endif()
+        endif()
+    endforeach()
+endforeach()
+
 file(WRITE "${WORK}/crossing.v" [=[
 module top(input a, b, input [7:0] d, output reg [7:0] q);
     reg [7:0] tx;

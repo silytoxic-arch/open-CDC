@@ -347,8 +347,8 @@ public:
             "Each bit resolves independently, so the destination can capture a mix of old and new bits.",
             "Crossing with more than one bit synchronized by per-bit flop chains, or bits of one multi-bit source "
             "register synchronized by separate single-bit synchronizers into one clock, where the source is not "
-            "recognized as Gray-encoded. Potential risk if one destination register reads two or more of the "
-            "synchronized bits; needs-review if every bit is used on its own inside the design.",
+            "recognized as Gray-encoded. Potential risk if one destination register or a top-level output bit "
+            "reads two or more synchronized bits together. Needs-review if their joint use is not found.",
             Severity::Error,
             "Independent single-bit flags packed into one vector are fine when used separately (reported as "
             "needs-review). Gray encoders that the recognizer does not understand are reported; see the "

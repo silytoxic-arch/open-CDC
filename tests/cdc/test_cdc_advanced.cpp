@@ -836,6 +836,27 @@ TEST_CASE("CDC-008 needs review when the bits are never read together", "[CDC-00
     CHECK(p.status == AnalysisStatus::NeedsReview);
 }
 
+TEST_CASE("CDC-008 top-level read distinguishes source bits from duplicate chains", "[CDC-008][CDC-005]") {
+    auto r = analyze(R"(
+module top(input clk_a, clk_b, input [1:0] d, output compare, separate);
+    reg [1:0] source;
+    reg a1,a2,b1,b2,c1,c2;
+    always @(posedge clk_a) source <= d;
+    always @(posedge clk_b) begin
+        a1 <= source[0]; a2 <= a1;
+        b1 <= source[0]; b2 <= b1;
+        c1 <= source[1]; c2 <= c1;
+    end
+    assign compare = a2 ^ b2;
+    assign separate = c2;
+endmodule
+)");
+    CHECK(r.hits("CDC-008") == 3);
+    CHECK(r.hits("CDC-005") == 2);
+    for (const auto& p : r.cdc->paths)
+        CHECK_FALSE(p.bitsCombined);
+}
+
 TEST_CASE("CDC-008 negative: Gray-coded value, one bit synchronized twice", "[CDC-008]") {
     auto gray = analyze("module top(input clk_a, input clk_b, output reg [3:0] y);\n"
                         "  reg [3:0] bin, gray, s1, s2;\n"
@@ -864,7 +885,7 @@ TEST_CASE("CDC-009 positive: logic mixes two foreign clock domains before a sync
                      "  always @(posedge clk_a) a <= x;\n"
                      "  always @(posedge clk_c) c <= z;\n"
                      "  always @(posedge clk_b) begin s1 <= a | c; s2 <= s1; end\n"
-                     "  assign y = s2;\n"
+                        "  assign y = s2 ^ {4{^s2}};\n"
                      "endmodule\n",
                      kAsync3);
     const auto& p = r.path("top.a", "top.s1");
