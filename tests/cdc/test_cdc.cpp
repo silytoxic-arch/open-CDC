@@ -230,6 +230,35 @@ TEST_CASE("No crossing within one clock, half-cycle or synchronous clocks", "[cd
     CHECK(exclusive.cdc->paths.empty());
 }
 
+TEST_CASE("A broken exclusive clock group cannot suppress CDC paths", "[cdc][constraints]") {
+    constexpr std::string_view rtl = R"(
+module top(input ca, cb, cc, d, output reg src, dst_b, dst_c);
+always @(posedge ca) src <= d;
+always @(posedge cb) dst_b <= src;
+always @(posedge cc) dst_c <= src;
+endmodule
+)";
+    const std::string clocks = "create_clock -name a -period 10 [get_ports ca]\n"
+                               "create_clock -name b -period 12 [get_ports cb]\n"
+                               "create_clock -name c -period 14 [get_ports cc]\n";
+    const std::string group = "set_clock_groups -physically_exclusive -group [get_clocks a]";
+    const auto broken = analyze(rtl, clocks + group + "\n  -group [get_clocks b]\n");
+    CHECK(broken.countSeverity("CON-CLOCK-GROUP-CONTINUATION", Severity::Warning) == 1);
+    CHECK(broken.countCode("CON-GROUP-SINGLE") == 0);
+    REQUIRE(broken.cdc->paths.size() == 2);
+    CHECK(broken.path("top.src", "top.dst_b").relation == clock::ClockRelation::Unknown);
+    CHECK(broken.path("top.src", "top.dst_c").relation == clock::ClockRelation::Unknown);
+
+    const auto fixed = analyze(rtl, clocks + group + " \\\n  -group [get_clocks b]\n");
+    CHECK(fixed.countCode("CON-CLOCK-GROUP-CONTINUATION") == 0);
+    REQUIRE(fixed.cdc->paths.size() == 1);
+    CHECK(fixed.hasPath("top.src", "top.dst_c"));
+
+    const auto single = analyze(rtl, clocks + group + "\n");
+    CHECK(single.countCode("CON-GROUP-SINGLE") == 1);
+    CHECK(single.cdc->paths.empty());
+}
+
 TEST_CASE("Crossings are found across the hierarchy with the full path", "[cdc][crossing]") {
     auto r = analyze("module src(input clk, input d, output reg q); always @(posedge clk) q <= d; endmodule\n"
                      "module dst(input clk, input d, input e, output reg q); always @(posedge clk) q <= d & e; endmodule\n"

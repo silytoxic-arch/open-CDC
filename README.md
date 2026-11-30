@@ -227,6 +227,8 @@ The check rejects analysis warnings and incomplete stages, missing clocks or CDC
 
 With `--require-clean`, the JSON report adds `acceptance` with `policyVersion`, `passed`, and `blockers`. Each blocker has a stable `code`, a `count`, and a human-readable `message`. CI can use the exit code and archive the report even when the check fails. A pass means that this analysis reported none of the listed blockers. Hardware signoff still requires evidence for the applicable protocols, constraints, and device implementation.
 
+A literal `-group` on the line immediately following `set_clock_groups` is a separate Tcl command when the preceding newline has no continuation. OpenCDC reports `CON-CLOCK-GROUP-CONTINUATION` and skips the incomplete clock grouping. Put the groups on one line or add a backslash immediately before each continued newline.
+
 In the HTML report, a design with more than 5000 paths lists only the paths that need attention: those with rule hits, or a status other than safe. The CSV and JSON outputs always contain every path.
 
 ### Project file

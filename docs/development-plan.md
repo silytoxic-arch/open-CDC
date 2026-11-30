@@ -164,3 +164,7 @@ Cam2DVI 的原始 DVI TX 封装已通过外部时钟配置验证。相同的 5:1
 ## Arora V PLL 静态时钟路径
 
 候选使用输入时钟追踪分频前旁路、分频后旁路和通道 6 到通道 4 的级联。独立参考时钟之间的跨域仍报告。使用动态或无效频率路径时，严格验收报告未验证的时钟，即使已有显式 SDC 周期。详见 [PLL 路径验证](progress/stage-gowin-pll-static-routes.md)。
+
+## SDC 时钟分组缺失续行
+
+紧随 `set_clock_groups` 的独立 `-group` 行会触发针对续行的告警。整条残缺声明暂停生效，防止全局单组语义隐藏路径或覆盖同源时钟关系。合法分组语义保留。原板约束和对照实验见 [SDC 续行验证](progress/stage-sdc-clock-group-continuation.md)。

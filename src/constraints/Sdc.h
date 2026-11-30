@@ -322,7 +322,7 @@ struct SdcOptions {
 /// procedures defined in one file are visible in the files read after it.
 /// Diagnostics: CON-PARSE, CON-OPEN, CON-UNKNOWN-OPTION, CON-UNSUPPORTED-OPTION,
 /// CON-UNSUPPORTED-COMMAND, CON-UNKNOWN-COMMAND, CON-UNMATCHED, CON-IGNORED,
-/// CON-DUPLICATE-CLOCK.
+/// CON-DUPLICATE-CLOCK, CON-CLOCK-GROUP-CONTINUATION.
 class SdcReader {
 public:
     SdcReader(IObjectResolver& resolver, ConstraintSet& out, DiagnosticSink& sink, SdcOptions options = {});

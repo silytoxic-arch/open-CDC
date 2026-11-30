@@ -33,7 +33,7 @@ assert not replacements, replacements
 PY
 code=0
 "$BIN/opencdc" analyze "$WORK/cam2dvi-netlists.ocdc.json" --require-clean --json "$WORK/result.json" -q > "$WORK/analysis.log" 2>&1 || code=$?
-[ "$code" -eq 3 ] || { tail -n 60 "$WORK/analysis.log"; exit 1; }
+[ "$code" -eq 5 ] || { tail -n 60 "$WORK/analysis.log"; exit 1; }
 python3 - "$WORK/result.json" <<'PY'
 import json
 from pathlib import Path
@@ -48,6 +48,9 @@ clocks = {c['name']: c for c in clock_analysis['clocks']}
 assert len(clocks) == 20
 assert clocks['clk_x1']['periodNs'] == 10.0 and clocks['clk_x1']['master'] == 'mem_clk'
 assert clocks['clk_x1']['source'].endswith('fclkdiv .CLKOUT'), clocks['clk_x1']
+relations = {frozenset((r['a'], r['b'])): r['relation'] for r in clock_analysis['relations']}
+assert relations[frozenset(('mem_clk', 'clk_74_25'))] == 'synchronous'
+assert relations[frozenset(('cmos_pclk', 'clk_74_25'))] == 'unknown'
 capture = [c for c in clocks.values() if c['name'].endswith('.DQSR90')]
 launch = [c for c in clocks.values() if c['name'].endswith('.DQSW270')]
 assert {c['master'] for c in capture} == {f'ddr_dqs[{i}]' for i in range(4)} and len(capture) == 4
@@ -56,8 +59,12 @@ assert len(launch) == 4 and all(c['master'] == 'mem_clk' for c in launch)
 assert any(p['pin'] == 'data' and '.DQSR90' in p['sourceClock'] and p['destinationClock'] == 'clk_x1'
            for p in result['cdc']['paths']), 'Missing DDR receive-data crossing to DMA'
 assert sum(d['code'] == 'FE-GOWIN-DDR-TIMING' and d['severity'] == 'warning' for d in result['diagnostics']) == 1
+continuation = [d for d in result['diagnostics'] if d['code'] == 'CON-CLOCK-GROUP-CONTINUATION']
+assert len(continuation) == 1 and continuation[0]['severity'] == 'warning'
+assert continuation[0]['location']['file'].endswith('TMDS_60HZ.sdc') and continuation[0]['location']['line'] == 20
+assert not [d for d in result['diagnostics'] if d['code'] == 'CON-GROUP-SINGLE']
 blockers = {b['code'] for b in result['acceptance']['blockers']}
-assert {'analysis-warnings', 'unknown-clock-crossings', 'violating-paths'} <= blockers
+assert {'analysis-warnings', 'unknown-clock-crossings', 'unverified-protocol-paths'} <= blockers
 assert 'unsupported-rtl' not in blockers and not result['acceptance']['passed']
 print('ok   Cam2DVI board: 20 clocks, 7006 resolved registers, four external receive strobes')
 PY

@@ -1347,6 +1347,22 @@ public:
         return true;
     }
 
+    /// Peek past a physical newline for a literal command word. An explicit
+    /// semicolon, blank line, or comment line separates the commands.
+    [[nodiscard]] bool nextLineStartsWith(std::string_view word) const {
+        if (i_ == s_.size() || s_[i_] != '\n')
+            return false;
+        std::size_t start = i_ + 1;
+        while (start < s_.size() && isSpace(s_[start]))
+            ++start;
+        const auto tail = std::string_view(s_).substr(start);
+        if (!tail.starts_with(word))
+            return false;
+        const auto rest = tail.substr(word.size());
+        return rest.empty() || isSpace(rest.front()) || rest.front() == '\n' || rest.front() == ';' ||
+               rest.starts_with("\\\n");
+    }
+
 private:
     static bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\r'; }
 
@@ -1933,6 +1949,7 @@ public:
         Tokenizer tok(text, firstLine);
         Command cmd;
         Value last;
+        bool skipGroupFragment = false;
         for (;;) {
             if (options_.cancellation)
                 options_.cancellation->checkpoint();
@@ -1943,8 +1960,25 @@ public:
                 diag("CON-PARSE", Severity::Error, error, cmd.line);
                 break;
             }
-            if (!cmd.words.empty())
+            if (skipGroupFragment) {
+                skipGroupFragment = tok.nextLineStartsWith("-group");
+                continue;
+            }
+            if (!cmd.words.empty()) {
+                // Applying only the first line could declare a lone group
+                // asynchronous or exclusive to every other clock.
+                if (cmd.words.front().raw == "set_clock_groups" && !procs_.contains("-group") &&
+                    tok.nextLineStartsWith("-group")) {
+                    diag("CON-CLOCK-GROUP-CONTINUATION", Severity::Warning,
+                         "set_clock_groups was skipped because a standalone -group follows it. Put the groups on one "
+                         "line or add a backslash immediately before each continued newline",
+                         cmd.line);
+                    skipGroupFragment = true;
+                    last = {};
+                    continue;
+                }
                 last = exec(cmd);
+            }
             if (ctl_ != Ctl::None)
                 break; // break / continue / return: unwind to the enclosing loop or procedure
         }

@@ -168,6 +168,44 @@ TEST_CASE("Clock groups with get_clocks and plain lists", "[constraints]") {
     CHECK(p.set.groups[1].groups[1] == std::vector<std::string>{"d*"});
 }
 
+TEST_CASE("Detached clock group options do not apply a partial declaration", "[constraints]") {
+    FakeResolver r;
+    auto broken = parse("set_clock_groups -asynchronous -group [get_clocks a]\r\n"
+                        "  -group [create_clock -name skipped -period 8]\r\n"
+                        "  -group\\\r\n"
+                        "    {c}; create_clock -name retained -period 10\r\n", r);
+    CHECK(broken.set.groups.empty());
+    REQUIRE(broken.set.clocks.size() == 1);
+    CHECK(broken.set.clocks.front().name == "retained");
+    REQUIRE(broken.diags.size() == 1);
+    CHECK(broken.diags.front().code == "CON-CLOCK-GROUP-CONTINUATION");
+    CHECK(broken.diags.front().severity == Severity::Warning);
+    CHECK(broken.diags.front().location.line == 1);
+
+    auto continued = parse("set_clock_groups -asynchronous -group a \\\r\n"
+                           "  -group {b}\r\n", r);
+    REQUIRE(continued.set.groups.size() == 1);
+    CHECK(continued.set.groups.front().groups == std::vector<std::vector<std::string>>{{"a"}, {"b"}});
+    CHECK(continued.diags.empty());
+
+    auto separated = parse("set_clock_groups -asynchronous -group a;\n"
+                           "-group b\n"
+                           "set_clock_groups -asynchronous -group c\n"
+                           "# a separate command below\n"
+                           "-group d\n", r);
+    CHECK(separated.set.groups.size() == 2);
+    CHECK(separated.countCode("CON-CLOCK-GROUP-CONTINUATION") == 0);
+    CHECK(separated.countCode("CON-UNKNOWN-COMMAND") == 2);
+
+    auto procedure = parse("proc -group {name} {create_clock -name $name -period 10}\n"
+                           "set_clock_groups -asynchronous -group a\n"
+                           "-group retained\n", r);
+    CHECK(procedure.diags.empty());
+    CHECK(procedure.set.groups.size() == 1);
+    REQUIRE(procedure.set.clocks.size() == 1);
+    CHECK(procedure.set.clocks.front().name == "retained");
+}
+
 TEST_CASE("Generated clocks", "[constraints]") {
     FakeResolver r;
     auto p = parse("create_generated_clock -name div2 -source [get_ports clk] -divide_by 2 [get_ports clk_b]\n"
