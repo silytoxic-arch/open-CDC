@@ -70,7 +70,12 @@ std::optional<std::int64_t> dayNumber(std::string_view s) noexcept {
         return v;
     };
     const auto y = num(0, 4), m = num(5, 2), d = num(8, 2);
-    if (!y || !m || !d || *m < 1 || *m > 12 || *d < 1 || *d > 31)
+    if (!y || !m || !d || *m < 1 || *m > 12 || *d < 1)
+        return std::nullopt;
+    constexpr unsigned daysInMonth[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = *y % 4 == 0 && (*y % 100 != 0 || *y % 400 == 0);
+    const unsigned maxDay = daysInMonth[*m - 1] + (*m == 2 && leap ? 1u : 0u);
+    if (*d > maxDay)
         return std::nullopt;
     return daysFromCivil(*y, *m, *d);
 }
@@ -82,6 +87,10 @@ std::string_view waiverState(const WaiverRecord& w) noexcept {
     if (w.uses == 0)
         return "unused";
     return w.expiresInDays >= 0 ? "expiring" : "active";
+}
+
+bool isValidWaiverDate(std::string_view date) noexcept {
+    return dayNumber(date).has_value();
 }
 
 std::optional<std::int64_t> daysBetween(std::string_view from, std::string_view to) noexcept {

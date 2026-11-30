@@ -5,6 +5,12 @@
 
 ---
 
+## 当前实现导读（0.96.1）
+
+`src/cli` 和 `src/gui` 共用 `engine::AnalysisSession`。工程导入和配置由 `src/engine` 处理。Verilog/SystemVerilog 由 slang 展开，自研 VHDL 前端与其通过混合语言桥接汇入同一 Design IR。约束解释和时钟域推导分别由 `src/constraints` 和 `src/clock` 负责。路径搜索、同步结构识别、CDC-001～010 与豁免应用组成分析流水线，JSON、HTML、CSV 和桌面视图读取同一分析结果。CMake 在配置期验证核心和 CLI 的依赖图中没有 Qt。
+
+CLI 在共享分析完成后调用 `engine::evaluateAcceptance` 生成可选的 Strict CDC 判定。JSON 的 `acceptance.policyVersion` 标识门禁规则，`blockers` 列出触发条件。0.96.1 的策略为版本 2。结构识别、已检查的必要条件及待验证的协议或时序假设需要分别记录。当前开发与验证证据见 [开发计划](development-plan.md) 和 [验收清单](release-checklist.md)。以下章节保留各阶段的设计背景和实现记录。
+
 ## 0. 结论摘要
 
 | 问题 | 建议 |

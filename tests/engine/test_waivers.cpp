@@ -325,7 +325,7 @@ TEST_CASE("appendWaiver: creates a file, appends keeping the file's entries, ref
     noSelector.fingerprint.clear();
     CHECK(!engine::appendWaiver(own, noSelector, {}).empty());
     auto badDate = w;
-    badDate.expires = "2027-1-1";
+    badDate.expires = "2027-02-29";
     CHECK(!engine::appendWaiver(own, badDate, {}).empty());
     const auto other = dir.write("other.json", "{\"format\": \"opencdc-project\"}");
     CHECK(engine::appendWaiver(other, w, {}).find("not an OpenCDC waiver file") != std::string::npos);
@@ -447,6 +447,10 @@ TEST_CASE("Dates: days between two YYYY-MM-DD dates", "[waiver]") {
     CHECK(rules::daysBetween("2027-01-01", "2026-12-31") == -1);
     CHECK(!rules::daysBetween("2026-13-01", "2026-12-01"));
     CHECK(!rules::daysBetween("2026-1-1", "2026-12-01"));
+    CHECK(rules::isValidWaiverDate("2000-02-29"));
+    CHECK_FALSE(rules::isValidWaiverDate("2100-02-29"));
+    CHECK_FALSE(rules::isValidWaiverDate("2027-04-31"));
+    CHECK_FALSE(rules::isValidWaiverDate("2027-01-00"));
 }
 
 TEST_CASE("Waivers about to expire are reported (WAIVER-EXPIRING)", "[waiver]") {
