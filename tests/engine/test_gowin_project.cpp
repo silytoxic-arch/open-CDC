@@ -612,13 +612,18 @@ TEST_CASE("Arora V PLL static bypasses and cascades retain the reference clock",
 module top(input ref_clk, aux_clk, input d, output reg s, a, b, c, e, f);
 wire pre, post, cascade, post6, pre4;
 PLL #(.FCLKIN("50"), .MDIV_SEL(16), .ODIV0_SEL(5), .ODIV0_FRAC_SEL(4),
-      .CLK0_IN_SEL(1), .CLKOUT1_EN("TRUE"), .CLK1_OUT_SEL(1), .DYN_ODIV1_SEL("TRUE"),
-      .CLKOUT4_EN("TRUE"), .CLK4_IN_SEL(2'b01), .ODIV4_SEL(4),
-      .CLKOUT6_EN("TRUE"), .CLK6_OUT_SEL(1), .ODIV6_SEL(8)) pll (
+      .CLKOUT1_EN("TRUE"), .DYN_ODIV1_SEL("TRUE"), .CLKOUT4_EN("TRUE"), .ODIV4_SEL(4),
+      .CLKOUT6_EN("TRUE"), .ODIV6_SEL(8)) pll (
       .CLKIN(ref_clk), .CLKOUT0(pre), .CLKOUT1(post),
       .CLKOUT4(cascade), .CLKOUT6(post6));
-PLL #(.FCLKIN("50"), .CLKOUT4_EN("TRUE"), .CLK4_IN_SEL(2'b10), .ODIV4_SEL(6),
+defparam pll.CLK0_IN_SEL = 1'b1;
+defparam pll.CLK1_OUT_SEL = 1'b1;
+defparam pll.CLK4_IN_SEL = 2'b01;
+defparam pll.CLK6_IN_SEL = 1'b0;
+defparam pll.CLK6_OUT_SEL = 1'b1;
+PLL #(.FCLKIN("50"), .CLKOUT4_EN("TRUE"), .ODIV4_SEL(6),
       .CLKFB_SEL("EXTERNAL")) ref_only (.CLKIN(ref_clk), .CLKOUT4(pre4));
+defparam ref_only.CLK4_IN_SEL = 2'b10;
 always @(posedge ref_clk) s <= d;
 always @(posedge pre) a <= s;
 always @(negedge post) b <= s;
