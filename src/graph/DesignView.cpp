@@ -26,7 +26,8 @@ std::tuple<std::uint32_t, std::uint32_t, std::uint32_t> padKey(InstanceId inst, 
 }
 } // namespace
 
-DesignView::DesignView(const Design& design) : design_(design) {
+DesignView::DesignView(const Design& design, const CancellationToken& cancel) : design_(design) {
+    cancel.checkpoint();
     bodies_.resize(design.bodies.size());
     // inout ports: driven from inside where the body (or a child, through its own
     // inout port) drives the bit, from outside otherwise (resolved below)
@@ -35,11 +36,13 @@ DesignView::DesignView(const Design& design) : design_(design) {
     };
     std::vector<InoutBinding> inoutBindings;
     for (std::size_t b = 0; b < design.bodies.size(); ++b) {
+        cancel.checkpoint();
         const ModuleBody& body = design.bodies[b];
         auto& idx = bodies_[b].drivers;
         idx.resize(body.nets.size());
 
         auto addSig = [&](const SigSpec& s, EntryKind kind, std::uint32_t index, std::uint32_t sub) {
+            cancel.checkpoint();
             std::uint32_t pos = 0;
             for (const auto& c : s.chunks()) {
                 if (!c.isConst())
@@ -117,6 +120,7 @@ DesignView::DesignView(const Design& design) : design_(design) {
     for (bool changed = true; changed;) {
         changed = false;
         for (std::size_t k = 0; k < inoutBindings.size(); ++k) {
+            cancel.checkpoint();
             const auto& ib = inoutBindings[k];
             const auto& ch = design.bodies[ib.body].children[ib.child];
             const auto& pb = ch.ports[ib.port];
@@ -140,6 +144,7 @@ DesignView::DesignView(const Design& design) : design_(design) {
     }
     // the other bits of inout ports come from outside
     for (std::size_t b = 0; b < design.bodies.size(); ++b) {
+        cancel.checkpoint();
         const ModuleBody& body = design.bodies[b];
         for (const auto& p : body.ports) {
             if (p.dir != PortDir::InOut)
@@ -160,6 +165,7 @@ DesignView::DesignView(const Design& design) : design_(design) {
     }
     for (auto& body : bodies_)
         for (auto& v : body.drivers) {
+            cancel.checkpoint();
             std::ranges::sort(v, {}, &Entry::lo);
             std::uint32_t running = 0;
             for (auto& e : v) {
@@ -170,22 +176,26 @@ DesignView::DesignView(const Design& design) : design_(design) {
 
     children_.resize(design.instances.size());
     for (std::size_t i = 0; i < design.instances.size(); ++i) {
+        cancel.checkpoint();
         const auto& node = design.instances[i];
         children_[i].assign(design.body(node.body).children.size(), InstanceId{});
         totalRegisters_ += design.body(node.body).registers.size();
     }
     latchBase_.resize(design.instances.size());
     for (std::size_t i = 0; i < design.instances.size(); ++i) {
+        cancel.checkpoint();
         latchBase_[i] = totalLatches_;
         totalLatches_ += design.body(design.instances[i].body).latches.size();
     }
     for (std::size_t i = 0; i < design.instances.size(); ++i) {
+        cancel.checkpoint();
         const auto& node = design.instances[i];
         if (node.parent.valid())
             children_[node.parent.index()][node.childIndex] = InstanceId{static_cast<std::uint32_t>(i)};
     }
     // tristate pads: bits of a top instance's inout ports assigned 'z or (oe ? d : 'z)
     for (std::size_t i = 0; i < design.instances.size(); ++i) {
+        cancel.checkpoint();
         const auto& node = design.instances[i];
         if (node.parent.valid())
             continue;

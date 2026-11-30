@@ -1866,6 +1866,8 @@ public:
         Command cmd;
         Value last;
         for (;;) {
+            if (options_.cancellation)
+                options_.cancellation->checkpoint();
             std::string error;
             if (!tok.next(cmd, error))
                 break;
