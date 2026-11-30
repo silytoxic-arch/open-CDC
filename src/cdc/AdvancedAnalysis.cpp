@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -1691,12 +1692,44 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
         auto w = it->second.find(kWhole);
         return w == it->second.end() ? 0 : w->second;
     };
-    std::map<StageRef, std::vector<std::size_t>> lastByBit(lastOf.begin(), lastOf.end());
-    auto plainLabel = [&](std::uint32_t node, std::uint32_t bit) {
+    std::unordered_map<std::size_t, std::set<std::uint32_t>> meetingBits;
+    auto isMeetingBit = [&](std::size_t reg, std::uint32_t bit) {
+        const auto found = meetingBits.find(reg);
+        return found != meetingBits.end() && (found->second.contains(kWhole) || found->second.contains(bit));
+    };
+    // Preserve the other bits of a packed register when one bit has already met.
+    auto forwardedLabels = [&](std::size_t reg, std::uint32_t lo, std::uint32_t hi, bool stopAtMeetingBits) {
+        const auto source = labels.find(reg);
+        if (source == labels.end())
+            return 0U;
+        const auto& bits = source->second;
+        const auto stopped = stopAtMeetingBits ? meetingBits.find(reg) : meetingBits.end();
+        std::uint32_t read = wholeOf(reg);
+        if (stopped != meetingBits.end()) {
+            const auto& blocked = stopped->second;
+            if (blocked.contains(kWhole))
+                return 0U;
+            if (read != 0) {
+                const auto covered = std::distance(blocked.lower_bound(lo), blocked.upper_bound(hi));
+                if (static_cast<std::uint64_t>(covered) == static_cast<std::uint64_t>(hi) - lo + 1)
+                    read = 0;
+            }
+        }
+        for (auto it = bits.lower_bound(lo); it != bits.end() && it->first <= hi; ++it)
+            if (stopped == meetingBits.end() || !stopped->second.contains(it->first))
+                read = sets.unite(read, it->second);
+        return read;
+    };
+    auto finalStageLabels = [&](std::size_t reg, std::uint32_t lo, std::uint32_t hi) {
         std::uint32_t id = 0;
-        if (auto it = lastByBit.find({node, bit}); it != lastByBit.end())
-            for (const auto pi : it->second)
-                id = sets.unite(id, sets.single(pi));
+        for (auto it = lastOf.lower_bound({reg, lo}); it != lastOf.end() && it->first.first == reg &&
+                                                     it->first.second <= hi; ++it)
+            for (const auto path : it->second)
+                id = sets.unite(id, sets.single(path));
+        return id;
+    };
+    auto plainLabel = [&](std::uint32_t node, std::uint32_t bit) {
+        auto id = finalStageLabels(node, bit, bit);
         if (auto it = labels.find(node); it != labels.end()) {
             if (auto b = it->second.find(bit); b != it->second.end())
                 id = sets.unite(id, b->second);
@@ -1715,17 +1748,20 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
     std::map<StageRef, std::vector<std::uint32_t>> familyMemo;
     std::set<StageRef> inProgress;
     std::size_t evalDomainOf = 0; // register whose clock domain the walk is in
+    std::optional<std::uint32_t> outputDepth;
     ops.leaf = [&](std::uint32_t node, std::uint32_t bit) -> std::vector<std::uint32_t> {
         // labels only mean something inside the destination domain
         if (st.domain[node] != st.domain[evalDomainOf])
             return {0};
+        if (outputDepth && (*outputDepth == 0 || isMeetingBit(node, bit)))
+            return {member(finalStageLabels(node, bit, bit), 0)};
         const StageRef ref{node, bit};
         if (auto it = familyMemo.find(ref); it != familyMemo.end())
             return it->second;
         const std::uint32_t plain = member(plainLabel(node, bit), 0);
         // synchronizer outputs, unlabeled registers, latches, loops and deep
         // register nesting: as is
-        if (plain == 0 || lastByBit.contains(ref) || !st.isRegister(node) || !labels.contains(node) ||
+        if (plain == 0 || lastOf.contains(ref) || !st.isRegister(node) || !labels.contains(node) ||
             inProgress.contains(ref) || inProgress.size() >= 2)
             return {plain};
         inProgress.insert(ref);
@@ -1765,13 +1801,21 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
         familyMemo.emplace(ref, out);
         return out;
     };
-    auto meeting = [&](std::size_t reg) {
+    struct MeetingSet {
+        std::uint32_t labels;
+        std::uint32_t depth;
+    };
+    auto addMeeting = [](std::vector<MeetingSet>& meetings, std::uint32_t set, std::uint32_t depth) {
+        if (std::ranges::find(meetings, set, &MeetingSet::labels) == meetings.end())
+            meetings.push_back({set, depth});
+    };
+    std::map<std::size_t, std::vector<MeetingSet>> points; // register -> label sets of its meeting bits
+    auto meeting = [&](std::size_t reg, std::uint32_t depth) {
         evalDomainOf = reg;
-        std::vector<std::uint32_t> out;
         const auto bl = labels[reg]; // copy: lookups below may add entries
         const auto whole = bl.contains(kWhole) ? bl.at(kWhole) : 0U;
         for (const auto& [bit, id] : bl) {
-            if (bit == kWhole && bl.size() > 1)
+            if (isMeetingBit(reg, bit) || (bit == kWhole && bl.size() > 1))
                 continue;
             const auto all = sets.unite(id, whole);
             if (!meets(all))
@@ -1781,65 +1825,130 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
                     for (const auto m : *fam) {
                         // a refinement of the union found by the propagation, never more
                         const auto l = sets.intersect(sets.unite(members[m].first, whole), all);
-                        if (meets(l) && std::ranges::find(out, l) == out.end())
-                            out.push_back(l);
+                        if (meets(l)) {
+                            addMeeting(points[reg], l, depth);
+                            meetingBits[reg].insert(bit);
+                        }
                     }
                     continue;
                 }
-            if (std::ranges::find(out, all) == out.end())
-                out.push_back(all);
+            addMeeting(points[reg], all, depth);
+            meetingBits[reg].insert(bit);
         }
-        return out;
     };
 
-    std::map<std::size_t, std::vector<std::uint32_t>> points; // register -> label sets of its meeting bits
-    std::unordered_map<std::size_t, std::uint32_t> pointDepth;
-    for (const auto reg : frontier)
-        if (auto m = meeting(reg); !m.empty()) {
-            points.emplace(reg, std::move(m));
-            pointDepth.emplace(reg, 0);
+    auto clearFamilies = [&] {
+        familyMemo.clear();
+        for (auto& [key, cache] : familyCaches)
+            cache.clear();
+    };
+    std::map<std::size_t, std::vector<MeetingSet>> outputPoints; // output bit index -> meeting label sets
+    auto inspectOutputs = [&](std::uint32_t depth) {
+        clearFamilies();
+        outputDepth = depth;
+        for (std::size_t index = 0; index < outputs.size(); ++index) {
+            st.checkpoint();
+            const auto& out = outputs[index];
+            std::vector<std::pair<std::size_t, std::uint32_t>> byDomain;
+            ConeEntry scratch;
+            for (const auto& source : st.sg.entries(out.input, scratch)) {
+                auto read = finalStageLabels(source.node, source.lo, source.hi);
+                if (depth != 0)
+                    read = sets.unite(read, forwardedLabels(source.node, source.lo, source.hi, true));
+                if (read == 0)
+                    continue;
+                auto group = std::ranges::find_if(byDomain, [&](const auto& entry) {
+                    return st.domain[entry.first] == st.domain[source.node];
+                });
+                if (group == byDomain.end())
+                    group = byDomain.emplace(byDomain.end(), source.node, 0);
+                group->second = sets.unite(group->second, read);
+            }
+            for (const auto& [reg, labelsAtOutput] : byDomain) {
+                if (!meets(labelsAtOutput))
+                    continue;
+                evalDomainOf = reg;
+                const auto root = st.view.padInternal(out.port).value_or(out.port);
+                if (const auto alternatives = st.sg.bitAlternatives(root, ops, cacheFor(reg))) {
+                    for (const auto m : *alternatives) {
+                        const auto l = sets.intersect(members[m].first, labelsAtOutput);
+                        if (meets(l))
+                            addMeeting(outputPoints[index], l, depth);
+                    }
+                }
+                else
+                    addMeeting(outputPoints[index], labelsAtOutput, depth);
+            }
         }
+        outputDepth.reset();
+        clearFamilies();
+    };
 
-    // Forward propagation through destination-domain registers up to depth K.
-    for (std::uint32_t depth = 1; depth <= st.opt.reconvergenceDepth && !frontier.empty(); ++depth) {
+    auto propagate = [&](const std::vector<std::size_t>& current, bool forOutput) {
+        struct PendingLabels {
+            std::size_t reg;
+            std::uint32_t lo, hi, labels;
+        };
         std::vector<std::uint32_t> query;
-        for (const auto reg : frontier)
-            if (!points.contains(reg)) // report the first meeting point only
+        for (const auto reg : current)
+            if (forOutput || !points.contains(reg))
                 query.push_back(SeqGraph::registerNode(reg));
         std::ranges::sort(query);
         st.queryConsumers(query);
         std::vector<std::size_t> next;
+        std::vector<PendingLabels> propagated;
         for (const auto n : query) {
             st.checkpoint();
             const std::size_t reg = n;
-            const BitLabels src = labels[reg];
-            const auto whole = src.contains(kWhole) ? src.at(kWhole) : 0U;
             for (const auto& c : st.consumersOf(reg)) {
                 if (c.pin == Pin::AsyncReset || st.domain[c.reg] != st.domain[reg] || c.reg == reg)
                     continue;
-                // Union of the labels of the bits read.
-                std::uint32_t read = whole;
-                for (auto it = src.lower_bound(c.lo); it != src.end() && it->first <= c.hi; ++it)
-                    read = sets.unite(read, it->second);
+                const auto read = forwardedLabels(reg, c.lo, c.hi, forOutput);
                 if (read == 0)
                     continue;
                 const auto [lo, hi] = pinRange(c);
-                if (addSet(c.reg, lo, hi, read))
+                if (forOutput)
+                    propagated.push_back({c.reg, lo, hi, read});
+                else if (addSet(c.reg, lo, hi, read))
                     next.push_back(c.reg);
             }
         }
+        // The output depth counts actual registers, so apply each output wave together.
+        for (const auto& change : propagated) {
+            st.checkpoint();
+            if (addSet(change.reg, change.lo, change.hi, change.labels))
+                next.push_back(change.reg);
+        }
         std::ranges::sort(next);
         next.erase(std::unique(next.begin(), next.end()), next.end());
-        familyMemo.clear(); // labels grew
-        for (auto& [k, c] : familyCaches)
-            c.clear();
-        for (const auto reg : next)
+        return next;
+    };
+
+    // Only the output pass needs the earlier label sets at each depth.
+    const bool followOutputRegisters = !outputs.empty() && !frontier.empty() && st.opt.reconvergenceDepth != 0;
+    auto outputLabels = followOutputRegisters ? labels : decltype(labels){};
+    auto outputFrontier = followOutputRegisters ? frontier : std::vector<std::size_t>{};
+    for (const auto reg : frontier)
+        meeting(reg, 0);
+    for (std::uint32_t depth = 1; depth <= st.opt.reconvergenceDepth && !frontier.empty(); ++depth) {
+        frontier = propagate(frontier, false);
+        clearFamilies(); // labels grew
+        for (const auto reg : frontier)
             if (!points.contains(reg))
-                if (auto m = meeting(reg); !m.empty()) {
-                    points.emplace(reg, std::move(m));
-                    pointDepth.emplace(reg, depth);
-                }
-        frontier = std::move(next);
+                meeting(reg, depth);
+    }
+
+    // A direct output adds no register level. The outputs of the first readers
+    // are one level past the final synchronizer stage.
+    inspectOutputs(0);
+    if (followOutputRegisters) {
+        labels = std::move(outputLabels);
+        inspectOutputs(1);
+        for (std::uint32_t depth = 2; depth <= st.opt.reconvergenceDepth && !outputFrontier.empty(); ++depth) {
+            outputFrontier = propagate(outputFrontier, true);
+            if (!outputFrontier.empty())
+                inspectOutputs(depth);
+        }
     }
 
     // Pointers, requests and acknowledges of FIFOs and handshakes: signals the
@@ -1856,25 +1965,32 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
     };
 
     // Each path gets one record per meeting point, listing at most kMaxListed partners.
-    auto reportMeeting = [&](const std::string& name, const SourceLocation& location, std::uint32_t depth,
-                             const std::vector<std::uint32_t>& meetingSets, bool topLevelOutput) {
-        std::unordered_map<std::size_t, std::vector<std::size_t>> listed;
-        std::unordered_map<std::size_t, std::size_t> counted;
-        for (const auto id : meetingSets) {
-            const auto& l = sets.get(id);
+    auto reportMeeting = [&](const std::string& name, const SourceLocation& location,
+                             const std::vector<MeetingSet>& meetingSets, bool topLevelOutput) {
+        struct Partners {
+            std::vector<std::size_t> listed;
+            std::size_t count = 0;
+            std::uint32_t depth = std::numeric_limits<std::uint32_t>::max();
+        };
+        std::unordered_map<std::size_t, Partners> partners;
+        for (const auto& meetingSet : meetingSets) {
+            const auto& l = sets.get(meetingSet.labels);
             const auto counts = partnerCounts(l);
             for (std::size_t i = 0; i < l.size(); ++i) {
                 if (counts[i] == 0)
                     continue;
                 const auto pa = l[i];
-                auto& shown = listed[pa];
+                auto& details = partners[pa];
+                auto& shown = details.listed;
                 for (std::size_t k = 0; k < l.size() && shown.size() < kMaxListed; ++k)
                     if (related(pa, l[k]) && std::ranges::find(shown, l[k]) == shown.end())
                         shown.push_back(l[k]);
-                counted[pa] = std::max(counted[pa], counts[i]); // over all meeting bits (lower bound)
+                details.count = std::max(details.count, counts[i]); // over all meeting bits (lower bound)
+                details.depth = std::min(details.depth, meetingSet.depth);
             }
         }
-        for (auto& [pa, shown] : listed) {
+        for (auto& [pa, details] : partners) {
+            auto& shown = details.listed;
             if (shown.empty() || paths[pa].reconvergences.size() >= 4)
                 continue;
             // inside one asynchronous FIFO or handshake the synchronized
@@ -1895,69 +2011,22 @@ void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
             Reconvergence rv;
             rv.at = name;
             rv.loc = location;
-            rv.depth = depth;
+            rv.depth = details.depth;
             rv.topLevelOutput = topLevelOutput;
             std::ranges::sort(shown);
             rv.paths = std::move(shown);
-            rv.partners = std::max(counted[pa], rv.paths.size());
+            rv.partners = std::max(details.count, rv.paths.size());
             paths[pa].reconvergences.push_back(std::move(rv));
         }
     };
     for (const auto& [reg, meetingSets] : points)
-        reportMeeting(nodes[reg].name, nodes[reg].loc, pointDepth.at(reg), meetingSets, false);
-
-    // A combinational output can read the final stages without an internal sampling register.
-    // Consider each bit separately and reuse the same alternative evaluation for muxes and gates.
-    familyCaches.clear();
-    ops.leaf = [&](std::uint32_t node, std::uint32_t bit) -> std::vector<std::uint32_t> {
-        std::uint32_t id = 0;
-        if (st.isRegister(node) && st.domain[node] == st.domain[evalDomainOf])
-            if (auto it = lastOf.find({node, bit}); it != lastOf.end())
-                for (const auto path : it->second)
-                    id = sets.unite(id, sets.single(path));
-        return {member(id, 0)};
-    };
-    std::size_t outputPoints = 0;
-    for (const auto& out : outputs) {
+        reportMeeting(nodes[reg].name, nodes[reg].loc, meetingSets, false);
+    for (const auto& [index, meetingSets] : outputPoints) {
         st.checkpoint();
-        std::vector<std::pair<std::size_t, std::uint32_t>> byDomain;
-        ConeEntry scratch;
-        for (const auto& source : st.sg.entries(out.input, scratch)) {
-            auto stage = lastOf.lower_bound({source.node, source.lo});
-            if (stage == lastOf.end() || stage->first.first != source.node || stage->first.second > source.hi)
-                continue;
-            auto group = std::ranges::find_if(byDomain, [&](const auto& entry) {
-                return st.domain[entry.first] == st.domain[source.node];
-            });
-            if (group == byDomain.end())
-                group = byDomain.emplace(byDomain.end(), source.node, 0);
-            for (; stage != lastOf.end() && stage->first.first == source.node && stage->first.second <= source.hi;
-                 ++stage)
-                for (const auto path : stage->second)
-                    group->second = sets.unite(group->second, sets.single(path));
-        }
-        std::vector<std::uint32_t> meetingSets;
-        for (const auto& [reg, labelsAtOutput] : byDomain) {
-            if (!meets(labelsAtOutput))
-                continue;
-            evalDomainOf = reg;
-            const auto root = st.view.padInternal(out.port).value_or(out.port);
-            if (const auto alternatives = st.sg.bitAlternatives(root, ops, cacheFor(reg))) {
-                for (const auto m : *alternatives) {
-                    const auto l = sets.intersect(members[m].first, labelsAtOutput);
-                    if (meets(l) && std::ranges::find(meetingSets, l) == meetingSets.end())
-                        meetingSets.push_back(l);
-                }
-            }
-            else
-                meetingSets.push_back(labelsAtOutput);
-        }
-        if (meetingSets.empty())
-            continue;
-        ++outputPoints;
-        reportMeeting(st.view.name(out.port), st.view.bodyOf(out.port.inst).net(out.port.net).loc, 0, meetingSets, true);
+        const auto port = outputs[index].port;
+        reportMeeting(st.view.name(port), st.view.bodyOf(port.inst).net(port.net).loc, meetingSets, true);
     }
-    st.result->stats.reconvergencePoints = points.size() + outputPoints;
+    st.result->stats.reconvergencePoints = points.size() + outputPoints.size();
 }
 
 // ----------------------------------------------------------------------

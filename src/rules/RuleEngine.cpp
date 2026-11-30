@@ -200,7 +200,8 @@ public:
             "the combination can see a state the source never had.",
             "Two or more recognized synchronizer chains with different first stages, whose source clocks are the "
             "same or synchronous, whose outputs meet in one destination register within the configured number of "
-            "register levels (option reconvergenceDepth, default 2), or directly at one top-level output bit.",
+            "register levels (option reconvergenceDepth, default 2), or at one combinational top-level output bit "
+            "within the same register-level limit.",
             Severity::Warning,
             "Bits of one Gray-coded or toggle synchronizer count as one synchronizer. Signals that are logically "
             "independent (never compared or decoded together) are reported if they meet in one register; review "
@@ -223,7 +224,8 @@ public:
                           (total > others.size() ? " and " + std::to_string(total - others.size()) + " other(s)" : "") +
                           " at '" + rv.at + "'";
         if (rv.topLevelOutput)
-            msg += " (top-level output)";
+            msg += rv.depth == 0 ? " (top-level output)"
+                                 : " (top-level output after " + std::to_string(rv.depth) + " register level(s))";
         else
             msg += rv.depth == 0 ? " (first register after the synchronizers)"
                                  : " (" + std::to_string(rv.depth) + " register level(s) after the synchronizers)";

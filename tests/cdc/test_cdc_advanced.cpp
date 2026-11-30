@@ -424,6 +424,35 @@ TEST_CASE("CDC-005 negative: unrelated source clocks, packed bits, one synchroni
     CHECK(analyze(reconv("y <= {sa2, m2}"), kAsync3).hits("CDC-005") == 0);
 }
 
+TEST_CASE("CDC-005 tracks a packed output path after another bit has already reconverged", "[CDC-005]") {
+    auto r = analyze(R"(
+module top(input clk_a, clk_b, x, z, enable, output same, output mixed);
+    reg a, b, a1, a2, b1, b2, gate;
+    reg [1:0] held;
+    always @(posedge clk_a) begin a <= x; b <= z; end
+    always @(posedge clk_b) begin
+        a1 <= a; a2 <= a1;
+        b1 <= b; b2 <= b1;
+        gate <= enable;
+        held <= {a2 & gate, a2 & b2};
+    end
+    assign same = held[0];
+    assign mixed = held[1] ^ b2;
+endmodule
+)", kAsync3);
+    const auto& a = r.path("top.a", "top.a1");
+    const auto& b = r.path("top.b", "top.b1");
+    for (const auto* path : {&a, &b}) {
+        REQUIRE(path->reconvergences.size() == 2);
+        CHECK(path->reconvergences[0].at == "top.held");
+        CHECK_FALSE(path->reconvergences[0].topLevelOutput);
+        CHECK(path->reconvergences[1].at == "top.mixed");
+        CHECK(path->reconvergences[1].topLevelOutput);
+        CHECK(path->reconvergences[1].depth == 1);
+    }
+    CHECK(r.cdc->stats.reconvergencePoints == 2);
+}
+
 namespace {
 
 // Analog Devices register read-back: synchronized status words of several

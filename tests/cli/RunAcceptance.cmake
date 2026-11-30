@@ -280,6 +280,39 @@ endif()
 run_case(output-reconvergence/output_exclusive 0 --require-clean)
 run_case(output-reconvergence/output_independent 0 --require-clean)
 
+file(READ "${rejoin_work}/clocks.sdc" rejoin_clocks)
+file(WRITE "${rejoin_work}/pipelined.sdc" "${rejoin_clocks}set_input_delay -clock clk_b 0 [get_ports {mask sel}]\n")
+foreach(case IN ITEMS pipelined_rejoin:0 pipelined_rejoin:1 pipelined_deep:1 pipelined_deep:2 pipelined_packed:2 pipelined_packed:3
+                      pipelined_exclusive:2 pipelined_independent:2)
+    string(REPLACE ":" ";" fields "${case}")
+    list(GET fields 0 top)
+    list(GET fields 1 depth)
+    file(WRITE "${rejoin_work}/${top}-${depth}.ocdc.json"
+        "{\"format\":\"opencdc-project\",\"version\":1,\"top\":\"${top}\","
+        "\"sources\":[\"rejoin.v\"],\"constraints\":[\"pipelined.sdc\"],\"options\":{\"reconvergenceDepth\":${depth}}}\n")
+endforeach()
+
+foreach(case IN ITEMS pipelined_rejoin-0 pipelined_deep-1 pipelined_packed-2 pipelined_exclusive-2 pipelined_independent-2)
+    run_case(output-reconvergence/${case} 0 --require-clean)
+endforeach()
+foreach(case IN ITEMS pipelined_rejoin-1 pipelined_deep-2 pipelined_packed-3)
+    expect_blocked(output-reconvergence/${case} 5 paths-at-risk)
+    string(REGEX REPLACE "-[0-9]+$" "" top "${case}")
+    string(REGEX REPLACE "^.*-" "" depth "${case}")
+    string(JSON rejoin_paths GET "${result}" cdc paths)
+    string(JSON rejoin_count LENGTH "${rejoin_paths}")
+    if(NOT rejoin_count EQUAL 2)
+        message(FATAL_ERROR "${case} should retain the original two crossings")
+    endif()
+    foreach(index RANGE 0 1)
+        string(JSON rejoin_hits GET "${rejoin_paths}" ${index} ruleHits)
+        if(NOT rejoin_hits MATCHES "CDC-005" OR
+           NOT rejoin_hits MATCHES "at '${top}.mismatch' \\(top-level output after ${depth} register level")
+            message(FATAL_ERROR "both crossings should report the output at the expected register depth")
+        endif()
+    endforeach()
+endforeach()
+
 file(WRITE "${WORK}/crossing.v" [=[
 module top(input a, b, input [7:0] d, output reg [7:0] q);
     reg [7:0] tx;

@@ -132,3 +132,7 @@ ctest --test-dir build/macos-cli --parallel 8 --output-on-failure --no-tests=err
 ## Gowin FIFO 占用量接口
 
 Tang Mega 138K Pro 的原始 SD 卡音频工程复现了 Gowin FIFO 写计数配置无法分析的问题。候选支持匹配公开封装的读写计数和单一常量近空阈值，并修正 FIFO 3.0 的深度编码。原始工程、端口时钟及回归范围见 [Gowin FIFO 阶段记录](progress/stage-gowin-fifo-status.md)。
+
+## 含流水寄存器的顶层输出重汇聚
+
+独立仿真确认，目的域增加一级流水寄存器会将错误输出推迟一拍。CDC-005 在配置的重汇聚深度内继续检查顶层组合输出，并保留独立输出位和互斥选择的判定。详见 [流水输出重汇聚阶段记录](progress/stage-pipelined-output-reconvergence.md)。
