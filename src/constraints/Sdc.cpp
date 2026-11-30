@@ -178,7 +178,12 @@ std::string_view gowinFlatInstanceName(std::string_view name) {
     if (!name.starts_with('\\') || name.find('/') == std::string_view::npos)
         return {};
     name.remove_prefix(1);
-    const auto end = name.find_first_of(" \t\r\n");
+    constexpr std::string_view whitespace = " \t\r\n";
+    const auto end = name.find_first_of(whitespace);
+    // A following generate-scope path is part of the name. An alias must
+    // never drop it and bind a pin on an unrelated child.
+    if (end != std::string_view::npos && name.find_first_not_of(whitespace, end) != std::string_view::npos)
+        return {};
     return name.substr(0, end);
 }
 

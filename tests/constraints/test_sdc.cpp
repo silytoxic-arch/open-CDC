@@ -341,10 +341,16 @@ module ambiguous(input clk);
     divider \phy/serdes/divider (.clk(clk), .CLKOUT());
     partial_phy phy(.clk(clk));
 endmodule
+module generated(input clk);
+    if (1'b1) begin : \phy/serdes/divider
+        divider child(.clk(clk), .CLKOUT());
+    end
+endmodule
 module top(input clk);
     local_alias only_alias(.clk(clk));
     preferred real_path(.clk(clk));
     ambiguous collision(.clk(clk));
+    generated generated_scope(.clk(clk));
 endmodule
 )", "top");
     graph::DesignView view(*b.design);
@@ -361,6 +367,7 @@ endmodule
     REQUIRE(direct.size() == 1);
     CHECK(direct[0].name == "real_path/phy/serdes/divider/CLKOUT");
     CHECK(gowin.pins("collision/phy/serdes/divider/CLKOUT", false, false).empty());
+    CHECK(gowin.pins("generated_scope/phy/serdes/divider/CLKOUT", false, false).empty());
 }
 
 TEST_CASE("Design resolver: ports of unpacked arrays are named per element, as in Vivado", "[constraints][array-port]") {
