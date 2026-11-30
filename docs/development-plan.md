@@ -114,3 +114,7 @@ ctest --test-dir build/macos-cli --parallel 8 --output-on-failure --no-tests=err
 ## 提前暴露的同步器输出
 
 独立 RTL 仿真确认第一拍旁路比正常第二拍早一个目的时钟采样。顶层输出的位级依赖现纳入同步链结构检查，Strict CDC 会阻断过早暴露的路径。后续优先扩展多比特重汇聚与异步复位的独立用例。详见 [输出旁路阶段记录](progress/stage-synchronizer-output-taps.md)。
+
+## 异步复位释放
+
+独立仿真确认复位极性与置位值分别可以破坏两拍复位链。CDC-006 检查各级的有效复位条件与释放值，给无法验证的路径保留审查状态。下一批独立用例优先验证多比特重汇聚。详见 [复位释放阶段记录](progress/stage-reset-release-verification.md)。

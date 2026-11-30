@@ -14,6 +14,10 @@
 
 补齐顶层输出在达到最小同步级数前读取链路时的结构检查。独立 RTL 仿真、严格门禁正反例和回归入口见 [输出旁路阶段记录](progress/stage-synchronizer-output-taps.md)。
 
+## 0.96.1 候选增量：异步复位释放
+
+复核复位链各级的有效复位条件与置位值，分别报告已确认的违规和待审查路径。独立仿真、严格验收和回归入口见 [复位释放阶段记录](progress/stage-reset-release-verification.md)。
+
 ## 0.94.0 开发交付验收记录
 
 范围：接手开发计划 P0–P3，以及语料回归暴露的多驱动漏报修复。下表区分本机实测和远端检查；合并以 [PR #1 全部检查通过](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 为门禁，不能用单一平台结果替代。包作为验证/交付产物，不代表已发布 GitHub Release。
