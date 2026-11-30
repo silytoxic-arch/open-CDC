@@ -118,3 +118,7 @@ ctest --test-dir build/macos-cli --parallel 8 --output-on-failure --no-tests=err
 ## 异步复位释放
 
 独立仿真确认复位极性与置位值分别可以破坏两拍复位链。CDC-006 检查各级的有效复位条件与释放值，给无法验证的路径保留审查状态。下一批独立用例优先验证多比特重汇聚。详见 [复位释放阶段记录](progress/stage-reset-release-verification.md)。
+
+## 顶层输出重汇聚
+
+故障注入仿真确认，两条独立同步链的采样周期相差一拍时，直接组合两者的顶层输出可产生错误结果。CDC-005 已覆盖同一目的域的末级同步器在顶层输出位上的组合依赖。后续独立用例继续验证多比特数据一致性以及输出前有额外寄存器的情况。详见 [输出重汇聚阶段记录](progress/stage-output-reconvergence.md)。
