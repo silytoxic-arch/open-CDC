@@ -683,6 +683,27 @@ endmodule
     REQUIRE(related->cdc);
     CHECK(related->cdc->stats.paths == 0);
 
+    const auto externalClockIpc = ipc + "USING_EXTERNAL_CLOCK=true\nRX_CLOCK_IN_FREQUENCY=40\n";
+    dir.write("dvi_tx.ipc", externalClockIpc);
+    const auto externalClock = run(cfg.value());
+    REQUIRE_FALSE(externalClock->hasErrors());
+    CHECK(count(*externalClock, "FE-GOWIN-IP-MODEL") == 1);
+    REQUIRE(externalClock->cdc);
+    CHECK(externalClock->cdc->stats.paths == 0);
+
+    for (const std::string_view unsupportedClock : {"USING_EXTERNAL_CLOCK=true\n",
+                                                    "USING_EXTERNAL_CLOCK=false\nRX_CLOCK_IN_FREQUENCY=40\n",
+                                                    "USING_EXTERNAL_CLOCK=true\nRX_CLOCK_IN_FREQUENCY=60\n"}) {
+        CAPTURE(unsupportedClock);
+        dir.write("dvi_tx.ipc", ipc + std::string(unsupportedClock));
+        const auto unsupported = run(cfg.value());
+        CHECK(unsupported->hasErrors());
+        CHECK_FALSE(unsupported->cdc);
+        CHECK(count(*unsupported, "FE-GOWIN-IP") == 1);
+        CHECK(count(*unsupported, "FE-GOWIN-IP-MODEL") == 0);
+    }
+
+    dir.write("dvi_tx.ipc", externalClockIpc);
     dir.write("dvi_tx.v", wrapper + "module another; endmodule\n");
     const auto modified = run(cfg.value());
     CHECK(modified->hasErrors());

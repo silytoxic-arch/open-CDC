@@ -143,4 +143,8 @@ Tang Mega 138K Pro 的原始 SD 卡音频工程复现了 Gowin FIFO 写计数配
 
 ## Cam2DVI FIFO 读输出寄存器
 
-Cam2DVI 的原始 FIFO 使用 B-SRAM 输出寄存器和读使能控制。候选可分析这个未改动的 FIFO，并保留读时钟域和两种使能模式的输出依赖。完整项目的 DVI TX、帧缓冲和 DDR3 PHY 仍有未支持的接口。详见 [读输出寄存器验证](progress/stage-gowin-registered-fifo.md)。
+Cam2DVI 的原始 FIFO 使用 B-SRAM 输出寄存器和读使能控制。候选可分析这个未改动的 FIFO，并保留读时钟域和两种使能模式的输出依赖。该阶段的整板检查记录了 DVI TX、帧缓冲和 DDR3 PHY 的导入问题。详见 [读输出寄存器验证](progress/stage-gowin-registered-fifo.md)。
+
+## Cam2DVI DVI TX 时钟配置
+
+Cam2DVI 的原始 DVI TX 封装已通过外部时钟配置验证。相同的 5:1 频率比在两种约束关系下分别产生 6 条及 0 条跨域路径。整板仍需支持帧缓冲和 DDR3 PHY。详见 [DVI TX 时钟验证](progress/stage-cam2dvi-dvi-clock-metadata.md)。

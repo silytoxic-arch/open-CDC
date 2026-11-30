@@ -170,6 +170,8 @@ The generated HDL is an abstraction for CDC analysis. First-word fall-through, a
 
 For the supported Gowin DVI TX 1.0 configuration, OpenCDC uses the adjacent IPC and checks the standalone protected Verilog wrapper against its public interface and wiring. The supported configuration has separate RGB and serial clock inputs, RGB888, and TLVDS output with I/O insertion disabled. A modified wrapper or unrecognized option is reported. Readable HDL takes precedence.
 
+The Cam2DVI generator also emits `USING_EXTERNAL_CLOCK=true` and `RX_CLOCK_IN_FREQUENCY=40` together for this wrapper. OpenCDC accepts that specific pair and derives the analysis clocks from the design and its constraints. See the [Cam2DVI DVI TX verification](progress/stage-cam2dvi-dvi-clock-metadata.md).
+
 The CDC model captures RGB and video control signals in the connected pixel clock domain and represents TMDS data launch in the connected serial clock domain. The differential clock output follows the pixel clock. A 5:1 frequency ratio alone does not establish synchrony. The model covers the explicit active-low reset input. TMDS encoding, DDR edge timing, and device global reset behavior are outside its scope. See the [Gowin IPUG938 manual](https://www.gowinsemi.com/upload/database_doc/2720/document/69cab0e35c660.pdf) and [stage 95](progress/stage-95.md).
 
 ## Microchip and Cologne Chip

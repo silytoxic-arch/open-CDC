@@ -5628,9 +5628,15 @@ Result<XciModel> modelFromGowinDviTx(std::string_view text, const std::string& s
     auto reject = [](const std::string& why) -> Result<XciModel> {
         return Diagnostic{"FE-GOWIN-IP", Severity::Error, "Gowin DVI TX configuration not modelled: " + why, {}, {}};
     };
-    const IpcFields required = {{"ipc_version", "4"}, {"type", "dvi_tx"}, {"version", "1.0"},
-                                {"file", stem}, {"DISABLE_IO_INSERTION", "true"}, {"ELVDS", "false"},
-                                {"TLVDS", "true"}, {"LANG", "0"}, {"Synthesis_tool", "GowinSynthesis"}};
+    IpcFields required = {{"ipc_version", "4"}, {"type", "dvi_tx"}, {"version", "1.0"},
+                          {"file", stem}, {"DISABLE_IO_INSERTION", "true"}, {"ELVDS", "false"},
+                          {"TLVDS", "true"}, {"LANG", "0"}, {"Synthesis_tool", "GowinSynthesis"}};
+    // The Cam2DVI generator emits these two fields together. Its serializer
+    // uses the connected clocks, with the same public wrapper as the base mode.
+    if (fields.contains("USING_EXTERNAL_CLOCK") || fields.contains("RX_CLOCK_IN_FREQUENCY")) {
+        required.emplace("USING_EXTERNAL_CLOCK", "true");
+        required.emplace("RX_CLOCK_IN_FREQUENCY", "40");
+    }
     for (const auto& [key, value] : required)
         if (!fields.contains(key) || fields.at(key) != value)
             return reject(key);

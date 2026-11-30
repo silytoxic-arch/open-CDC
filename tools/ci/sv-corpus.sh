@@ -153,9 +153,9 @@ printf '`define BUILD_DATE "261109"' > Atari800_MiSTer/build_id.v
 fetch_sparse TangNano-20K-example https://github.com/sipeed/TangNano-20K-example e23949a0a77381b94960cbc4e97a7c5e5ba8d222 nestang rgb_lcd/lcd_800_400/cross_bar hdmi
 # PicoTiny CPU and HDMI terminal, fetched only for analysis (not redistributed).
 fetch_sparse TangNano-9K-example https://github.com/sipeed/TangNano-9K-example c3b795799f23de91982be52db4273a8eea100cdb picotiny
-# OV5640 RGB camera, SD-card audio, and the Cam2DVI registered FIFO.
+# OV5640 RGB camera, SD-card audio, and the Cam2DVI FIFO and DVI TX.
 fetch_sparse TangMega-138KPro-example https://github.com/sipeed/TangMega-138KPro-example d3cebf1703f1bcd06dca8a53bf2b660c86a5ec16 \
-    dvp_rgb/ov5640_480_272 audio/audio_music cam2hdmi_alt/cam2dvi/src/fifo_top
+    dvp_rgb/ov5640_480_272 audio/audio_music cam2hdmi_alt/cam2dvi/src/fifo_top cam2hdmi_alt/cam2dvi/src/dvi_tx
 # f32c/f32c (BSD-2-Clause): the f32c SoC on the ULX3S (ECP5) from its Lattice Diamond project (.ldf), VHDL: a CPU
 # whose clocked processes AND several enables with the edge, a true dual-port RAM in a shared variable, a ROM read from
 # an SREC file, two EHXPLLL; the preference file (.lpf) blocks the paths between the CPU and the pixel clock; rtl/ only
@@ -652,6 +652,37 @@ check TangMega-138KPro-example/dvp_rgb/ov5640_480_272/ov5640_480_272.gprj "RTL  
 check TangMega-138KPro-example/audio/audio_music/audio_music.gprj "Clocks  : 3 \(78/78 registers resolved\).*10 source\(s\), 0 constraint file\(s\).*FE-GOWIN-IP-MODEL.*16 bits, depth 1024.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 6 crossing path\(s\), 2 synchronized, 4 unsynchronized.*4 path\(s\) at potential risk"
 bash "$SCRIPT_DIR/gowin-fifo-registered.sh" "$BIN" "$WORK/gowin-fifo-registered" \
     "$WORK/TangMega-138KPro-example" || fail=1
+# The unchanged TX wrapper uses the two connected clocks. Equal frequency
+# ratios give different CDC results for declared asynchronous and derived clocks.
+cat > cam2dvi_tx.v <<'VERILOG'
+module cam2dvi_tx(input pixel, serial, vs, hs, de, input [7:0] r, g, b,
+                  output clk_p, clk_n, output [2:0] data_p, data_n);
+DVI_TX_Top tx(.I_rst_n(1'b1), .I_serial_clk(serial), .I_rgb_clk(pixel),
+              .I_rgb_vs(vs), .I_rgb_hs(hs), .I_rgb_de(de),
+              .I_rgb_r(r), .I_rgb_g(g), .I_rgb_b(b), .O_tmds_clk_p(clk_p),
+              .O_tmds_clk_n(clk_n), .O_tmds_data_p(data_p), .O_tmds_data_n(data_n));
+endmodule
+VERILOG
+cat > cam2dvi_tx-base.sdc <<'SDC'
+create_clock -name pixel -period 13.468 [get_ports pixel]
+set_input_delay -clock pixel 0 [get_ports {r[*] g[*] b[*] vs hs de}]
+SDC
+cat > cam2dvi_tx-async.sdc <<'SDC'
+create_clock -name serial -period 2.6936 [get_ports serial]
+set_clock_groups -asynchronous -group pixel -group serial
+SDC
+cat > cam2dvi_tx-derived.sdc <<'SDC'
+create_generated_clock -name serial -source [get_ports pixel] -multiply_by 5 [get_ports serial]
+SDC
+for relation in async derived; do
+    cat > "cam2dvi_tx-$relation.ocdc.json" <<JSON
+{"format":"opencdc-project","version":1,"top":"cam2dvi_tx",
+ "sources":["cam2dvi_tx.v","TangMega-138KPro-example/cam2hdmi_alt/cam2dvi/src/dvi_tx/DVI_TX_Top.v"],
+ "constraints":["cam2dvi_tx-base.sdc","cam2dvi_tx-$relation.sdc"],"options":{"gowinPrimitives":true}}
+JSON
+done
+check cam2dvi_tx-async.ocdc.json "Clocks  : 2 \(7/7 registers resolved\).*FE-GOWIN-IP-MODEL.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 6 crossing path\(s\), 0 synchronized, 6 unsynchronized"
+check cam2dvi_tx-derived.ocdc.json "Clocks  : 2 \(7/7 registers resolved\).*FE-GOWIN-IP-MODEL.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 0 crossing path\(s\)"
 check TangNano-9K-example/picotiny/project/picotiny.gprj "RTL     : 45 module bodies, 330 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 3 \(330/330 registers resolved\).*built-in models used for vendor primitives: CLKDIV, ELVDS_OBUF, OSER10, SP, rPLL.*Summary : 0 error\(s\), 1 warning\(s\).*CDC     : 2 crossing path\(s\), 0 synchronized, 2 unsynchronized.*2 path\(s\) at potential risk"
 # Original Gowin RGB LCD project: no timing file, PLL parameters supply 33 MHz.
 check TangNano-20K-example/rgb_lcd/lcd_800_400/cross_bar/800_480_cross_bar.gprj "RTL     : 4 module bodies, 12 registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 2 \\(12/12 registers resolved\\).*period=30.303ns \\(33 MHz\\).*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 0 crossing path"
