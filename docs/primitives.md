@@ -158,6 +158,12 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 
 `DFF`, `DFFE` and the other Gowin flip-flop cells are not modelled; Gowin `IDDR`/`ODDR` are not modelled either: the names are the Xilinx cells.
 
+### Gowin FIFO IP
+
+OpenCDC can model a protected Gowin FIFO 3.0 from its adjacent IPC and matching public Verilog wrapper. The model covers independent clocks, equal-width standard reads, synchronized reset release, and selected occupancy ports. `Wnum` is registered in `WrClk`. `Rnum` and the single constant-threshold `Almost_Empty` flag are registered in `RdClk`. The generated interface follows the wrapper's port order and widths, including positional connections.
+
+The model preserves the write and read dependencies through synchronized Gray pointers. The generated HDL is an abstraction for CDC analysis. Alternate read modes, asymmetric widths, almost-full, dynamic or dual thresholds, and ECC are outside the supported configuration. An unrecognized configuration or wrapper produces a diagnostic. See the [Gowin IPUG105 manual](https://www.gowinsemi.com/upload/database_doc/2574/document/68dc39a49d8ad.pdf).
+
 ### Gowin DVI TX IP
 
 For the supported Gowin DVI TX 1.0 configuration, OpenCDC uses the adjacent IPC and checks the standalone protected Verilog wrapper against its public interface and wiring. The supported configuration has separate RGB and serial clock inputs, RGB888, and TLVDS output with I/O insertion disabled. A modified wrapper or unrecognized option is reported. Readable HDL takes precedence.

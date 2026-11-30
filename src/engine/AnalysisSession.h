@@ -49,6 +49,7 @@ struct AnalysisResult {
     std::vector<StageReport> stages;
 
     [[nodiscard]] bool hasErrors() const noexcept;
+    [[nodiscard]] bool wasCancelled() const noexcept;
     [[nodiscard]] std::size_t count(Severity severity) const noexcept;
     /// Rule hits with status Violation and this severity that are not waived.
     [[nodiscard]] std::size_t violations(Severity severity) const noexcept;

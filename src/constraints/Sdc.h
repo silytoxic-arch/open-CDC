@@ -310,6 +310,7 @@ struct SdcOptions {
     /// Quartus reads it. Plain names with '|' (Quartus hierarchy) are read so in
     /// any project.
     bool quartus = false;
+    const CancellationToken* cancellation = nullptr;
 };
 
 /// Reads the constraint files of one analysis into one ConstraintSet. All

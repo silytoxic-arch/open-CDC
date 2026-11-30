@@ -1,4 +1,40 @@
-# 0.94.0 开发交付验收记录
+# 开发候选验收记录
+
+## 0.96.1 Strict CDC 输入校验
+
+候选基线为 `8224bab`。本机 CLI、Qt、SV、VHDL/混合语言、Intel RX、NES 对照和规模复测已完成。macOS ARM64 DMG 和 TAR.GZ 已生成并通过完整性与解包运行验证。回归命令及范围见 [阶段 96.1](progress/stage-96.1.md)。
+
+跨平台 CI 和审查记录见 [PR #6](https://github.com/silytoxic-arch/open-CDC/pull/6)。正式发布另需干净环境的安装与升级、签名及授权证据，见 [商业交付与定价验证](commercial-readiness.md)。
+
+## 0.96.1 候选增量：翻转同步器事件保真
+
+使用独立 RTL 仿真复现目的端丢事件，对照基线严格门禁和固定真实工程的逐路径结果。相关回归、规模数据和适用范围见 [事件保真阶段记录](progress/stage-toggle-event-verification.md)。
+
+## 0.96.1 候选增量：同步器输出旁路
+
+补齐顶层输出在达到最小同步级数前读取链路时的结构检查。独立 RTL 仿真、严格门禁正反例和回归入口见 [输出旁路阶段记录](progress/stage-synchronizer-output-taps.md)。
+
+## 0.96.1 候选增量：异步复位释放
+
+复核复位链各级的有效复位条件与置位值，分别报告已确认的违规和待审查路径。独立仿真、严格验收和回归入口见 [复位释放阶段记录](progress/stage-reset-release-verification.md)。
+
+## 0.96.1 候选增量的顶层输出重汇聚
+
+记录独立同步链在顶层输出的重汇聚，包括双向端口的驱动侧。故障注入、互斥分支和现有工程对照见 [输出重汇聚阶段记录](progress/stage-output-reconvergence.md)。
+
+## 0.96.1 候选的 CDC 取消与重试
+
+验证取消延迟、取消结果的严格验收、图形界面重新运行及常规报告对照。详见 [取消与重试阶段记录](progress/stage-cdc-cancellation.md)。
+
+## 0.96.1 候选的前端、约束与建域取消
+
+验收检查阶段状态、取消后重试、混合语言临时文件清理及未取消运行的语料对照。详见 [前端与建域取消记录](progress/stage-pre-cdc-cancellation.md)。
+
+## 0.96.1 候选的 Gowin FIFO 占用量接口
+
+在原始 Tang Mega 138K Pro 音频工程中验证 Gowin FIFO 3.0 的写计数与近空标志，并用公开生成的网表核对端口时钟。原始 OV5640 工程的两个指针宽度已校正。详见 [Gowin FIFO 阶段记录](progress/stage-gowin-fifo-status.md)。
+
+## 0.94.0 开发交付验收记录
 
 范围：接手开发计划 P0–P3，以及语料回归暴露的多驱动漏报修复。下表区分本机实测和远端检查；合并以 [PR #1 全部检查通过](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 为门禁，不能用单一平台结果替代。包作为验证/交付产物，不代表已发布 GitHub Release。
 
