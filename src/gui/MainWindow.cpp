@@ -226,6 +226,7 @@ void MainWindow::createActions() {
     runAction_->setShortcut(Qt::Key_F5);
     cancelAction_ = analysisMenu->addAction(style()->standardIcon(QStyle::SP_MediaStop), tr("&Cancel"),
                                             controller_, &AnalysisController::cancel);
+    cancelAction_->setObjectName(QStringLiteral("cancelAnalysis"));
 
     viewMenu_ = menuBar()->addMenu(tr("&View"));
 
@@ -735,15 +736,22 @@ void MainWindow::onAnalysisStarted() {
 }
 
 void MainWindow::onAnalysisProgress(const QString& stage, double fraction) {
+    if (!controller_->isRunning())
+        return;
     statusLabel_->setText(stage);
     progressBar_->setValue(static_cast<int>(fraction * 100.0));
 }
 
 void MainWindow::onAnalysisFinished(AnalysisController::ResultPtr result) {
     progressBar_->setVisible(false);
-    lastResult_ = std::move(result);
-    if (lastResult_)
-        populateResult(*lastResult_);
+    if (result && result->wasCancelled()) {
+        statusLabel_->setText(tr("Analysis cancelled"));
+    }
+    else {
+        lastResult_ = std::move(result);
+        if (lastResult_)
+            populateResult(*lastResult_);
+    }
     updateActions();
 }
 

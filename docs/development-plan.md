@@ -92,3 +92,63 @@ ctest --test-dir build/macos-cli --parallel 8 --output-on-failure --no-tests=err
 ## 商业交付
 
 进入 0.96.0 后按 [商业交付与定价验证](commercial-readiness.md) 推进。先解决会造成客户 CI 误放行的分析验收问题，补齐分发材料与独立参考验证，再用有授权的客户项目验证交付和报价。兼容性功能继续按真实项目的缺口排序。
+
+
+## 2026-11-30 接管复核与开发顺序
+
+复核基线为 `8224babe645a64a9dcd793c3006dcc983db863f5`，主分支版本 0.96.0。沿用既有 C++20、Qt6、双 HDL 前端、统一 IR 和 10 条 CDC 规则。检查了构建预设、测试和交付脚本、导入与分析流水线、豁免及约束诊断、历史阶段报告和商业验收差距。根目录新增 [AGENTS.md](../AGENTS.md) 记录后续开发约定。以候选提交的实际结果和 [阶段记录](progress/stage-96.1.md) 为准。
+
+| 顺序 | 开发项 | 验收证据 |
+|---|---|---|
+| P0 | 修复 Strict CDC 对错误豁免、静默忽略约束选项和未验证协议的放行 | 正反例核对退出码、原因、报告可归档及豁免命中数。运行 CLI、Qt、真实工程回归并完成 PR 审查 |
+| P1 | 建立独立路径参考与故障注入 | 先覆盖异步单比特、缺级同步器、多比特汇聚和复位。按时钟对和端点记录预期，保留外部报告或独立审查证据 |
+| P2 | 以现有语料的真实缺口评估厂商支持 | 按可取得的 Arria 10 RX、Gowin FIFO 模式或 nEXO 配置排序。保留原始输入并验证接口与约束 |
+| P3–P4 | 大工程报告与跨平台质量 | [PR #5](https://github.com/silytoxic-arch/open-CDC/pull/5) 提供候选寄存器清单导出。独立评估大型工程的 GUI 响应、取消与稳定性 |
+| P5 | 安装、独立验收与商业准备 | 核对分发包、签名、产品与 Qt 授权。用授权试用记录成本及购买反馈，详见 [商业交付](commercial-readiness.md) |
+
+
+## 翻转同步器事件保真
+
+独立 RTL 仿真已覆盖事件间隔充足和两个事件落入同一目的采样间隔的正反例。OpenCDC 保留已识别的同步器结构，对事件间隔未验证的路径保留审查状态，并沿用严格策略的协议阻断项。下一批参考用例按独立单比特时钟对、缺级同步器、多比特汇聚及异步复位扩展。详见 [阶段记录](progress/stage-toggle-event-verification.md)。
+
+## 提前暴露的同步器输出
+
+独立 RTL 仿真确认第一拍旁路比正常第二拍早一个目的时钟采样。顶层输出的位级依赖现纳入同步链结构检查，Strict CDC 会阻断过早暴露的路径。后续优先扩展多比特重汇聚与异步复位的独立用例。详见 [输出旁路阶段记录](progress/stage-synchronizer-output-taps.md)。
+
+## 异步复位释放
+
+独立仿真确认复位极性与置位值分别可以破坏两拍复位链。CDC-006 检查各级的有效复位条件与释放值，给无法验证的路径保留审查状态。下一批独立用例优先验证多比特重汇聚。详见 [复位释放阶段记录](progress/stage-reset-release-verification.md)。
+
+## 顶层输出重汇聚
+
+故障注入仿真确认，两条独立同步链的采样周期相差一拍时，直接组合两者的顶层输出可产生错误结果。CDC-005 已覆盖同一目的域的末级同步器在顶层输出位上的组合依赖。后续独立用例继续验证多比特数据一致性以及输出前有额外寄存器的情况。详见 [输出重汇聚阶段记录](progress/stage-output-reconvergence.md)。
+
+## 大工程的 CDC 取消与重试
+
+对固定百万寄存器工程复现了取消请求被忽略、阶段仍显示完成的问题。现在 CDC 分析及规则与豁免阶段会检查取消，界面能从取消恢复到空闲并重新分析同一项目。详见 [取消与重试阶段记录](progress/stage-cdc-cancellation.md)。
+
+前端、设计索引、约束解释及建域也各自响应取消。各阶段在完成后发布结果，第三方解析库调用保留调用边界。详见 [前端与建域取消记录](progress/stage-pre-cdc-cancellation.md)。
+
+## Gowin FIFO 占用量接口
+
+Tang Mega 138K Pro 的原始 SD 卡音频工程复现了 Gowin FIFO 写计数配置无法分析的问题。候选支持匹配公开封装的读写计数和单一常量近空阈值，并修正 FIFO 3.0 的深度编码。原始工程、端口时钟及回归范围见 [Gowin FIFO 阶段记录](progress/stage-gowin-fifo-status.md)。
+
+## 含流水寄存器的顶层输出重汇聚
+
+独立仿真确认，目的域增加一级流水寄存器会将错误输出推迟一拍。CDC-005 在配置的重汇聚深度内继续检查顶层组合输出，并保留独立输出位和互斥选择的判定。详见 [流水输出重汇聚阶段记录](progress/stage-pipelined-output-reconvergence.md)。
+
+## 逐位同步后的顶层多位读取
+
+独立仿真确认，两位编码经过逐位同步后，顶层校验逻辑可能看到源端未发送的组合。CDC-008 已覆盖在同一目的域中直接或经配置范围内流水读取多个源位的顶层输出。详见 [多位输出阶段记录](progress/stage-multibit-output-incoherency.md)。
+
+## Cam2DVI FIFO 读输出寄存器
+
+Cam2DVI 的原始 FIFO 使用 B-SRAM 输出寄存器和读使能控制。候选可分析这个未改动的 FIFO，并保留读时钟域和两种使能模式的输出依赖。该阶段的整板检查记录了 DVI TX、帧缓冲和 DDR3 PHY 的导入问题。详见 [读输出寄存器验证](progress/stage-gowin-registered-fifo.md)。
+
+## Cam2DVI DVI TX 时钟配置
+
+Cam2DVI 的原始 DVI TX 封装已通过外部时钟配置验证。相同的 5:1 频率比在两种约束关系下分别产生 6 条及 0 条跨域路径。该阶段记录了帧缓冲和 DDR3 PHY 的导入缺口。详见 [DVI TX 时钟验证](progress/stage-cam2dvi-dvi-clock-metadata.md)。
+
+## Cam2DVI 视频帧缓冲网表
+
+原始布局布线后网表可从 Gowin 工程显式导入。帧缓冲报告覆盖摄像头到 DMA 和 DMA 到视频输出的存储体跨域。整板显式使用该网表后，DDR3 PHY 仍阻止分析。详见 [帧缓冲网表验证](progress/stage-gowin-frame-buffer-netlist.md)。

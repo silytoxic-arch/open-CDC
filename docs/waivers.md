@@ -46,7 +46,9 @@ A waiver file looks like this:
 | `destination` | at least one selector | Glob on the destination register's hierarchical name. |
 | `timingException` | at least one selector | Glob on the timing exception of the constraints that covers the crossing (a `set_false_path` or `set_max_delay -datapath_only`, written as `set_false_path (<file>:<line>)`; shown in the GUI, the reports and the JSON as `timingException`). `"*"` matches any crossing the designer excluded from timing, `"*sys_top.sdc:34*"` the one constraint. A crossing no exception covers never matches; output ports are not selected this way. CLI: `opencdc waive --timing-exception`; GUI: **Waive by timing exception...** in the Rule Violation Viewer (the rule of the selected hit and its constraint, by file name and line: `set_false_path (*sys_top.sdc:34)`; the dialog shows how many open hits it covers). |
 | `author` | no | Who reviewed the hit. |
-| `expires` | no | `YYYY-MM-DD`. From the day after this date, the waiver is no longer applied. |
+| `expires` | no | A valid calendar date in `YYYY-MM-DD` format. From the day after this date, the waiver is no longer applied. |
+
+Use JSON strings for IDs, reasons, selectors, authors and dates. Invalid field types reject the entry. Omitted selectors match any value within the scope of the entry’s other selectors.
 
 In globs, `*` matches any sequence of characters (including `.`), and `?` matches exactly one character. All other characters, including `[` and `]`, are literal, so `top.g[0].*` works as written.
 
@@ -61,7 +63,7 @@ A waiver for one rule hit (or one output crossing) can be written for you. It se
 
 Existing waivers are listed in the GUI's **Waivers** view: id, state (*active*, *unused* — it matched nothing, *expiring* — within the warning period, *expired*), number of uses, rule, selectors, reason, author, expiry date and where it is defined. A filter shows only one state. **Edit...** changes the id, reason, author or expiry date (the selectors stay); **Remove** deletes the waiver from its file. Double-click opens the waiver in its file. From the command line, `opencdc waive <project> --remove <id>` removes a waiver from whichever of the project's waiver files has it.
 
-In both cases the waiver is checked before anything is written: the id must not already be used in any of the project's waiver files, a reason is required, and the expiry date must be YYYY-MM-DD. An existing waiver file keeps its entries, their field order and any other fields. The file is replaced only once the new text has been written completely.
+In both cases the waiver is checked before anything is written: the id must not already be used in any of the project's waiver files, a reason is required, and the expiry date must be a valid calendar date in YYYY-MM-DD format. An existing waiver file keeps its entries, their field order and any other fields. The file is replaced only once the new text has been written completely.
 
 ## Auditing waivers
 
@@ -78,7 +80,7 @@ opencdc waivers my.ocdc.json --fail-on expiring --json waivers.json
 
 - A waiver covers a rule hit when every selector it specifies matches. Selectors it leaves out match anything.
 - For each hit, the waivers are tried in file order, and files are tried in project order. The first matching waiver that has not expired covers the hit.
-- The path's status is recomputed from the hits that are not waived. A path whose hits are all waived is marked "waived" and becomes safe.
+- The path's status is recomputed from the hits that are not waived. A path whose hits are all waived is marked "waived". It becomes safe when no independent review conditions remain. Toggle event-spacing assumptions remain in review after all rule hits are waived.
 - Waivers are applied after the rule checks, in the "Waiver application" stage. The stage's detail line reports how many hits were waived.
 - Output ports driven asynchronously to their `set_output_delay` clock (`CDC-OUTPUT-CLOCK`) can be waived as well: use `"rule": "CDC-OUTPUT-CLOCK"` (or a glob that matches it). `source` is matched against the driving registers, `destination` against the output ports (one match among them is enough), and `fingerprint` against the fingerprint printed in the warning. A waived output crossing is not reported; the JSON result and the HTML report list it with the waiver's id.
 
@@ -88,7 +90,7 @@ opencdc waivers my.ocdc.json --fail-on expiring --json waivers.json
 |---|---|---|
 | `WAIVER-OPEN` | error | The waiver file cannot be read. |
 | `WAIVER-SCHEMA` | error / warning | Invalid JSON or wrong `format`/`version` (error). An unknown field (warning: it is ignored). |
-| `WAIVER-INVALID` | error | An entry has a missing or duplicate `id`, no `reason`, no selector, or a malformed `expires`. The entry is skipped. The diagnostic points to the entry's line. |
+| `WAIVER-INVALID` | error | An entry has a missing or duplicate `id`, no `reason`, no selector, a non-string field, or an invalid calendar date. The entry is skipped. The diagnostic points to the entry's line. |
 | `WAIVER-EXPIRED` | warning | The waiver has expired and is not applied. |
 | `WAIVER-EXPIRING` | warning | The waiver is still applied but expires within the project's warning period (option `waiverExpiryWarningDays`, default 30 days, 0 = never; GUI: project settings, "Warn before waivers expire"). Review it, renew its date or fix the crossing. |
 | `WAIVER-UNUSED` | warning | The waiver matched no hit. It may be stale, for example after a design change, or too narrow. |

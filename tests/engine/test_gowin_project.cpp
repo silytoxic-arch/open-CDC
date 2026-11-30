@@ -62,6 +62,58 @@ std::size_t count(const AnalysisResult& r, std::string_view code) {
         std::ranges::count_if(r.diagnostics, [&](const Diagnostic& d) { return d.code == code; }));
 }
 
+const std::string fifoIpc = R"([General]
+module=video_fifo
+type=fifo
+version=3.0
+[Config]
+DEPTH_R=9
+DEPTH_W=9
+SIZE_W=8
+STANDARD_FIFO=true
+FWFT=false
+OUTPUT_REG=false
+RDEN_CTRL=false
+IMPL=0
+RESET=true
+RESET_SYNC=true
+COUNT_R=false
+COUNT_W=false
+ECC=false
+EN_ALEMPTY=false
+EN_ALFULL=false
+Read_Write_Check_on_RAM=true
+)";
+
+std::string protectedFifo(bool status) {
+    const auto names = status ? "Wnum, Rnum, Almost_Empty, " : "";
+    const auto declarations = status ? "output [10:0] Wnum; output [10:0] Rnum; output Almost_Empty;\n" : "";
+    const auto connections = status ? ".Wnum(Wnum[10:0]), .Rnum(Rnum[10:0]), .Almost_Empty(Almost_Empty),\n" : "";
+    return std::string(R"(`pragma protect begin_protected
+`pragma protect end_protected
+module video_fifo (Data, Reset, WrClk, RdClk, WrEn, RdEn, )") + names + R"(Q, Empty, Full);
+input [7:0] Data;
+input Reset; input WrClk; input RdClk; input WrEn; input RdEn;
+)" + declarations + R"(output [7:0] Q; output Empty; output Full;
+wire VCC; wire GND;
+\~fifo.video_fifo fifo_inst (
+    .Reset(Reset), .RdClk(RdClk), .WrClk(WrClk), .WrEn(WrEn), .RdEn(RdEn),
+    .Data(Data[7:0]), .Empty(Empty), .Full(Full),
+)" + connections + R"(    .Q(Q[7:0])
+);
+VCC VCC_cZ (.V(VCC));
+GND GND_cZ (.G(GND));
+GSR GSR (.GSRI(VCC));
+endmodule
+)";
+}
+
+std::string replaceExpected(std::string source, std::string_view oldText, std::string_view newText) {
+    const auto start = source.find(oldText);
+    REQUIRE(start != std::string::npos);
+    return source.replace(start, oldText.size(), newText);
+}
+
 } // namespace
 
 TEST_CASE("Gowin project: files, settings and what is not read", "[engine][gowin]") {
@@ -361,12 +413,8 @@ endmodule
 
 TEST_CASE("Gowin encrypted FIFO uses IPC and rejects unsupported configurations", "[engine][gowin][fifo]") {
     test::TempDir dir;
-    const std::string config = "[General]\nmodule=video_fifo\ntype=fifo\nversion=3.0\n[Config]\n"
-        "DEPTH_R=4\nDEPTH_W=4\nSIZE_W=8\nSTANDARD_FIFO=true\nFWFT=false\nOUTPUT_REG=false\n"
-        "RDEN_CTRL=false\nRESET=true\nRESET_SYNC=true\nCOUNT_R=false\nCOUNT_W=false\nECC=false\n"
-        "EN_ALEMPTY=false\nEN_ALFULL=false\nRead_Write_Check_on_RAM=true\n";
-    dir.write("video_fifo.ipc", config);
-    dir.write("video_fifo.v", "`pragma protect begin_protected\n`pragma protect end_protected\nmodule video_fifo; missing_encrypted_core u(); endmodule\n");
+    dir.write("video_fifo.ipc", fifoIpc);
+    dir.write("video_fifo.v", protectedFifo(false));
     const auto top = dir.write("top.v", R"(
 module top(input a,b,rst, input [7:0] d, input we,re, output [7:0] q, output full,empty);
 video_fifo u(.WrClk(a),.RdClk(b),.Reset(rst),.Data(d),.WrEn(we),.RdEn(re),.Q(q),.Full(full),.Empty(empty));
@@ -385,15 +433,13 @@ endmodule
     REQUIRE(result->cdc);
     CHECK(result->cdc->stats.synchronized > 0);
     // An unsupported mode must never silently receive the standard model.
-    auto unsupported = config;
-    unsupported.replace(unsupported.find("OUTPUT_REG=false"), std::string("OUTPUT_REG=false").size(), "OUTPUT_REG=true");
-    dir.write("video_fifo.ipc", unsupported);
+    dir.write("video_fifo.ipc", replaceExpected(fifoIpc, "RDEN_CTRL=false", "RDEN_CTRL=true"));
     result = run(cfg);
     CHECK(result->hasErrors());
     CHECK(count(*result, "FE-GOWIN-IP") == 1);
     CHECK(count(*result, "FE-GOWIN-IP-MODEL") == 0);
     // Clear HDL with an IPC sidecar is analyzed as supplied, without replacement.
-    dir.write("video_fifo.ipc", config);
+    dir.write("video_fifo.ipc", fifoIpc);
     dir.write("video_fifo.v", "module video_fifo; missing_user_core u(); endmodule\n");
     result = run(cfg);
     CHECK(result->hasErrors());
@@ -402,6 +448,119 @@ endmodule
     cfg.options.gowinPrimitives = false;
     result = run(cfg);
     CHECK(result->hasErrors());
+}
+
+TEST_CASE("Gowin FIFO occupancy ports use the clock and width of their public interface", "[engine][gowin][fifo]") {
+    test::TempDir dir;
+    auto ipc = replaceExpected(fifoIpc, "COUNT_R=false\nCOUNT_W=false", "COUNT_R=true\nCOUNT_W=true");
+    ipc = replaceExpected(ipc, "EN_ALEMPTY=false", "EN_ALEMPTY=true\nALEMPTY=0\nALEMPTY_SET=1");
+    dir.write("video_fifo.ipc", ipc);
+    const auto fifo = dir.write("video_fifo.v", protectedFifo(true));
+    const auto top = dir.write("top.v", R"(
+module top(input a,b,rst, input [7:0] d, input we,re, output [7:0] q, output full,empty,
+           output reg [10:0] read_wcount, write_rcount, output reg write_almost_empty);
+wire [10:0] wcount, rcount;
+wire almost_empty;
+video_fifo u(d, rst, a, b, we, re, wcount, rcount, almost_empty, q, empty, full);
+always @(posedge a) begin write_rcount <= rcount; write_almost_empty <= almost_empty; end
+always @(posedge b) read_wcount <= wcount;
+endmodule
+)");
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.sources = {top, fifo};
+    cfg.options.gowinPrimitives = true;
+    cfg.constraints = {dir.write("clocks.sdc", "create_clock -name a -period 10 [get_ports a]\n"
+                                            "create_clock -name b -period 15 [get_ports b]\n"
+                                            "set_clock_groups -asynchronous -group a -group b\n")};
+    const auto result = run(cfg);
+    REQUIRE_FALSE(result->hasErrors());
+    REQUIRE(result->cdc);
+    CHECK(count(*result, "FE-GOWIN-IP-MODEL") == 1);
+    CHECK(std::ranges::any_of(result->diagnostics, [](const Diagnostic& d) {
+        return d.code == "FE-GOWIN-IP-MODEL" && d.message.find("depth 1024") != std::string::npos;
+    }));
+    auto crossing = [&](std::string_view source, std::string_view destination, std::string_view from,
+                        std::string_view to, unsigned width) {
+        return std::ranges::any_of(result->cdc->paths, [&](const auto& p) {
+            return p.srcName.ends_with(source) && p.dstName.ends_with(destination) &&
+                   p.srcClockName == from && p.dstClockName == to && p.width == width &&
+                   p.syncStages == 1 && p.status == cdc::AnalysisStatus::Violation;
+        });
+    };
+    CHECK(crossing(".oc_status_Wnum", ".read_wcount", "a", "b", 11));
+    CHECK(crossing(".oc_status_Rnum", ".write_rcount", "b", "a", 11));
+    CHECK(crossing(".oc_status_Almost_Empty", ".write_almost_empty", "b", "a", 1));
+
+    const std::pair<std::string, std::string> staleWrappers[] = {
+        {"output [10:0] Wnum", "output [9:0] Wnum"},
+        {".WrClk(WrClk)", ".WrClk(RdClk)"},
+        {"endmodule", "endmodule\nmodule unrelated; endmodule"},
+    };
+    for (const auto& [before, after] : staleWrappers) {
+        dir.write("video_fifo.v", replaceExpected(protectedFifo(true), before, after));
+        const auto rejected = run(cfg);
+        CHECK(rejected->hasErrors());
+        CHECK_FALSE(rejected->cdc);
+        CHECK(count(*rejected, "FE-GOWIN-IP") == 1);
+        CHECK(count(*rejected, "FE-GOWIN-IP-MODEL") == 0);
+    }
+    dir.write("video_fifo.v", protectedFifo(true));
+    for (const auto* threshold : {"1024", "-1", "dynamic"}) {
+        dir.write("video_fifo.ipc", replaceExpected(ipc, "ALEMPTY_SET=1", std::string("ALEMPTY_SET=") + threshold));
+        const auto rejected = run(cfg);
+        CHECK(count(*rejected, "FE-GOWIN-IP") == 1);
+        CHECK_FALSE(rejected->cdc);
+    }
+}
+
+TEST_CASE("Gowin FIFO registered Q uses its read clock and configured read enable", "[engine][gowin][fifo]") {
+    test::TempDir dir;
+    const auto registered = replaceExpected(fifoIpc, "OUTPUT_REG=false", "OUTPUT_REG=true");
+    const auto fifo = dir.write("video_fifo.v", protectedFifo(false));
+    const auto top = dir.write("top.v", R"(
+module top(input a,b,rst, input [7:0] d, input we, request, output reg [7:0] observed);
+wire [7:0] q;
+reg read_request;
+always @(posedge a) begin
+    read_request <= request;
+    observed <= q;
+end
+video_fifo u(.WrClk(a), .RdClk(b), .Reset(rst), .Data(d), .WrEn(we), .RdEn(read_request),
+             .Q(q), .Full(), .Empty());
+endmodule
+)");
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.sources = {top, fifo};
+    cfg.options.gowinPrimitives = true;
+    cfg.constraints = {dir.write("clocks.sdc", "create_clock -name a -period 10 [get_ports a]\n"
+                                            "create_clock -name b -period 15 [get_ports b]\n"
+                                            "set_clock_groups -asynchronous -group a -group b\n")};
+    for (const bool readEnableControl : {false, true}) {
+        CAPTURE(readEnableControl);
+        dir.write("video_fifo.ipc", readEnableControl
+                                        ? replaceExpected(registered, "RDEN_CTRL=false", "RDEN_CTRL=true")
+                                        : registered);
+        const auto result = run(cfg);
+        REQUIRE_FALSE(result->hasErrors());
+        REQUIRE(result->cdc);
+        CHECK(count(*result, "FE-GOWIN-IP-MODEL") == 1);
+        CHECK(std::ranges::any_of(result->cdc->paths, [](const auto& path) {
+            return path.srcName == "top.u.oc_registered_q" && path.dstName == "top.observed" &&
+                   path.srcClockName == "b" && path.dstClockName == "a" && path.width == 8;
+        }));
+        CHECK(std::ranges::any_of(result->cdc->paths, [](const auto& path) {
+            return path.srcName == "top.read_request" && path.dstName == "top.u.oc_registered_q" &&
+                   path.srcClockName == "a" && path.dstClockName == "b" && path.pin == cdc::Pin::Enable;
+        }) == readEnableControl);
+    }
+    dir.write("video_fifo.ipc", replaceExpected(registered, "IMPL=0", "IMPL=1"));
+    const auto unsupported = run(cfg);
+    CHECK(unsupported->hasErrors());
+    CHECK_FALSE(unsupported->cdc);
+    CHECK(count(*unsupported, "FE-GOWIN-IP") == 1);
+    CHECK(count(*unsupported, "FE-GOWIN-IP-MODEL") == 0);
 }
 
 TEST_CASE("Gowin and Microchip PLL models remain distinct", "[engine][gowin][primitives]") {
@@ -441,6 +600,64 @@ endmodule
     CHECK(found18);
     REQUIRE(result->cdc);
     CHECK(result->cdc->stats.paths == 0); // outputs from the same PLL are related
+}
+
+TEST_CASE("Gowin netlist cells preserve enabled data and reset crossings", "[engine][gowin][primitives]") {
+    test::TempDir dir;
+    const auto netlist = dir.write("netlist.vo", R"(
+module top(input src_clk, dst_clk, d, e, r, output q0, q1, q2, q3);
+reg data_q, enable_q, reset_q;
+always @(posedge src_clk) begin
+    data_q <= d;
+    enable_q <= e;
+    reset_q <= r;
+end
+wire lut_out, high;
+VCC power(.V(high));
+LUT2 #(.INIT(4'h6)) xor_gate(.I0(data_q), .I1(high), .F(lut_out));
+DFFCE async_clear(.D(lut_out), .CLK(dst_clk), .CE(enable_q), .CLEAR(reset_q), .Q(q0));
+DFFPE async_set(.D(lut_out), .CLK(dst_clk), .CE(enable_q), .PRESET(reset_q), .Q(q1));
+DFFRE sync_clear(.D(lut_out), .CLK(dst_clk), .CE(enable_q), .RESET(reset_q), .Q(q2));
+DFFSE sync_set(.D(lut_out), .CLK(dst_clk), .CE(enable_q), .SET(reset_q), .Q(q3));
+GSR global_reset(.GSRI(high));
+endmodule
+)");
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.sources = {netlist};
+    cfg.constraints = {dir.write("clocks.sdc", "create_clock -name a -period 10 [get_ports src_clk]\n"
+                                            "create_clock -name b -period 15 [get_ports dst_clk]\n"
+                                            "set_clock_groups -asynchronous -group a -group b\n")};
+    const auto generic = run(cfg);
+    CHECK(generic->hasErrors());
+    CHECK(count(*generic, "FE-UNKNOWN-MODULE") > 0);
+    cfg.options.gowinPrimitives = true;
+    const auto gowin = run(cfg);
+    REQUIRE_FALSE(gowin->hasErrors());
+    CHECK(count(*gowin, "FE-PRIMITIVE-PORT") == 1);
+    REQUIRE(gowin->cdc);
+    const auto crosses = [&](std::string_view source, std::string_view destination, cdc::Pin pin) {
+        return std::ranges::any_of(gowin->cdc->paths, [&](const auto& path) {
+            return path.srcName == source && path.pin == pin && path.srcClockName == "a" && path.dstClockName == "b" &&
+                   (path.dstName == destination || std::ranges::find(path.groupMembers, destination) != path.groupMembers.end());
+        });
+    };
+    CHECK(crosses("top.data_q", "top.async_clear.Q", cdc::Pin::Data));
+    CHECK(crosses("top.enable_q", "top.async_clear.Q", cdc::Pin::Enable));
+    CHECK(crosses("top.reset_q", "top.async_clear.Q", cdc::Pin::AsyncReset));
+    CHECK(crosses("top.reset_q", "top.async_set.Q", cdc::Pin::AsyncReset));
+    CHECK(crosses("top.reset_q", "top.sync_clear.Q", cdc::Pin::SyncReset));
+    CHECK(crosses("top.reset_q", "top.sync_set.Q", cdc::Pin::SyncReset));
+
+    dir.write("netlist.vo", R"(
+module top(output [31:0] data);
+SDPB #(.BIT_WIDTH_0(3)) invalid_ram(.DO(data));
+endmodule
+)");
+    const auto invalid = run(cfg);
+    CHECK(invalid->hasErrors());
+    CHECK_FALSE(invalid->cdc);
+    CHECK(count(*invalid, "FE-UNKNOWN-MODULE") > 0);
 }
 
 TEST_CASE("Gowin DVI TX IPC preserves the connected clocks and rejects a modified wrapper", "[engine][gowin][dvi]") {
@@ -524,6 +741,27 @@ endmodule
     REQUIRE(related->cdc);
     CHECK(related->cdc->stats.paths == 0);
 
+    const auto externalClockIpc = ipc + "USING_EXTERNAL_CLOCK=true\nRX_CLOCK_IN_FREQUENCY=40\n";
+    dir.write("dvi_tx.ipc", externalClockIpc);
+    const auto externalClock = run(cfg.value());
+    REQUIRE_FALSE(externalClock->hasErrors());
+    CHECK(count(*externalClock, "FE-GOWIN-IP-MODEL") == 1);
+    REQUIRE(externalClock->cdc);
+    CHECK(externalClock->cdc->stats.paths == 0);
+
+    for (const std::string_view unsupportedClock : {"USING_EXTERNAL_CLOCK=true\n",
+                                                    "USING_EXTERNAL_CLOCK=false\nRX_CLOCK_IN_FREQUENCY=40\n",
+                                                    "USING_EXTERNAL_CLOCK=true\nRX_CLOCK_IN_FREQUENCY=60\n"}) {
+        CAPTURE(unsupportedClock);
+        dir.write("dvi_tx.ipc", ipc + std::string(unsupportedClock));
+        const auto unsupported = run(cfg.value());
+        CHECK(unsupported->hasErrors());
+        CHECK_FALSE(unsupported->cdc);
+        CHECK(count(*unsupported, "FE-GOWIN-IP") == 1);
+        CHECK(count(*unsupported, "FE-GOWIN-IP-MODEL") == 0);
+    }
+
+    dir.write("dvi_tx.ipc", externalClockIpc);
     dir.write("dvi_tx.v", wrapper + "module another; endmodule\n");
     const auto modified = run(cfg.value());
     CHECK(modified->hasErrors());

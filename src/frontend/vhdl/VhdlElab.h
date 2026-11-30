@@ -349,6 +349,7 @@ struct ElabOptions {
     /// Lower-case names of vendor primitive models: associations with ports
     /// they do not model are ignored (FE-PRIMITIVE-PORT information).
     std::set<std::string> lenientModules;
+    const CancellationToken* cancellation = nullptr;
 };
 
 /// One unique elaborated body (entity + architecture + generic values).
@@ -367,7 +368,8 @@ struct BodyKey {
 /// library: "work"). Syntax messages go to `sink`; the value is false if
 /// any file has syntax errors.
 Result<bool> loadSources(const std::vector<std::filesystem::path>& paths, const std::vector<std::string>& libraries,
-                         DiagnosticSink& sink, std::vector<SourceFileEntry>& files);
+                         DiagnosticSink& sink, std::vector<SourceFileEntry>& files,
+                         const CancellationToken* cancellation = nullptr);
 
 class Elaborator {
 public:
@@ -406,6 +408,10 @@ public:
     void warn(const std::string& code, const std::string& msg, Loc l, Severity sev = Severity::Warning);
     void unsupported(const std::string& code, const std::string& what, Loc l);
     [[nodiscard]] SourceLocation srcLoc(Loc l) const;
+    void checkpoint() const {
+        if (opts_.cancellation)
+            opts_.cancellation->checkpoint();
+    }
 
     TypeArena types;
     std::deque<Symbol> symbols;

@@ -45,10 +45,10 @@ struct XciModel {
     bool interfaceOnly = false;
 };
 
-/// Strictly supported Gowin FIFO 3.0 IPC configurations (independent clocks,
-/// equal widths, standard read, no optional status ports). Unsupported options
-/// return an error so the original encrypted HDL remains visibly unresolved.
-[[nodiscard]] Result<XciModel> modelFromGowinFifoText(std::string_view text);
+/// CDC model for an independent-clock, equal-width Gowin FIFO 3.0 with
+/// standard read, optional B-SRAM output register, occupancy counts and a
+/// constant Almost_Empty threshold. Requires the matching plaintext wrapper.
+[[nodiscard]] Result<XciModel> modelFromGowinFifo(std::string_view text, const std::string& stem, const std::string& hdl);
 
 /// CDC interface model for the supported Gowin DVI TX IPC and public wrapper.
 [[nodiscard]] Result<XciModel> modelFromGowinDviTx(std::string_view text, const std::string& stem, const std::string& hdl);
