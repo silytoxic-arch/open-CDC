@@ -81,6 +81,12 @@ add_test(NAME cli.strict_cdc_check
         "-DEXE=$<TARGET_FILE:opencdc>"
         "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/strict_cdc_check"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cli/RunAcceptance.cmake")
+add_test(NAME cli.register_inventory
+    COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:opencdc>"
+        "-DPROJECT=${_smoke_project}"
+        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/register_inventory"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cli/RunRegisterInventory.cmake")
 opencdc_cli_test(analyze_smoke 0 "Top     : top.*Instances: 8.*CDC     : 7 crossing path.*Rules   : 0 error violation.*1 path\\(s\\) at potential risk, 4 path\\(s\\) need review"
     analyze ${_smoke_project})
 opencdc_cli_test(analyze_strict_review 5 "Strict CDC check: failed.*paths-need-review: 4.*paths-at-risk: 1"

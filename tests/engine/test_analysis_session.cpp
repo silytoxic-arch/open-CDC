@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <fstream>
 #include <mutex>
 #include <vector>
 
@@ -205,6 +206,108 @@ TEST_CASE("Result JSON contains the elaborated hierarchy", "[engine][json]") {
     CHECK(j["clockAnalysis"]["constraints"]["pathExceptions"] == 1);
     CHECK(j["clockAnalysis"]["constraints"]["clockExceptions"] == 0);
     CHECK_FALSE(j["clockAnalysis"]["constraints"]["ignoredCommands"].contains("set_false_path"));
+}
+
+TEST_CASE("Register inventory preserves the report fields and reports a complete stream", "[engine][json]") {
+    using nlohmann::json;
+    NullProgressSink progress;
+    CancellationToken cancel;
+    auto result = AnalysisSession().run(smokeProject(), progress, cancel);
+    const auto report = json::parse(toJson(*result));
+    const auto& registers = report["rtl"]["registers"];
+    test::TempDir dir;
+    const auto destination = dir.write("inventory.jsonl", "old inventory");
+    const auto saved = saveRegisterInventory(*result, destination);
+    REQUIRE(saved.ok());
+    REQUIRE(saved.value() == registers.size());
+
+    std::ifstream input(destination);
+    std::string line;
+    REQUIRE(std::getline(input, line));
+    const auto header = json::parse(line);
+    CHECK(header["record"] == "header");
+    CHECK(header["format"] == "opencdc-register-inventory");
+    CHECK(header["formatVersion"] == 1);
+    CHECK(header["project"] == report["project"]);
+    CHECK(header["clockAnalysisAvailable"] == true);
+    CHECK(header["analysisErrors"] == 0);
+    CHECK(header["registerCount"] == registers.size());
+    for (std::size_t i = 0; i < registers.size(); ++i) {
+        REQUIRE(std::getline(input, line));
+        auto row = json::parse(line);
+        CHECK(row["record"] == "register");
+        CHECK(row["index"] == i);
+        row.erase("record");
+        row.erase("index");
+        CHECK(row == registers[i]);
+    }
+    REQUIRE(std::getline(input, line));
+    const auto end = json::parse(line);
+    CHECK(end["record"] == "end");
+    CHECK(end["registerCount"] == registers.size());
+    CHECK_FALSE(std::getline(input, line));
+}
+
+TEST_CASE("Register inventory exceeds the regular report limit", "[engine][json]") {
+    constexpr std::size_t registerCount = 100001;
+    auto design = std::make_shared<ir::Design>();
+    ir::ModuleBody top;
+    top.name = "top";
+    ir::Register reg;
+    reg.q = ir::SigSpec::constant(0, 1);
+    reg.clock.signal = ir::SigSpec::constant(1, 1);
+    top.registers.resize(registerCount, reg);
+    design->addTop(design->addBody(std::move(top)));
+    AnalysisResult result;
+    result.design = design;
+    test::TempDir dir;
+    const auto destination = dir.path() / "inventory.jsonl";
+    const auto saved = saveRegisterInventory(result, destination);
+    REQUIRE(saved.ok());
+    REQUIRE(saved.value() == registerCount);
+
+    std::ifstream input(destination);
+    std::string line;
+    std::size_t lines = 0;
+    while (std::getline(input, line))
+        ++lines;
+    CHECK(lines == registerCount + 2);
+}
+
+TEST_CASE("A failed register export preserves existing files", "[engine][json]") {
+    NullProgressSink progress;
+    CancellationToken cancel;
+    auto result = AnalysisSession().run(smokeProject(), progress, cancel);
+    test::TempDir dir;
+    const auto destination = dir.write("inventory.jsonl", "old inventory");
+    const auto source = dir.write("input.v", "input");
+    AnalysisResult withInput;
+    withInput.design = result->design;
+    withInput.project.sources = {source};
+
+    const auto input = saveRegisterInventory(withInput, source);
+    REQUIRE_FALSE(input.ok());
+    CHECK(input.error().code == "REPORT-OUTPUT-INPUT");
+    const auto noDesign = saveRegisterInventory(AnalysisResult{}, destination);
+    REQUIRE_FALSE(noDesign.ok());
+    CHECK(noDesign.error().code == "REPORT-NO-DESIGN");
+    const auto renameFailure = saveRegisterInventory(*result, dir.path());
+    REQUIRE_FALSE(renameFailure.ok());
+    CHECK(renameFailure.error().code == "REPORT-WRITE");
+    cancel.cancel();
+    const auto cancelled = saveRegisterInventory(*result, destination, cancel);
+    REQUIRE_FALSE(cancelled.ok());
+    CHECK(cancelled.error().code == "REPORT-CANCELLED");
+
+    std::ifstream file(destination);
+    std::string line;
+    REQUIRE(std::getline(file, line));
+    CHECK(line == "old inventory");
+    std::ifstream hdl(source);
+    REQUIRE(std::getline(hdl, line));
+    CHECK(line == "input");
+    CHECK(std::ranges::distance(std::filesystem::directory_iterator(dir.path()),
+                                std::filesystem::directory_iterator{}) == 2);
 }
 
 TEST_CASE("Session reports the RTL extraction stage", "[engine][session]") {

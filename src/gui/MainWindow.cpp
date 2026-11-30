@@ -6,6 +6,7 @@
 #include "core/Version.h"
 #include "engine/ClockPairs.h"
 #include "engine/Report.h"
+#include "engine/ResultJson.h"
 #include "engine/SdcSuggest.h"
 #include "rules/RuleEngine.h"
 #include "gui/CdcViews.h"
@@ -31,6 +32,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QProgressBar>
+#include <QProgressDialog>
 #include <QStatusBar>
 #include <QStyle>
 #include <QTableWidget>
@@ -38,6 +40,7 @@
 #include <QToolBar>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <map>
 #include <set>
@@ -210,6 +213,8 @@ void MainWindow::createActions() {
         if (!dir.isEmpty() && !exportCsv(dir))
             QMessageBox::warning(this, tr("Export"), tr("Could not write CSV files into %1").arg(dir));
     });
+    exportRegisterInventoryAction_ = fileMenu->addAction(tr("Export Register &Inventory..."), this,
+                                                          &MainWindow::onExportRegisterInventory);
     exportSdcAction_ = fileMenu->addAction(tr("Export Suggested &Constraints..."), this, [this] {
         const QString file = QFileDialog::getSaveFileName(this, tr("Export suggested constraints"),
                                                           QStringLiteral("suggested.sdc"),
@@ -397,6 +402,49 @@ bool MainWindow::exportCsv(const QString& dir) const {
             return false;
     }
     return true;
+}
+
+QFuture<QString> MainWindow::exportRegisterInventory(const QString& file,
+                                                      std::shared_ptr<CancellationToken> cancel) const {
+    return QtConcurrent::run([result = lastResult_, path = fromUtf8(file.toStdString()), cancel = std::move(cancel)] {
+        if (!result)
+            return tr("There is no analysis result to export.");
+        const auto saved = engine::saveRegisterInventory(*result, path, *cancel);
+        return saved ? QString{} : qs(format(saved.error()));
+    });
+}
+
+void MainWindow::onExportRegisterInventory() {
+    const auto file = QFileDialog::getSaveFileName(this, tr("Export register inventory"),
+                                                   QStringLiteral("registers.jsonl"), tr("JSON Lines (*.jsonl)"));
+    if (file.isEmpty())
+        return;
+
+    auto* dialog = new QProgressDialog(tr("Writing register inventory…"), tr("Cancel"), 0, 0, this);
+    dialog->setWindowTitle(tr("Export register inventory"));
+    dialog->setWindowModality(Qt::WindowModal);
+    dialog->setMinimumDuration(0);
+    auto token = std::make_shared<CancellationToken>();
+    connect(dialog, &QProgressDialog::canceled, this, [token] { token->cancel(); });
+    connect(dialog, &QObject::destroyed, [token] { token->cancel(); });
+    auto* watcher = new QFutureWatcher<QString>(dialog);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, dialog, token] {
+        const auto error = watcher->result();
+        dialog->hide();
+        dialog->deleteLater();
+        registerInventoryRunning_ = false;
+        updateActions();
+        if (error.isEmpty())
+            statusBar()->showMessage(tr("Register inventory exported"), 5000);
+        else if (token->cancelled())
+            statusBar()->showMessage(tr("Register inventory export cancelled"), 5000);
+        else
+            QMessageBox::warning(this, tr("Export register inventory"), error);
+    });
+    registerInventoryRunning_ = true;
+    updateActions();
+    dialog->show();
+    watcher->setFuture(exportRegisterInventory(file, token));
 }
 
 bool MainWindow::showInstancePaths(const QTreeWidgetItem* item) {
@@ -963,6 +1011,7 @@ void MainWindow::updateActions() {
     cancelAction_->setEnabled(running);
     exportHtmlAction_->setEnabled(lastResult_ != nullptr && !running);
     exportCsvAction_->setEnabled(lastResult_ != nullptr && !running);
+    exportRegisterInventoryAction_->setEnabled(lastResult_ && lastResult_->design && !running && !registerInventoryRunning_);
     exportSdcAction_->setEnabled(lastResult_ != nullptr && lastResult_->clocks != nullptr && !running);
 }
 

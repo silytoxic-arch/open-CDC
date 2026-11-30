@@ -3,6 +3,7 @@
 //   opencdc --version
 //   opencdc analyze <project.ocdc.json> [--json <out.json>] [--dump-ir <out.txt>]
 //                   [--schematic-dir <dir>] [--html <report.html>] [--csv <dir>] [--suggest-sdc <file>]
+//                   [--registers-jsonl <file>]
 //                   [--vivado-clocks <report_clocks.txt>]... [--require-clean] [--quiet]
 //   opencdc analyze <project.xpr> ...            (a Vivado project, imported)
 //   opencdc analyze <project.qpf|.qsf> ...       (a Quartus project, imported)
@@ -73,6 +74,7 @@ void printTree(const frontend::InstanceInfo& inst, const std::string& indent, st
 
 struct Outputs {
     std::string json;
+    std::string registersJsonl;
     std::string ir;
     std::string schematicDir;
     std::string html;
@@ -97,7 +99,45 @@ bool writeText(const std::filesystem::path& file, const std::string& text) {
     return static_cast<bool>(out);
 }
 
+bool registerOutputConflicts(const Outputs& outs) {
+    if (outs.registersJsonl.empty())
+        return false;
+    const auto inventory = fromUtf8(outs.registersJsonl);
+    std::error_code ec;
+    const auto normalize = [](const std::filesystem::path& path, std::error_code& error) {
+        const auto absolute = std::filesystem::absolute(path, error);
+        return error ? absolute : std::filesystem::weakly_canonical(absolute, error);
+    };
+    const auto normalized = normalize(inventory, ec);
+    if (ec)
+        return false;
+    const auto matches = [&](const std::filesystem::path& other) {
+        if (std::filesystem::equivalent(inventory, other, ec))
+            return true;
+        const auto otherPath = normalize(other, ec);
+        return !ec && normalized == otherPath;
+    };
+    for (const auto* direct : {&outs.json, &outs.ir, &outs.html, &outs.suggestSdc})
+        if (!direct->empty() && matches(fromUtf8(*direct)))
+            return true;
+    if (!outs.csvDir.empty())
+        for (const char* name : {"paths.csv", "violations.csv", "waivers.csv", "outputs.csv"})
+            if (matches(fromUtf8(outs.csvDir) / name))
+                return true;
+    if (!outs.schematicDir.empty()) {
+        const auto name = toUtf8(normalized.filename());
+        if (name.starts_with("path-") && name.ends_with(".svg") &&
+            matches(fromUtf8(outs.schematicDir) / normalized.filename()))
+            return true;
+    }
+    return false;
+}
+
 int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) {
+    if (registerOutputConflicts(outs)) {
+        std::cerr << "error: --registers-jsonl must use a separate output file\n";
+        return kExitUsage;
+    }
     const std::string& jsonOut = outs.json;
     const std::string& irOut = outs.ir;
     const std::string& schematicDir = outs.schematicDir;
@@ -309,6 +349,15 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
             return kExitUsage;
         }
         os << "JSON    : " << jsonOut << "\n";
+    }
+
+    if (!outs.registersJsonl.empty()) {
+        const auto saved = engine::saveRegisterInventory(*result, fromUtf8(outs.registersJsonl));
+        if (!saved) {
+            std::cerr << format(saved.error()) << '\n';
+            return result->design ? kExitUsage : kExitAnalysisErrors;
+        }
+        os << "Registers: " << saved.value() << " record(s) in " << outs.registersJsonl << "\n";
     }
 
     if (!irOut.empty()) {
@@ -616,6 +665,8 @@ int main(int argc, char** argv) {
     analyze->add_option("--target", outs.coreTarget,
                         "Target of a FuseSoC core (default: synth if the core has it, else default)");
     analyze->add_option("--json", outs.json, "Write the result as JSON to this file");
+    analyze->add_option("--registers-jsonl", outs.registersJsonl,
+                        "Write all extracted registers as a streaming JSON Lines inventory");
     analyze->add_option("--dump-ir", outs.ir, "Write a text dump of the extracted Design IR to this file");
     analyze->add_option("--html", outs.html, "Write a self-contained HTML report (with schematics) to this file");
     analyze->add_option("--csv", outs.csvDir,

@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <fstream>
 #include <functional>
 #include <ostream>
 #include <sstream>
@@ -104,6 +105,14 @@ json locationJson(const SourceLocation& loc) {
     if (loc.file.empty())
         return nullptr;
     return {{"file", loc.file}, {"line", loc.line}, {"column", loc.column}};
+}
+
+json projectJson(const ProjectConfig& p) {
+    return {{"name", p.name},
+            {"file", toUtf8(p.projectFile.empty() ? p.importedFrom : p.projectFile)},
+            {"top", p.top},
+            {"language", frontend::toString(p.language)},
+            {"hdl", p.languageSummary()}};
 }
 
 json instanceJson(const frontend::InstanceInfo& inst) {
@@ -430,12 +439,7 @@ void writeJson(const AnalysisResult& r, std::ostream& os, int indent, const Acce
     small["format"] = kResultFormatName;
     small["formatVersion"] = kResultFormatVersion;
     small["tool"] = {{"name", "OpenCDC Analyzer"}, {"version", kVersionString}};
-    small["project"] = {{"name", r.project.name},
-                        {"file", toUtf8(r.project.projectFile.empty() ? r.project.importedFrom
-                                                                      : r.project.projectFile)},
-                        {"top", r.project.top},
-                        {"language", frontend::toString(r.project.language)},
-                        {"hdl", r.project.languageSummary()}};
+    small["project"] = projectJson(r.project);
     small["startedAtUtc"] = r.startedAtUtc;
     small["elapsedSeconds"] = r.elapsedSeconds;
 
@@ -513,6 +517,88 @@ std::string toJson(const AnalysisResult& r, int indent) {
     std::ostringstream os;
     writeJson(r, os, indent);
     return std::move(os).str();
+}
+
+Result<std::size_t> saveRegisterInventory(const AnalysisResult& r, const std::filesystem::path& file,
+                                          const CancellationToken& cancel) {
+    const auto error = [&](std::string code, std::string message) -> Result<std::size_t> {
+        return Diagnostic{std::move(code), Severity::Error, std::move(message), {toUtf8(file), 0, 0}, {}};
+    };
+    if (!r.design)
+        return error("REPORT-NO-DESIGN", "No extracted Design IR is available for register export");
+    if (cancel.cancelled())
+        return error("REPORT-CANCELLED", "Register export was cancelled");
+
+    const auto matchesInput = [&](const std::filesystem::path& input) {
+        std::error_code ignored;
+        return !input.empty() && std::filesystem::equivalent(file, input, ignored);
+    };
+    std::error_code ec;
+    if (std::filesystem::exists(file, ec) &&
+        (matchesInput(r.project.projectFile) || matchesInput(r.project.importedFrom) ||
+         std::ranges::any_of(r.project.sources, matchesInput) ||
+         std::ranges::any_of(r.project.constraints, matchesInput) ||
+         std::ranges::any_of(r.project.waivers, matchesInput) ||
+         std::ranges::any_of(r.project.vivadoClockReports, matchesInput) ||
+         (r.elaboration && std::ranges::any_of(r.elaboration->parsedFiles, matchesInput))))
+        return error("REPORT-OUTPUT-INPUT", "Register inventory destination is an input to this analysis");
+
+    // Stage the file on the destination filesystem for a single atomic rename.
+    struct StagingDirectory {
+        std::filesystem::path path;
+        ~StagingDirectory() {
+            if (!path.empty()) {
+                std::error_code ignored;
+                std::filesystem::remove_all(path, ignored);
+            }
+        }
+    } staging;
+    const auto tempDir = file.parent_path() / (".opencdc-registers-" + uniqueToken());
+    if (!std::filesystem::create_directory(tempDir, ec))
+        return error("REPORT-WRITE", "Cannot create a temporary directory for register export" +
+                                      (ec ? ": " + ec.message() : std::string{}));
+    staging.path = tempDir;
+    const auto tempFile = tempDir / "registers.jsonl";
+    std::ofstream out(tempFile, std::ios::binary | std::ios::trunc);
+    if (!out)
+        return error("REPORT-WRITE", "Cannot open the temporary register inventory");
+
+    const auto emit = [&](const json& row) {
+        out << row.dump(-1, ' ', false, json::error_handler_t::replace) << '\n';
+    };
+    const auto total = r.design->stats().registers;
+    emit({{"record", "header"},
+          {"format", "opencdc-register-inventory"},
+          {"formatVersion", 1},
+          {"toolVersion", kVersionString},
+          {"project", projectJson(r.project)},
+          {"startedAtUtc", r.startedAtUtc},
+          {"registerCount", total},
+          {"clockAnalysisAvailable", r.clocks != nullptr},
+          {"analysisErrors", r.count(Severity::Error) + r.count(Severity::Fatal)}});
+    std::size_t n = 0;
+    for (const auto& inst : r.design->instances) {
+        for (const auto& reg : r.design->body(inst.body).registers) {
+            if (cancel.cancelled())
+                return error("REPORT-CANCELLED", "Register export was cancelled");
+            if (!out)
+                return error("REPORT-WRITE", "Could not write the register inventory");
+            auto row = registerJson(*r.design, inst, reg, r.clocks.get());
+            row["record"] = "register";
+            row["index"] = n++;
+            emit(row);
+        }
+    }
+    emit({{"record", "end"}, {"registerCount", n}});
+    out.close();
+    if (!out)
+        return error("REPORT-WRITE", "Could not finish writing the register inventory");
+    if (cancel.cancelled())
+        return error("REPORT-CANCELLED", "Register export was cancelled");
+    std::filesystem::rename(tempFile, file, ec);
+    if (ec)
+        return error("REPORT-WRITE", "Cannot replace the register inventory: " + ec.message());
+    return n;
 }
 
 } // namespace opencdc::engine

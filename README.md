@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/silytoxic-arch/open-CDC/actions/workflows/ci.yml/badge.svg)](https://github.com/silytoxic-arch/open-CDC/actions/workflows/ci.yml)
 
-FPGA clock-domain-crossing (CDC) static analysis tool for Verilog, VHDL and mixed designs. The **0.96.0** development version adds an opt-in strict CDC check for CI. Version 0.95.0 added Gowin DVI TX clock-domain analysis for the Tang Nano 20K HDMI example. Version 0.94.0 added Gowin camera/FIFO/PLL coverage, Intel Native PHY RX domains and conservative resolved-net dependencies. Validation evidence and model limits are recorded in the [release checklist](docs/release-checklist.md), [stage 95 report](docs/progress/stage-95.md) and [development plan](docs/development-plan.md).
+FPGA clock-domain-crossing (CDC) static analysis tool for Verilog, VHDL and mixed designs. The **0.97.0** development version adds a complete register inventory export for CLI and GUI. Version 0.96.0 added an opt-in strict CDC check for CI. Version 0.95.0 added Gowin DVI TX clock-domain analysis for the Tang Nano 20K HDMI example. Version 0.94.0 added Gowin camera/FIFO/PLL coverage, Intel Native PHY RX domains and conservative resolved-net dependencies. Validation evidence and model limits are recorded in the [release checklist](docs/release-checklist.md), [stage 95 report](docs/progress/stage-95.md) and [development plan](docs/development-plan.md).
 
 The architecture is described in [docs/architecture.md](docs/architecture.md).
 
@@ -228,6 +228,20 @@ The check rejects analysis warnings and incomplete stages, missing clocks or CDC
 With `--require-clean`, the JSON report adds `acceptance` with `policyVersion`, `passed`, and `blockers`. Each blocker has a stable `code`, a `count`, and a human-readable `message`. CI can use the exit code and archive the report even when the check fails. A pass means that this analysis reported none of the listed blockers. Hardware signoff still requires evidence for the applicable protocols, constraints, and device implementation.
 
 In the HTML report, a design with more than 5000 paths lists only the paths that need attention: those with rule hits, or a status other than safe. The CSV and JSON outputs always contain every path.
+
+### Register inventory
+
+Write all extracted registers to a standalone UTF-8 JSON Lines file, including designs with more than 100,000 register records.
+
+```sh
+opencdc analyze project.ocdc.json --registers-jsonl registers.jsonl --quiet
+```
+
+In the desktop app, run the analysis and select **File → Export Register Inventory…**. The export runs in the background and can be cancelled. Use a separate file for each report output when combining CLI options.
+
+The first line has `record: "header"`, `format: "opencdc-register-inventory"`, `formatVersion: 1`, the tool version, project, analysis start time, expected `registerCount`, `clockAnalysisAvailable`, and `analysisErrors`. Each subsequent `"register"` record carries the existing RTL register fields and an `index` starting from zero for that run. The last line has `record: "end"` and the number written. Check that the header and end counts match the number of register rows before using the file. A completed inventory describes the registers the analysis extracted. Also check the analysis exit status and report diagnostics for coverage limitations.
+
+The regular JSON report continues to cap `rtl.registers` at 100,000 and sets `rtl.registersTruncated` when that cap is exceeded. The inventory can be archived alongside the regular JSON report when the CLI exits with CDC findings.
 
 ### Project file
 
