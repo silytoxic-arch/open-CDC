@@ -21,6 +21,11 @@ inline constexpr std::uint32_t kMaxStages = 8;
 
 using StageRef = std::pair<std::size_t, std::uint32_t>; ///< (global register, bit)
 
+struct OutputBit {
+    graph::BitRef port;
+    BitInput input;
+};
+
 /// One synchronizer chain starting at a destination register bit.
 struct Chain {
     std::vector<StageRef> stages;
@@ -128,7 +133,7 @@ void classifyResetPaths(State& st);
 void recognizeProtocols(State& st);
 /// Reconvergence (CDC-005), combined bit-wise synchronized bits (CDC-008)
 /// and clocks mixed in a crossing's logic (CDC-009).
-void analyzeConvergence(State& st);
+void analyzeConvergence(State& st, std::span<const OutputBit> outputs);
 /// Groups the synchronized paths into CdcResult::structures.
 void buildStructures(State& st);
 

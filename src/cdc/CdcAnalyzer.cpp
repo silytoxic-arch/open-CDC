@@ -87,7 +87,7 @@ public:
         assignDomains();
         detail::findResetSynchronizers(st_);
         findCrossings();
-        if (st_.opt.minSyncStages > 1 && !st_.result->paths.empty())
+        if (!st_.result->paths.empty())
             indexOutputReaders();
         checkOutputs();
         reportSourceSynchronous();
@@ -96,7 +96,7 @@ public:
         detail::classifyResetPaths(st_);
         detail::recognizeProtocols(st_);
         detail::buildStructures(st_); // before convergence: reconvergence inside one FIFO is its protocol
-        detail::analyzeConvergence(st_);
+        detail::analyzeConvergence(st_, outputBits_);
         finish();
         st_.result->nodes = st_.sg.takeNodes();
         return st_.result;
@@ -738,9 +738,18 @@ private:
                     const BitRef port{top, p.net, bit};
                     const auto input = st_.sg.inputOf(st_.view.padInternal(port).value_or(port));
                     ConeEntry scratch;
-                    for (const auto& source : st_.sg.entries(input, scratch))
-                        if (st_.isRegister(source.node))
+                    bool readsRegister = false;
+                    bool readsMultipleBits = false;
+                    for (const auto& source : st_.sg.entries(input, scratch)) {
+                        if (!st_.isRegister(source.node))
+                            continue;
+                        readsMultipleBits = readsMultipleBits || readsRegister || source.lo != source.hi;
+                        readsRegister = true;
+                        if (st_.opt.minSyncStages > 1)
                             outputReaders_[source.node].push_back({source.lo, source.hi, source.hi, port});
+                    }
+                    if (readsMultipleBits)
+                        outputBits_.push_back({port, input});
                 }
             }
         }
@@ -1229,6 +1238,7 @@ private:
     static constexpr std::size_t kMaxGroupMembers = 8;
 
     State st_;
+    std::vector<detail::OutputBit> outputBits_;
     std::unordered_map<std::uint32_t, std::vector<OutputReader>> outputReaders_;
     std::unordered_map<BitRef, std::vector<detail::StageRef>, graph::BitRefHash> exactOutputReads_;
     std::map<std::tuple<std::uint32_t, std::uint32_t, int, std::size_t>, std::size_t> resetGroups_;

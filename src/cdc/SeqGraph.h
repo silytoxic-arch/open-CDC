@@ -142,6 +142,8 @@ public:
     struct FamilyCache;
     [[nodiscard]] std::optional<std::vector<std::uint32_t>> dataAlternatives(std::size_t globalReg, std::uint32_t bit,
                                                                            const FamilyOps& ops, FamilyCache& cache) const;
+    [[nodiscard]] std::optional<std::vector<std::uint32_t>> bitAlternatives(const graph::BitRef& root,
+                                                                          const FamilyOps& ops, FamilyCache& cache) const;
     /// Register bit values implied by `b == value` (through inverters, and/or,
     /// comparisons with constants and muxes with a constant input); empty when
     /// nothing is known.

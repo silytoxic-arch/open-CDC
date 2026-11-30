@@ -1274,7 +1274,7 @@ struct GFact {
 
 } // namespace
 
-void analyzeConvergence(State& st) {
+void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
     auto& paths = st.result->paths;
     const auto& nodes = st.sg.nodes();
 
@@ -1840,9 +1840,9 @@ void analyzeConvergence(State& st) {
         return t == SyncType::Gray || t == SyncType::Handshake || t == SyncType::AsyncFifo || roles.contains(k);
     };
 
-    // Report: each path gets one record per meeting register, listing (up to
-    // kMaxListed of) the related paths it meets in any bit of that register.
-    for (const auto& [reg, meetingSets] : points) {
+    // Each path gets one record per meeting point, listing at most kMaxListed partners.
+    auto reportMeeting = [&](const std::string& name, const SourceLocation& location, std::uint32_t depth,
+                             const std::vector<std::uint32_t>& meetingSets, bool topLevelOutput) {
         std::unordered_map<std::size_t, std::vector<std::size_t>> listed;
         std::unordered_map<std::size_t, std::size_t> counted;
         for (const auto id : meetingSets) {
@@ -1872,22 +1872,76 @@ void analyzeConvergence(State& st) {
                 std::ranges::all_of(shown, [&](std::size_t k) {
                     return paths[k].structure == sp && protocolMember(k);
                 })) {
-                paths[pa].notes.push_back("reconverges at '" + nodes[reg].name + "' with other synchronized signals "
+                paths[pa].notes.push_back("reconverges at '" + name + "' with other synchronized signals "
                                           "of the same " + std::string(toString(st.result->structures[sp].type)) +
                                           " structure (part of its protocol, not reported)");
                 continue;
             }
             Reconvergence rv;
-            rv.at = nodes[reg].name;
-            rv.loc = nodes[reg].loc;
-            rv.depth = pointDepth[reg];
+            rv.at = name;
+            rv.loc = location;
+            rv.depth = depth;
+            rv.topLevelOutput = topLevelOutput;
             std::ranges::sort(shown);
             rv.paths = std::move(shown);
             rv.partners = std::max(counted[pa], rv.paths.size());
             paths[pa].reconvergences.push_back(std::move(rv));
         }
+    };
+    for (const auto& [reg, meetingSets] : points)
+        reportMeeting(nodes[reg].name, nodes[reg].loc, pointDepth.at(reg), meetingSets, false);
+
+    // A combinational output can read the final stages without an internal sampling register.
+    // Consider each bit separately and reuse the same alternative evaluation for muxes and gates.
+    familyCaches.clear();
+    ops.leaf = [&](std::uint32_t node, std::uint32_t bit) -> std::vector<std::uint32_t> {
+        std::uint32_t id = 0;
+        if (st.isRegister(node) && st.domain[node] == st.domain[evalDomainOf])
+            if (auto it = lastOf.find({node, bit}); it != lastOf.end())
+                for (const auto path : it->second)
+                    id = sets.unite(id, sets.single(path));
+        return {member(id, 0)};
+    };
+    std::size_t outputPoints = 0;
+    for (const auto& out : outputs) {
+        std::vector<std::pair<std::size_t, std::uint32_t>> byDomain;
+        ConeEntry scratch;
+        for (const auto& source : st.sg.entries(out.input, scratch)) {
+            auto stage = lastOf.lower_bound({source.node, source.lo});
+            if (stage == lastOf.end() || stage->first.first != source.node || stage->first.second > source.hi)
+                continue;
+            auto group = std::ranges::find_if(byDomain, [&](const auto& entry) {
+                return st.domain[entry.first] == st.domain[source.node];
+            });
+            if (group == byDomain.end())
+                group = byDomain.emplace(byDomain.end(), source.node, 0);
+            for (; stage != lastOf.end() && stage->first.first == source.node && stage->first.second <= source.hi;
+                 ++stage)
+                for (const auto path : stage->second)
+                    group->second = sets.unite(group->second, sets.single(path));
+        }
+        std::vector<std::uint32_t> meetingSets;
+        for (const auto& [reg, labelsAtOutput] : byDomain) {
+            if (!meets(labelsAtOutput))
+                continue;
+            evalDomainOf = reg;
+            const auto root = st.view.padInternal(out.port).value_or(out.port);
+            if (const auto alternatives = st.sg.bitAlternatives(root, ops, cacheFor(reg))) {
+                for (const auto m : *alternatives) {
+                    const auto l = sets.intersect(members[m].first, labelsAtOutput);
+                    if (meets(l) && std::ranges::find(meetingSets, l) == meetingSets.end())
+                        meetingSets.push_back(l);
+                }
+            }
+            else
+                meetingSets.push_back(labelsAtOutput);
+        }
+        if (meetingSets.empty())
+            continue;
+        ++outputPoints;
+        reportMeeting(st.view.name(out.port), st.view.bodyOf(out.port.inst).net(out.port.net).loc, 0, meetingSets, true);
     }
-    st.result->stats.reconvergencePoints = points.size();
+    st.result->stats.reconvergencePoints = points.size() + outputPoints;
 }
 
 // ----------------------------------------------------------------------

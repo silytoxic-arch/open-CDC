@@ -95,11 +95,12 @@ struct RuleHit {
 /// Synchronized signals of different synchronizers that meet again in the
 /// destination domain (CDC-005).
 struct Reconvergence {
-    std::string at;                 ///< register where the synchronized signals meet
+    std::string at;                 ///< register or top-level output where the synchronized signals meet
     SourceLocation loc;
     std::uint32_t depth = 0;        ///< register levels after the synchronizer outputs (0 = first reader)
     std::vector<std::size_t> paths; ///< other paths (ids) whose synchronized signals meet there (at most 16 listed)
     std::size_t partners = 0;       ///< number of such paths (may exceed the listed ones)
+    bool topLevelOutput = false;
 };
 
 /// One clock domain crossing: a source node feeding (some bits of) one pin

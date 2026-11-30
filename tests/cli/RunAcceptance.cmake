@@ -247,6 +247,39 @@ if(NOT reset_status STREQUAL "needs-review")
     message(FATAL_ERROR "distinct reset expressions with common sources should require review")
 endif()
 
+set(rejoin_work "${WORK}/output-reconvergence")
+file(MAKE_DIRECTORY "${rejoin_work}")
+file(COPY "${CMAKE_CURRENT_LIST_DIR}/../reference/output-reconvergence/rejoin.v" DESTINATION "${rejoin_work}")
+file(COPY "${output_tap_fixture}/clocks.sdc" DESTINATION "${rejoin_work}")
+foreach(top IN ITEMS output_rejoin registered_rejoin bidirectional_rejoin output_exclusive output_independent)
+    file(WRITE "${rejoin_work}/${top}.ocdc.json"
+        "{\"format\":\"opencdc-project\",\"version\":1,\"top\":\"${top}\","
+        "\"sources\":[\"rejoin.v\"],\"constraints\":[\"clocks.sdc\"]}\n")
+endforeach()
+
+expect_blocked(output-reconvergence/output_rejoin 5 paths-at-risk)
+string(JSON rejoin_paths GET "${result}" cdc paths)
+string(JSON rejoin_count LENGTH "${rejoin_paths}")
+if(NOT rejoin_count EQUAL 2)
+    message(FATAL_ERROR "the top-level XOR should reunite the original two CDC paths")
+endif()
+foreach(index RANGE 0 1)
+    string(JSON rejoin_hits GET "${rejoin_paths}" ${index} ruleHits)
+    if(NOT rejoin_hits MATCHES "CDC-005" OR
+       NOT rejoin_hits MATCHES "at 'output_rejoin.mismatch' \\(top-level output\\)")
+        message(FATAL_ERROR "both crossings should report the top-level output meeting point")
+    endif()
+endforeach()
+
+expect_blocked(output-reconvergence/registered_rejoin 5 paths-at-risk)
+expect_blocked(output-reconvergence/bidirectional_rejoin 5 paths-at-risk)
+string(JSON rejoin_hits GET "${result}" cdc paths 0 ruleHits)
+if(NOT rejoin_hits MATCHES "CDC-005" OR NOT rejoin_hits MATCHES "bidirectional_rejoin.mismatch")
+    message(FATAL_ERROR "the driven side of a bidirectional port should report the output meeting point")
+endif()
+run_case(output-reconvergence/output_exclusive 0 --require-clean)
+run_case(output-reconvergence/output_independent 0 --require-clean)
+
 file(WRITE "${WORK}/crossing.v" [=[
 module top(input a, b, input [7:0] d, output reg [7:0] q);
     reg [7:0] tx;

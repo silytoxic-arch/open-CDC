@@ -200,7 +200,7 @@ public:
             "the combination can see a state the source never had.",
             "Two or more recognized synchronizer chains with different first stages, whose source clocks are the "
             "same or synchronous, whose outputs meet in one destination register within the configured number of "
-            "register levels (option reconvergenceDepth, default 2).",
+            "register levels (option reconvergenceDepth, default 2), or directly at one top-level output bit.",
             Severity::Warning,
             "Bits of one Gray-coded or toggle synchronizer count as one synchronizer. Signals that are logically "
             "independent (never compared or decoded together) are reported if they meet in one register; review "
@@ -222,8 +222,11 @@ public:
                           joined(others) +
                           (total > others.size() ? " and " + std::to_string(total - others.size()) + " other(s)" : "") +
                           " at '" + rv.at + "'";
-        msg += rv.depth == 0 ? " (first register after the synchronizers)"
-                             : " (" + std::to_string(rv.depth) + " register level(s) after the synchronizers)";
+        if (rv.topLevelOutput)
+            msg += " (top-level output)";
+        else
+            msg += rv.depth == 0 ? " (first register after the synchronizers)"
+                                 : " (" + std::to_string(rv.depth) + " register level(s) after the synchronizers)";
         if (p.reconvergences.size() > 1)
             msg += "; " + std::to_string(p.reconvergences.size() - 1) + " more meeting point(s)";
         return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::PotentialRisk, msg);
