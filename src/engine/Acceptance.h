@@ -15,7 +15,7 @@ struct AcceptanceFinding {
 };
 
 struct AcceptanceResult {
-    static constexpr int policyVersion = 1;
+    static constexpr int policyVersion = 2;
     std::vector<AcceptanceFinding> blockers;
 
     [[nodiscard]] bool passed() const noexcept { return blockers.empty(); }

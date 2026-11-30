@@ -284,7 +284,7 @@ std::string toHtmlReport(const AnalysisResult& r, const HtmlReportOptions& opt) 
             std::string rulesText;
             for (const auto& h : p.hits)
                 rulesText += (rulesText.empty() ? "" : " ") + h.ruleId + (h.waiver.empty() ? "" : "&#8224;");
-            o << "<tr><td><a href=\"#p" << p.id << "\">" << p.id << "</a></td><td>" << badge(p.status, p.waived)
+            o << "<tr><td><a href=\"#p" << p.id << "\">" << p.id << "</a></td><td>" << badge(p.status, p.waived && p.status == AnalysisStatus::Safe)
               << "</td><td>" << esc(p.srcClockName) << "</td><td>" << esc(p.dstClockName) << "</td><td class=\"mono\">"
               << esc(p.srcName) << "</td><td class=\"mono\">" << esc(p.dstName)
               << (p.pin == Pin::Data ? "" : " (" + std::string(toString(p.pin)) + ")") << "</td><td>" << p.width
@@ -344,7 +344,7 @@ std::string toHtmlReport(const AnalysisResult& r, const HtmlReportOptions& opt) 
             factory = std::make_unique<schematic::SchematicFactory>(c);
         for (const auto* pp : shown) {
             const auto& p = *pp;
-            o << "<div class=\"path\" id=\"p" << p.id << "\"><h3>#" << p.id << " " << badge(p.status, p.waived) << " "
+            o << "<div class=\"path\" id=\"p" << p.id << "\"><h3>#" << p.id << " " << badge(p.status, p.waived && p.status == AnalysisStatus::Safe) << " "
               << esc(p.srcName) << " &rarr; " << esc(p.dstName) << "</h3>\n<table>";
             auto row = [&](const char* k, const std::string& v) { o << "<tr><th>" << k << "</th><td>" << v << "</td></tr>"; };
             row("Clocks", esc(p.srcClockName) + " &rarr; " + esc(p.dstClockName) + " (" +

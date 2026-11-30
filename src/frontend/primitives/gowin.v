@@ -4,6 +4,178 @@
 // not define stays unknown, as a missing user module must.
 // The register structure follows the Gowin primitive user guide (UG289).
 
+// Gowin CFU gates use F as the LUT output. O preserves the existing
+// generic LUT binding when a Gowin project connects it explicitly.
+module LUT1 #(parameter [1:0] INIT = 0) (output F, input I0, output O);
+    assign F = INIT[I0];
+    assign O = F;
+endmodule
+
+module LUT2 #(parameter [3:0] INIT = 0) (output F, input I0, input I1, output O);
+    assign F = INIT[{I1, I0}];
+    assign O = F;
+endmodule
+
+module LUT3 #(parameter [7:0] INIT = 0) (output F, input I0, input I1, input I2, output O);
+    assign F = INIT[{I2, I1, I0}];
+    assign O = F;
+endmodule
+
+module LUT4 #(parameter [15:0] INIT = 0) (output F, input I0, input I1, input I2, input I3, output O);
+    assign F = INIT[{I3, I2, I1, I0}];
+    assign O = F;
+endmodule
+
+module VCC (output V, output P, output Y);
+    assign {V, P, Y} = 3'b111;
+endmodule
+
+module INV (output O, input I);
+    assign O = ~I;
+endmodule
+
+// The device-wide reset network is outside the local netlist model.
+// Report a connected GSRI through the ignored primitive port diagnostic.
+module GSR ();
+endmodule
+
+module DFFCE #(parameter INIT = 1'b0) (output reg Q = INIT, input D, CLK, CLEAR, CE);
+    always @(posedge CLK or posedge CLEAR)
+        if (CLEAR) Q <= 1'b0;
+        else if (CE) Q <= D;
+endmodule
+
+module DFFPE #(parameter INIT = 1'b1) (output reg Q = INIT, input D, CLK, PRESET, CE);
+    always @(posedge CLK or posedge PRESET)
+        if (PRESET) Q <= 1'b1;
+        else if (CE) Q <= D;
+endmodule
+
+module DFFRE #(parameter INIT = 1'b0) (output reg Q = INIT, input D, CLK, RESET, CE);
+    always @(posedge CLK)
+        if (RESET) Q <= 1'b0;
+        else if (CE) Q <= D;
+endmodule
+
+module DFFSE #(parameter INIT = 1'b1) (output reg Q = INIT, input D, CLK, SET, CE);
+    always @(posedge CLK)
+        if (SET) Q <= 1'b1;
+        else if (CE) Q <= D;
+endmodule
+
+// CFU arithmetic and carry operations (UG288).
+module ALU #(parameter integer ALU_MODE = 0) (output SUM, COUT, input I0, I1, I3, CIN);
+    reg propagate, carry;
+    always @* begin
+        case (ALU_MODE)
+            0: {propagate, carry} = {I0 ^ I1, I0};
+            1: {propagate, carry} = {I0 ^ ~I1, I0};
+            2: {propagate, carry} = {I0 ^ (I3 ? I1 : ~I1), I0};
+            3: {propagate, carry} = {I0 ^ ~I1, 1'b1};
+            4: {propagate, carry} = {I0 ^ ~I1, I0};
+            5: {propagate, carry} = {~I0 ^ I1, I1};
+            6: {propagate, carry} = {I0, 1'b0};
+            7: {propagate, carry} = {~I0, 1'b1};
+            8: {propagate, carry} = {I3 ? I0 : ~I0, I0};
+            9: {propagate, carry} = {(I0 & I1) ^ I3, I0 & I1};
+            default: {propagate, carry} = 2'bxx;
+        endcase
+    end
+    assign SUM = propagate ^ CIN;
+    assign COUT = propagate ? CIN : carry;
+    generate if (ALU_MODE < 0 || ALU_MODE > 9) begin : unsupported_mode
+        opencdc_unsupported_gowin_alu_mode configuration();
+    end endgenerate
+endmodule
+
+// Semi dual-port 16K B-SRAM. The wide address selects a row.
+// Lower address bits select the narrow word and, for wide writes,
+// the enabled bytes. Each bank is at most a byte.
+module SDPB #(parameter READ_MODE = 1'b0, parameter integer BIT_WIDTH_0 = 32,
+              parameter integer BIT_WIDTH_1 = 32, parameter BLK_SEL_0 = 3'b000,
+              parameter BLK_SEL_1 = 3'b000, parameter RESET_MODE = "SYNC")
+             (output [31:0] DO, input [31:0] DI, input [2:0] BLKSELA, BLKSELB,
+              input [13:0] ADA, ADB, input CLKA, CLKB, CEA, CEB, OCE, RESET);
+    localparam WRITE_VALID = BIT_WIDTH_0 == 1 || BIT_WIDTH_0 == 2 || BIT_WIDTH_0 == 4 ||
+                             BIT_WIDTH_0 == 8 || BIT_WIDTH_0 == 16 || BIT_WIDTH_0 == 32;
+    localparam READ_VALID = BIT_WIDTH_1 == 1 || BIT_WIDTH_1 == 2 || BIT_WIDTH_1 == 4 ||
+                            BIT_WIDTH_1 == 8 || BIT_WIDTH_1 == 16 || BIT_WIDTH_1 == 32;
+    generate if (WRITE_VALID && READ_VALID && (RESET_MODE == "ASYNC" || RESET_MODE == "SYNC")) begin : storage
+        localparam integer WIDE = BIT_WIDTH_0 > BIT_WIDTH_1 ? BIT_WIDTH_0 : BIT_WIDTH_1;
+        localparam integer NARROW = BIT_WIDTH_0 < BIT_WIDTH_1 ? BIT_WIDTH_0 : BIT_WIDTH_1;
+        localparam integer BANK_WIDTH = NARROW < 8 ? NARROW : 8;
+        localparam integer BANKS = WIDE / BANK_WIDTH;
+        localparam integer WRITE_BANKS = BIT_WIDTH_0 / BANK_WIDTH;
+        localparam integer WRITE_WORDS = WIDE / BIT_WIDTH_0;
+        localparam integer READ_WORDS = WIDE / BIT_WIDTH_1;
+        localparam integer WIDE_SHIFT = $clog2(WIDE);
+        localparam integer WRITE_SHIFT = $clog2(BIT_WIDTH_0);
+        localparam integer READ_SHIFT = $clog2(BIT_WIDTH_1);
+        localparam integer WRITE_WORD_BITS = WRITE_WORDS > 1 ? $clog2(WRITE_WORDS) : 1;
+        localparam integer READ_WORD_BITS = READ_WORDS > 1 ? $clog2(READ_WORDS) : 1;
+        wire [WRITE_WORD_BITS-1:0] write_word = (ADA >> WRITE_SHIFT) & (WRITE_WORDS - 1);
+        wire [READ_WORD_BITS-1:0] read_word = (ADB >> READ_SHIFT) & (READ_WORDS - 1);
+        wire write_selected = CEA && (BLKSELA == BLK_SEL_0);
+        wire read_selected = CEB && (BLKSELB == BLK_SEL_1);
+        wire [WIDE-1:0] bank_data;
+
+        for (genvar lane = 0; lane < BANKS; lane = lane + 1) begin : bank
+            localparam integer FIRST_BIT = (lane % WRITE_BANKS) * BANK_WIDTH;
+            wire byte_enabled = BIT_WIDTH_0 < 16 || ADA[FIRST_BIT / 8];
+            reg [BANK_WIDTH-1:0] mem [0:(16384 / WIDE)-1];
+            reg [BANK_WIDTH-1:0] q;
+            always @(posedge CLKA)
+                if (write_selected && byte_enabled && write_word == lane / WRITE_BANKS)
+                    mem[ADA[13:WIDE_SHIFT]] <= DI[FIRST_BIT +: BANK_WIDTH];
+            if (RESET_MODE == "ASYNC") begin
+                always @(posedge CLKB or posedge RESET)
+                    if (RESET) q <= 0;
+                    else if (read_selected) q <= mem[ADB[13:WIDE_SHIFT]];
+            end else begin
+                always @(posedge CLKB)
+                    if (RESET) q <= 0;
+                    else if (read_selected) q <= mem[ADB[13:WIDE_SHIFT]];
+            end
+            assign bank_data[lane * BANK_WIDTH +: BANK_WIDTH] = q;
+        end
+
+        wire [BIT_WIDTH_1-1:0] read_data;
+        if (BIT_WIDTH_1 == WIDE) begin
+            assign read_data = bank_data;
+        end else begin : narrow_read
+            reg [READ_WORD_BITS-1:0] selected_word;
+            if (RESET_MODE == "ASYNC") begin
+                always @(posedge CLKB or posedge RESET)
+                    if (RESET) selected_word <= 0;
+                    else if (read_selected) selected_word <= read_word;
+            end else begin
+                always @(posedge CLKB)
+                    if (RESET) selected_word <= 0;
+                    else if (read_selected) selected_word <= read_word;
+            end
+            assign read_data = bank_data[selected_word * BIT_WIDTH_1 +: BIT_WIDTH_1];
+        end
+
+        if (READ_MODE) begin : registered_read
+            reg [BIT_WIDTH_1-1:0] pipe_q;
+            if (RESET_MODE == "ASYNC") begin
+                always @(posedge CLKB or posedge RESET)
+                    if (RESET) pipe_q <= 0;
+                    else if (OCE) pipe_q <= read_data;
+            end else begin
+                always @(posedge CLKB)
+                    if (RESET) pipe_q <= 0;
+                    else if (OCE) pipe_q <= read_data;
+            end
+            assign DO = pipe_q;
+        end else begin
+            assign DO = read_data;
+        end
+    end else begin : unsupported_configuration
+        opencdc_unsupported_gowin_sdpb_configuration configuration();
+    end endgenerate
+endmodule
+
 // CLKDIV: HCLKIN divided by DIV_MODE ("2", "3.5", "4", "5", "8"); a clock
 // derived from HCLKIN.
 module CLKDIV #(parameter DIV_MODE = "2", parameter GSREN = "false")

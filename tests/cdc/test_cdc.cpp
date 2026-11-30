@@ -513,6 +513,64 @@ TEST_CASE("CDC-002 positive: first synchronizer stage tapped", "[CDC-002]") {
     CHECK(hasHit(p, "CDC-002"));
 }
 
+TEST_CASE("CDC-002 checks output logic on the crossing bit of a synchronizer", "[CDC-002]") {
+    const std::string rtl = R"(module top(input clk_a, clk_b, d, output wire q, tap);
+        reg tx;
+        reg [1:0] meta, last_stage;
+        always @(posedge clk_a) tx <= d;
+        always @(posedge clk_b) begin
+            meta <= {1'b0, tx};
+            last_stage <= meta;
+        end
+        assign q = last_stage[0];
+        assign tap = !meta[TAP_BIT];
+    endmodule)";
+    auto design = [&](char bit) {
+        auto source = rtl;
+        source.replace(source.find("TAP_BIT"), std::string_view("TAP_BIT").size(), 1, bit);
+        return analyze(source);
+    };
+    auto early = design('0');
+    const auto& p = early.path("top.tx", "top.meta");
+    CHECK(p.syncStatus == SyncStatus::StructureRecognized);
+    CHECK(hasHit(p, "CDC-002"));
+    CHECK(std::ranges::any_of(p.notes, [](const auto& note) {
+        return note.find("top.tap") != std::string::npos;
+    }));
+
+    auto otherBit = design('1');
+    const auto& safe = otherBit.path("top.tx", "top.meta");
+    CHECK(safe.syncStatus == SyncStatus::NecessaryConditionsVerified);
+    CHECK_FALSE(hasHit(safe, "CDC-002"));
+}
+
+TEST_CASE("CDC-002 uses actual bits for a non-contiguous output dependency", "[CDC-002]") {
+    const std::string rtl = R"(module top(input clk_a, clk_b, d, enable, output wire stable, tap);
+        reg tx, side_a, side_b;
+        reg [2:0] meta, settled;
+        always @(posedge clk_a) tx <= d;
+        always @(posedge clk_b) begin
+            side_a <= d;
+            side_b <= enable;
+            meta <= {side_b, tx, side_a};
+            settled <= meta;
+        end
+        assign stable = settled[1];
+        assign tap = meta[0] ^ meta[TAP_BIT];
+    endmodule)";
+    auto design = [&](char bit) {
+        auto source = rtl;
+        source.replace(source.find("TAP_BIT"), std::string_view("TAP_BIT").size(), 1, bit);
+        return analyze(source);
+    };
+    const auto throughLogic = design('1');
+    CHECK(hasHit(throughLogic.path("top.tx", "top.meta"), "CDC-002"));
+    const auto skipsCrossing = design('2');
+    const auto& safe = skipsCrossing.path("top.tx", "top.meta");
+    CHECK(safe.syncStatus == SyncStatus::NecessaryConditionsVerified);
+    CHECK_FALSE(hasHit(safe, "CDC-002"));
+}
+
 TEST_CASE("CDC-002 negative and minSyncStages option", "[CDC-002]") {
     CHECK(analyze(kTwoFlop).hits("CDC-002") == 0);
     CdcOptions three;
@@ -533,13 +591,13 @@ TEST_CASE("CDC-002 negative and minSyncStages option", "[CDC-002]") {
 }
 
 TEST_CASE("CDC-003 positive: bus captured directly", "[CDC-003]") {
-    auto r = analyze("module top(input clk_a, input clk_b, input [7:0] d, output reg [7:0] q, output reg [7:0] r2);\n"
-                     "  reg [7:0] bus;\n"
+    auto r = analyze("module top(input clk_a, input clk_b, input [7:0] d, output reg [7:0] r2);\n"
+                     "  reg [7:0] bus, q;\n"
                      "  always @(posedge clk_a) bus <= d;\n"
                      "  always @(posedge clk_b) begin q <= bus; r2 <= q; end\n"
                      "endmodule\n");
-    // q -> r2 makes every bit look like a two-flop chain, but q is used as a
-    // value: bits synchronized independently are reported later by CDC-008.
+    // Each bit has a two-flop chain with only r2 exposed. CDC-008 checks
+    // the data coherence of the independently synchronized bits.
     const auto& p = r.path("top.bus", "top.q");
     CHECK(p.width == 8);
     CHECK(p.syncStatus == SyncStatus::ProtocolUnverified);

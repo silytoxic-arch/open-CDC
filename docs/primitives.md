@@ -138,7 +138,7 @@ Sources:
 
 | Primitive | Model |
 |---|---|
-| `SDPB` | Semi dual-port RAM: write port on `CLKA`, read port on `CLKB` |
+| `SDPB` | Semi dual-port RAM with the write port on `CLKA` and the read port on `CLKB`. Gowin projects select the 16 kbit model in the table below. |
 | `DPB` | True dual-port RAM: port A on `CLKA`, port B on `CLKB`, per-port write arrays |
 | `rPLL`, `PLLVR` | `CLKOUT`/`CLKOUTP` derived from `CLKIN`: f = f(in) × (`FBDIV_SEL`+1) / (`IDIV_SEL`+1); `CLKOUTD` = `CLKOUT` / `DYN_SDIV_SEL`, `CLKOUTD3` = `CLKOUT` / 3; input frequency from the input clock or `FCLKIN` (MHz); `LOCK` has no clock domain |
 
@@ -148,6 +148,11 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 |---|---|
 | `PLL` | GW5 static internal-feedback PLL, seven outputs; MDIV/ODIV0 fractional settings. In Gowin mode this replaces the unrelated Microchip `PLL` model. Dynamic division/external feedback/special mux modes remain independent clock sources; feedback-output timing is not modelled. |
 | `SP` | Single-port 16 kbit RAM, configurable 1/2/4/8/16/32-bit data, memory and output on `CLK`; optional output pipeline on `OCE`, synchronous/asynchronous output reset. Initial contents are not modelled (reported as ignored parameters). See [Gowin UG285](https://cdn.gowinsemi.com.cn/UG285E.pdf). |
+| `SDPB` | Semi dual-port 16 kbit RAM with separate 1/2/4/8/16/32-bit port widths, block select and wide-port byte enables. The read port supports bypass and `OCE` pipeline modes and synchronous or asynchronous output reset. Initialization parameters receive the standard ignored-parameter diagnostic. |
+| `DFFCE`, `DFFPE`, `DFFRE`, `DFFSE` | Positive-edge D flip-flops with clock enable. Clear and preset are asynchronous. Reset and set are synchronous. |
+| `LUT1`, `LUT2`, `LUT3`, `LUT4`, `INV`, `VCC` | CFU lookup tables with the Gowin `F` output, inverter and constant-high net. |
+| `ALU` | One arithmetic digit with separate carry and sum outputs and `ALU_MODE` 0–9. |
+| `GSR` | A connected `GSRI` receives the ignored-port diagnostic and blocks Strict CDC. |
 | `CLKDIV` | `CLKOUT` derived from `HCLKIN`, divided by `DIV_MODE` (`"2"`, `"3.5"`, `"4"`, `"5"`, `"8"`) |
 | `CLKDIV2` | `CLKOUT` = `HCLKIN` / 2 |
 | `DHCEN` | Clock enable of a high-speed clock: `CLKOUT` is `CLKIN` |
@@ -156,11 +161,23 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF` | Differential buffers (wires) |
 | `OSC` | Internal oscillator: a clock of its own, 250 MHz / `FREQ_DIV` (240 MHz on GW1N-1/GW1NZ-1) |
 
-`DFF`, `DFFE` and the other Gowin flip-flop cells are not modelled; Gowin `IDDR`/`ODDR` are not modelled either: the names are the Xilinx cells.
+The library uses the Xilinx variants of `IDDR` and `ODDR`.
+
+Select the public post-layout `.vo` as a Verilog source in the project to analyze the Cam2DVI frame buffer. The validation checks both storage crossing directions and records the remaining global reset and protocol checks. See [Gowin CFU UG288](https://cdn.gowinsemi.com.cn/UG288E.pdf), [B-SRAM UG285](https://cdn.gowinsemi.com.cn/UG285E.pdf) and the [frame buffer stage report](progress/stage-gowin-frame-buffer-netlist.md).
+
+### Gowin FIFO IP
+
+OpenCDC can model a protected Gowin FIFO 3.0 from its adjacent IPC and matching public Verilog wrapper. The model covers independent clocks, equal-width standard reads, synchronized reset release, and selected occupancy ports. `Wnum` is registered in `WrClk`. `Rnum` and the single constant-threshold `Almost_Empty` flag are registered in `RdClk`. The generated interface follows the wrapper's port order and widths, including positional connections.
+
+The model preserves the write and read dependencies through synchronized Gray pointers. For B-SRAM (`IMPL=0`), `OUTPUT_REG=true` adds a stage to `Q` in `RdClk`. With `RDEN_CTRL=true`, that stage advances on an accepted read. With `RDEN_CTRL=false`, it advances on the following read clock edge even when `RdEn` has gone low. An unrecognized configuration or wrapper produces a diagnostic.
+
+The generated HDL is an abstraction for CDC analysis. First-word fall-through, asymmetric widths, almost-full, dynamic or dual thresholds, ECC, and registered output in other memory implementations are outside the supported configuration. See the [Gowin IPUG105 manual](https://www.gowinsemi.com/upload/database_doc/2574/document/68dc39a49d8ad.pdf) and the [Cam2DVI FIFO validation](progress/stage-gowin-registered-fifo.md).
 
 ### Gowin DVI TX IP
 
 For the supported Gowin DVI TX 1.0 configuration, OpenCDC uses the adjacent IPC and checks the standalone protected Verilog wrapper against its public interface and wiring. The supported configuration has separate RGB and serial clock inputs, RGB888, and TLVDS output with I/O insertion disabled. A modified wrapper or unrecognized option is reported. Readable HDL takes precedence.
+
+The Cam2DVI generator also emits `USING_EXTERNAL_CLOCK=true` and `RX_CLOCK_IN_FREQUENCY=40` together for this wrapper. OpenCDC accepts that specific pair and derives the analysis clocks from the design and its constraints. See the [Cam2DVI DVI TX verification](progress/stage-cam2dvi-dvi-clock-metadata.md).
 
 The CDC model captures RGB and video control signals in the connected pixel clock domain and represents TMDS data launch in the connected serial clock domain. The differential clock output follows the pixel clock. A 5:1 frequency ratio alone does not establish synchrony. The model covers the explicit active-low reset input. TMDS encoding, DDR edge timing, and device global reset behavior are outside its scope. See the [Gowin IPUG938 manual](https://www.gowinsemi.com/upload/database_doc/2720/document/69cab0e35c660.pdf) and [stage 95](progress/stage-95.md).
 
