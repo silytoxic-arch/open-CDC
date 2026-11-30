@@ -1,0 +1,1 @@
+{"format":"opencdc-project","version":1,"name":"toggle","top":"toggle_bridge","sources":["toggle.v"],"constraints":["toggle.sdc"]}

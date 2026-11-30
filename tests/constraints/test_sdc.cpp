@@ -168,6 +168,44 @@ TEST_CASE("Clock groups with get_clocks and plain lists", "[constraints]") {
     CHECK(p.set.groups[1].groups[1] == std::vector<std::string>{"d*"});
 }
 
+TEST_CASE("Detached clock group options do not apply a partial declaration", "[constraints]") {
+    FakeResolver r;
+    auto broken = parse("set_clock_groups -asynchronous -group [get_clocks a]\r\n"
+                        "  -group [create_clock -name skipped -period 8]\r\n"
+                        "  -group\\\r\n"
+                        "    {c}; create_clock -name retained -period 10\r\n", r);
+    CHECK(broken.set.groups.empty());
+    REQUIRE(broken.set.clocks.size() == 1);
+    CHECK(broken.set.clocks.front().name == "retained");
+    REQUIRE(broken.diags.size() == 1);
+    CHECK(broken.diags.front().code == "CON-CLOCK-GROUP-CONTINUATION");
+    CHECK(broken.diags.front().severity == Severity::Warning);
+    CHECK(broken.diags.front().location.line == 1);
+
+    auto continued = parse("set_clock_groups -asynchronous -group a \\\r\n"
+                           "  -group {b}\r\n", r);
+    REQUIRE(continued.set.groups.size() == 1);
+    CHECK(continued.set.groups.front().groups == std::vector<std::vector<std::string>>{{"a"}, {"b"}});
+    CHECK(continued.diags.empty());
+
+    auto separated = parse("set_clock_groups -asynchronous -group a;\n"
+                           "-group b\n"
+                           "set_clock_groups -asynchronous -group c\n"
+                           "# a separate command below\n"
+                           "-group d\n", r);
+    CHECK(separated.set.groups.size() == 2);
+    CHECK(separated.countCode("CON-CLOCK-GROUP-CONTINUATION") == 0);
+    CHECK(separated.countCode("CON-UNKNOWN-COMMAND") == 2);
+
+    auto procedure = parse("proc -group {name} {create_clock -name $name -period 10}\n"
+                           "set_clock_groups -asynchronous -group a\n"
+                           "-group retained\n", r);
+    CHECK(procedure.diags.empty());
+    CHECK(procedure.set.groups.size() == 1);
+    REQUIRE(procedure.set.clocks.size() == 1);
+    CHECK(procedure.set.clocks.front().name == "retained");
+}
+
 TEST_CASE("Generated clocks", "[constraints]") {
     FakeResolver r;
     auto p = parse("create_generated_clock -name div2 -source [get_ports clk] -divide_by 2 [get_ports clk_b]\n"
@@ -316,6 +354,58 @@ TEST_CASE("Design resolver: ports, bits, hierarchical nets, pins and register pi
     auto regc = r.pins("*/q_reg[0]/C", true, false);
     REQUIRE(regc.size() == 1);
     CHECK(view.name(regc[0].bits.at(0)) == "top.g[0].u_leaf.ck");
+}
+
+TEST_CASE("Gowin pin aliases preserve direct matches and reject ambiguous flattened names", "[constraints][gowin]") {
+    auto b = test::buildDesign(R"(
+module divider(input clk, output CLKOUT); assign CLKOUT = clk; endmodule
+module local_alias(input clk);
+    divider \phy/serdes/divider (.clk(clk), .CLKOUT());
+endmodule
+module physical_leaf(input clk);
+    divider divider(.clk(clk), .CLKOUT());
+endmodule
+module physical_phy(input clk);
+    physical_leaf serdes(.clk(clk));
+endmodule
+module partial_phy(input clk);
+    divider \serdes/divider (.clk(clk), .CLKOUT());
+endmodule
+module preferred(input clk);
+    divider \phy/serdes/divider (.clk(clk), .CLKOUT());
+    physical_phy phy(.clk(clk));
+endmodule
+module ambiguous(input clk);
+    divider \phy/serdes/divider (.clk(clk), .CLKOUT());
+    partial_phy phy(.clk(clk));
+endmodule
+module generated(input clk);
+    if (1'b1) begin : \phy/serdes/divider
+        divider child(.clk(clk), .CLKOUT());
+    end
+endmodule
+module top(input clk);
+    local_alias only_alias(.clk(clk));
+    preferred real_path(.clk(clk));
+    ambiguous collision(.clk(clk));
+    generated generated_scope(.clk(clk));
+endmodule
+)", "top");
+    graph::DesignView view(*b.design);
+    DesignObjectResolver general(view);
+    DesignObjectResolver gowin(view, true);
+    const auto alias = "only_alias/phy/serdes/divider/CLKOUT";
+    CHECK(general.pins(alias, false, false).empty());
+    const auto resolved = gowin.pins(alias, false, false);
+    REQUIRE(resolved.size() == 1);
+    CHECK(resolved[0].name == "only_alias/\\phy/serdes/divider /CLKOUT");
+    CHECK(gowin.pins("ONLY_ALIAS/PHY/SERDES/DIVIDER/clkout", false, true).size() == 1);
+    CHECK(gowin.pins("only_alias/phy/*/divider/CLKOUT", false, false).empty());
+    const auto direct = gowin.pins("real_path/phy/serdes/divider/CLKOUT", false, false);
+    REQUIRE(direct.size() == 1);
+    CHECK(direct[0].name == "real_path/phy/serdes/divider/CLKOUT");
+    CHECK(gowin.pins("collision/phy/serdes/divider/CLKOUT", false, false).empty());
+    CHECK(gowin.pins("generated_scope/phy/serdes/divider/CLKOUT", false, false).empty());
 }
 
 TEST_CASE("Design resolver: ports of unpacked arrays are named per element, as in Vivado", "[constraints][array-port]") {

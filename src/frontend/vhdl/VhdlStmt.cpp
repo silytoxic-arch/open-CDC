@@ -416,6 +416,7 @@ SigSpec frameAlive(const ProcState& st, const CondOps& ops, std::size_t upto) {
 } // namespace
 
 void Elaborator::exec(const Stmt& s, Ctx& ctx) {
+    checkpoint();
     ProcState& st = *ctx.st;
     const CondOps ops{*this, s.loc};
     auto condBit = [&](const Expr& c) -> SVal {

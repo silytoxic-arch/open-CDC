@@ -26,7 +26,8 @@ std::tuple<std::uint32_t, std::uint32_t, std::uint32_t> padKey(InstanceId inst, 
 }
 } // namespace
 
-DesignView::DesignView(const Design& design) : design_(design) {
+DesignView::DesignView(const Design& design, const CancellationToken& cancel) : design_(design) {
+    cancel.checkpoint();
     bodies_.resize(design.bodies.size());
     // inout ports: driven from inside where the body (or a child, through its own
     // inout port) drives the bit, from outside otherwise (resolved below)
@@ -35,11 +36,13 @@ DesignView::DesignView(const Design& design) : design_(design) {
     };
     std::vector<InoutBinding> inoutBindings;
     for (std::size_t b = 0; b < design.bodies.size(); ++b) {
+        cancel.checkpoint();
         const ModuleBody& body = design.bodies[b];
         auto& idx = bodies_[b].drivers;
         idx.resize(body.nets.size());
 
         auto addSig = [&](const SigSpec& s, EntryKind kind, std::uint32_t index, std::uint32_t sub) {
+            cancel.checkpoint();
             std::uint32_t pos = 0;
             for (const auto& c : s.chunks()) {
                 if (!c.isConst())
@@ -117,6 +120,7 @@ DesignView::DesignView(const Design& design) : design_(design) {
     for (bool changed = true; changed;) {
         changed = false;
         for (std::size_t k = 0; k < inoutBindings.size(); ++k) {
+            cancel.checkpoint();
             const auto& ib = inoutBindings[k];
             const auto& ch = design.bodies[ib.body].children[ib.child];
             const auto& pb = ch.ports[ib.port];
@@ -140,6 +144,7 @@ DesignView::DesignView(const Design& design) : design_(design) {
     }
     // the other bits of inout ports come from outside
     for (std::size_t b = 0; b < design.bodies.size(); ++b) {
+        cancel.checkpoint();
         const ModuleBody& body = design.bodies[b];
         for (const auto& p : body.ports) {
             if (p.dir != PortDir::InOut)
@@ -160,6 +165,7 @@ DesignView::DesignView(const Design& design) : design_(design) {
     }
     for (auto& body : bodies_)
         for (auto& v : body.drivers) {
+            cancel.checkpoint();
             std::ranges::sort(v, {}, &Entry::lo);
             std::uint32_t running = 0;
             for (auto& e : v) {
@@ -170,22 +176,26 @@ DesignView::DesignView(const Design& design) : design_(design) {
 
     children_.resize(design.instances.size());
     for (std::size_t i = 0; i < design.instances.size(); ++i) {
+        cancel.checkpoint();
         const auto& node = design.instances[i];
         children_[i].assign(design.body(node.body).children.size(), InstanceId{});
         totalRegisters_ += design.body(node.body).registers.size();
     }
     latchBase_.resize(design.instances.size());
     for (std::size_t i = 0; i < design.instances.size(); ++i) {
+        cancel.checkpoint();
         latchBase_[i] = totalLatches_;
         totalLatches_ += design.body(design.instances[i].body).latches.size();
     }
     for (std::size_t i = 0; i < design.instances.size(); ++i) {
+        cancel.checkpoint();
         const auto& node = design.instances[i];
         if (node.parent.valid())
             children_[node.parent.index()][node.childIndex] = InstanceId{static_cast<std::uint32_t>(i)};
     }
-    // tristate pads: bits of a top instance's inout ports assigned 'z or (oe ? d : 'z)
+    // Some vendor I/O models provide separate external-read and drive paths.
     for (std::size_t i = 0; i < design.instances.size(); ++i) {
+        cancel.checkpoint();
         const auto& node = design.instances[i];
         if (node.parent.valid())
             continue;
@@ -194,32 +204,58 @@ DesignView::DesignView(const Design& design) : design_(design) {
         for (const auto& p : body.ports) {
             if (p.dir != PortDir::InOut)
                 continue;
-            for (std::uint32_t bit = 0; bit < body.net(p.net).width; ++bit) {
-                const Entry* e = find(bodies_[node.body.index()], p.net, bit);
-                if (!e || e->kind != EntryKind::Conn)
-                    continue;
-                const SigSpec& rhs = body.connections[e->index].rhs;
-                const std::uint32_t pos = e->pos + (bit - e->lo);
-                if (pos >= rhs.width())
-                    continue;
-                const auto inner = bitOf(inst, rhs, pos);
-                bool tristate = !inner && constBit(rhs, pos) == Logic::Z;
-                if (inner) {
-                    const Entry* ce = find(bodies_[node.body.index()], inner->net, inner->bit);
-                    if (ce && ce->kind == EntryKind::Cell && body.cells[ce->index].kind == CellKind::Mux) {
-                        const auto& cell = body.cells[ce->index];
-                        const std::uint32_t cpos = ce->pos + (inner->bit - ce->lo);
-                        for (std::size_t k = 0; k < 2 && k < cell.inputs.size(); ++k)
-                            if (cpos < cell.inputs[k].width() && !bitOf(inst, cell.inputs[k], cpos) &&
-                                constBit(cell.inputs[k], cpos) == Logic::Z)
-                                tristate = true;
-                    }
-                }
-                if (tristate)
-                    pads_.emplace(padKey(inst, p.net, bit),
-                                  inner ? *inner : BitRef{inst, p.net, bit});
+            for (std::uint32_t bit = 0; bit < body.net(p.net).width; ++bit)
+                indexPad({inst, p.net, bit});
+        }
+    }
+}
+
+void DesignView::indexPad(const BitRef& pin) {
+    BitRef current = pin;
+    std::vector<BitRef> aliases;
+    for (;;) {
+        const auto& node = design_.instance(current.inst);
+        const auto& body = bodyOf(current.inst);
+        const auto& index = bodies_[node.body.index()];
+        const Entry* e = find(index, current.net, current.bit);
+        if (!e)
+            return;
+        const std::uint32_t pos = e->pos + (current.bit - e->lo);
+        if (e->kind == EntryKind::ChildOut) {
+            const auto& binding = body.children[e->index].ports[e->sub];
+            const auto target = child(current.inst, e->index);
+            if (binding.dir != PortDir::InOut || !target.valid() || !binding.childNet.valid() ||
+                pos >= bodyOf(target).net(binding.childNet).width)
+                return;
+            current = {target, binding.childNet, pos};
+            aliases.push_back(current);
+            continue;
+        }
+        if (e->kind != EntryKind::Conn)
+            return;
+        if (!aliases.empty() && !body.net(current.net).findAttr("OPENCDC_EXTERNAL_PAD_READ"))
+            return;
+        const auto& rhs = body.connections[e->index].rhs;
+        if (pos >= rhs.width())
+            return;
+        const auto inner = bitOf(current.inst, rhs, pos);
+        bool tristate = !inner && constBit(rhs, pos) == Logic::Z;
+        if (inner) {
+            const Entry* ce = find(index, inner->net, inner->bit);
+            if (ce && ce->kind == EntryKind::Cell && body.cells[ce->index].kind == CellKind::Mux) {
+                const auto& cell = body.cells[ce->index];
+                const auto offset = ce->pos + (inner->bit - ce->lo);
+                for (std::size_t k = 0; k < 2 && k < cell.inputs.size(); ++k)
+                    if (offset < cell.inputs[k].width() && constBit(cell.inputs[k], offset) == Logic::Z)
+                        tristate = true;
             }
         }
+        if (tristate) {
+            pads_.emplace(padKey(pin.inst, pin.net, pin.bit), inner.value_or(pin));
+            for (const auto& alias : aliases)
+                padReadAliases_.emplace(padKey(alias.inst, alias.net, alias.bit), pin);
+        }
+        return;
     }
 }
 
@@ -295,6 +331,12 @@ Driver DesignView::driver(const BitRef& start, const std::function<bool(const Bi
         // a tristate pad: the logic reading it sees the pin
         if (!pads_.empty() && isPad(cur))
             return {DriverKind::PrimaryInput, cur, 0, Logic::X};
+        if (!padReadAliases_.empty()) {
+            if (const auto pad = padReadAliases_.find(padKey(cur.inst, cur.net, cur.bit)); pad != padReadAliases_.end()) {
+                cur = pad->second;
+                continue;
+            }
+        }
 
         const auto& node = design_.instance(cur.inst);
         const ModuleBody& body = design_.body(node.body);
@@ -356,9 +398,13 @@ std::pair<Driver, std::uint32_t> DesignView::driverRun(const BitRef& start, std:
     auto padNet = [&](const BitRef& b) {
         if (pads_.empty())
             return false;
-        const auto it = pads_.lower_bound(padKey(b.inst, b.net, 0));
-        return it != pads_.end() && std::get<0>(it->first) == static_cast<std::uint32_t>(b.inst.index()) &&
-               std::get<1>(it->first) == static_cast<std::uint32_t>(b.net.index());
+        const auto first = padKey(b.inst, b.net, 0);
+        const auto hasNet = [&](const auto& index) {
+            const auto it = index.lower_bound(first);
+            return it != index.end() && std::get<0>(it->first) == std::get<0>(first) &&
+                   std::get<1>(it->first) == std::get<1>(first);
+        };
+        return hasNet(pads_) || hasNet(padReadAliases_);
     };
     // bits left in the chunk of `sig` that holds bit `index` (and whether it is constant)
     auto chunkLeft = [](const SigSpec& sig, std::uint32_t index) -> std::pair<std::uint32_t, bool> {

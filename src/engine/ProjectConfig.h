@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -128,8 +129,10 @@ inline constexpr int kProjectFormatVersion = 1;
 /// Reads and validates a project file. Errors carry codes PRJ-*. A vendor
 /// project (isVendorProjectFile) is imported (engine/VivadoProject.h, ...);
 /// `coreTarget` is the target of a FuseSoC core (empty: synth, else default).
+/// `gowinNetlists` selects sibling .vo files in a Gowin project.
 [[nodiscard]] Result<ProjectConfig> loadProjectFile(const std::filesystem::path& file,
-                                                    const std::string& coreTarget = {});
+                                                    const std::string& coreTarget = {},
+                                                    std::span<const std::filesystem::path> gowinNetlists = {});
 
 /// Parses project JSON text; `baseDir` resolves relative paths.
 [[nodiscard]] Result<ProjectConfig> parseProjectJson(std::string_view jsonText,

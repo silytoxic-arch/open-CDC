@@ -8,7 +8,7 @@
 // The synthesis settings are in a JSON file of the project's impl directory:
 // impl/<project>_process_config.json (newer Gowin EDA) or
 // impl/project_process_config.json. The import takes:
-// - the enabled design files: file.verilog (.v, .sv), file.vhdl;
+// - the enabled design files: file.verilog (.v, .sv, .vo), file.vhdl;
 // - the timing constraints: file.sdc;
 // - from the settings: the top module (TopModule; empty: found by OpenCDC),
 //   the Verilog standard (Verilog_Standard: Vlg_Std_V1995, Vlg_Std_V2001,
@@ -20,6 +20,7 @@
 #include "engine/ProjectConfig.h"
 
 #include <filesystem>
+#include <span>
 #include <string_view>
 
 namespace opencdc::engine {
@@ -28,8 +29,11 @@ namespace opencdc::engine {
 [[nodiscard]] bool isGowinProjectFile(const std::filesystem::path& file);
 
 /// The project `file` with the settings of its impl directory.
-/// Errors: PRJ-OPEN, PRJ-GPRJ-PARSE.
-[[nodiscard]] Result<ProjectConfig> projectFromGprjFile(const std::filesystem::path& file);
+/// Each selected .vo replaces one enabled Verilog source with the same path
+/// stem. Relative selections are resolved against the directory of `file`.
+/// Errors: PRJ-OPEN, PRJ-GPRJ-PARSE, PRJ-GPRJ-NETLIST.
+[[nodiscard]] Result<ProjectConfig> projectFromGprjFile(const std::filesystem::path& file,
+                                                        std::span<const std::filesystem::path> netlists = {});
 
 /// The project text `gprjText` of `gprjFile` and the settings `configJson`
 /// (empty: none); paths resolve against the project directory.
