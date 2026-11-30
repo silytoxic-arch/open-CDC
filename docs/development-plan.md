@@ -110,3 +110,7 @@ ctest --test-dir build/macos-cli --parallel 8 --output-on-failure --no-tests=err
 ## 翻转同步器事件保真
 
 独立 RTL 仿真已覆盖事件间隔充足和两个事件落入同一目的采样间隔的正反例。OpenCDC 保留已识别的同步器结构，对事件间隔未验证的路径保留审查状态，并沿用严格策略的协议阻断项。下一批参考用例按独立单比特时钟对、缺级同步器、多比特汇聚及异步复位扩展。详见 [阶段记录](progress/stage-toggle-event-verification.md)。
+
+## 提前暴露的同步器输出
+
+独立 RTL 仿真确认第一拍旁路比正常第二拍早一个目的时钟采样。顶层输出的位级依赖现纳入同步链结构检查，Strict CDC 会阻断过早暴露的路径。后续优先扩展多比特重汇聚与异步复位的独立用例。详见 [输出旁路阶段记录](progress/stage-synchronizer-output-taps.md)。
