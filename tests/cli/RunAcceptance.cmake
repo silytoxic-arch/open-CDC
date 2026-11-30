@@ -46,7 +46,7 @@ run_case(clean 0 --require-clean)
 string(JSON passed GET "${result}" acceptance passed)
 string(JSON policy GET "${result}" acceptance policyVersion)
 string(JSON count LENGTH "${result}" acceptance blockers)
-if(NOT passed OR NOT policy EQUAL 1 OR NOT count EQUAL 0)
+if(NOT passed OR NOT policy EQUAL 2 OR NOT count EQUAL 0)
     message(FATAL_ERROR "Clean design did not pass the strict check")
 endif()
 
@@ -70,6 +70,34 @@ expect_blocked(unconstrained 5 excluded-sources)
 expect_blocked(assumed 5 clock-policy-assumes-relation)
 expect_blocked(blackbox 1 analysis-errors)
 expect_blocked(blackbox 5 analysis-warnings --blackbox-unknown)
+
+file(WRITE "${WORK}/clockless.v" "module top(output wire q); assign q = 1'b0; endmodule\n")
+file(WRITE "${WORK}/clockless.ocdc.json" [=[
+{"format":"opencdc-project","version":1,"name":"clockless","top":"top","sources":["clockless.v"]}
+]=])
+expect_blocked(clockless 5 no-clocks)
+
+file(WRITE "${WORK}/broken.v" "module top(input ;\n")
+file(WRITE "${WORK}/broken.ocdc.json" [=[
+{"format":"opencdc-project","version":1,"name":"broken","top":"top","sources":["broken.v"]}
+]=])
+expect_blocked(broken 1 cdc-unavailable)
+string(JSON blockers GET "${result}" acceptance blockers)
+if(NOT blockers MATCHES "incomplete-stages")
+    message(FATAL_ERROR "HDL parse failure should identify incomplete stages")
+endif()
+
+file(READ "${WORK}/clean.ocdc.json" clean_project)
+string(REPLACE "clocks.sdc" "quiet_option.sdc" quiet_project "${clean_project}")
+file(WRITE "${WORK}/quiet_option.ocdc.json" "${quiet_project}")
+file(READ "${WORK}/clocks.sdc" clean_constraints)
+file(WRITE "${WORK}/quiet_option.sdc" "${clean_constraints}set_false_path -quiet -unsupported_switch -from [get_ports d]\n")
+run_case(quiet_option 0)
+string(JSON diagnostics GET "${result}" diagnostics)
+if(NOT diagnostics MATCHES "CON-UNKNOWN-OPTION")
+    message(FATAL_ERROR "quiet option fixture did not reach the unknown option diagnostic")
+endif()
+expect_blocked(quiet_option 5 ignored-constraint-options)
 
 file(WRITE "${WORK}/crossing.v" [=[
 module top(input a, b, input [7:0] d, output reg [7:0] q);
@@ -108,4 +136,32 @@ expect_blocked(crossing 3 violating-paths)
 string(JSON count GET "${result}" summary waivedHits)
 if(NOT count EQUAL 0)
     message(FATAL_ERROR "Expired waiver must not cover any findings")
+endif()
+
+function(expect_invalid_waiver content diagnostic)
+    file(WRITE "${WORK}/waiver.json" "${content}")
+    expect_blocked(crossing 1 analysis-errors)
+    string(JSON count GET "${result}" summary waivedHits)
+    string(JSON diagnostics GET "${result}" diagnostics)
+    if(NOT count EQUAL 0 OR NOT diagnostics MATCHES "${diagnostic}")
+        message(FATAL_ERROR "Invalid waiver affected CDC findings or lacked ${diagnostic}\n${diagnostics}")
+    endif()
+endfunction()
+
+string(REPLACE [=["source":"top.tx"]=] [=["source":["top.tx"]]=] bad_selector "${active}")
+expect_invalid_waiver("${bad_selector}" WAIVER-INVALID)
+
+string(REPLACE "2099-12-31" "2099-02-31" bad_date "${active}")
+expect_invalid_waiver("${bad_date}" WAIVER-INVALID)
+
+string(REPLACE [=["version":1]=] [=["version":"1"]=] bad_header "${active}")
+expect_invalid_waiver("${bad_header}" WAIVER-SCHEMA)
+
+string(REPLACE [=["version":1]=] [=["version":1e400]=] bad_numeric_header "${active}")
+expect_invalid_waiver("${bad_numeric_header}" WAIVER-SCHEMA)
+
+execute_process(COMMAND "${EXE}" waivers "${WORK}/crossing.ocdc.json" --fail-on invalid
+    RESULT_VARIABLE rc OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr)
+if(NOT rc STREQUAL "4" OR NOT "${stdout}${stderr}" MATCHES "WAIVER-SCHEMA")
+    message(FATAL_ERROR "expected waiver audit exit 4, got ${rc}\n${stdout}${stderr}")
 endif()

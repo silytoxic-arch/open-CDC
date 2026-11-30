@@ -38,6 +38,9 @@ AcceptanceResult evaluateAcceptance(const AnalysisResult& result) {
     add("ignored-primitive-ports", diagnosticCount("FE-PRIMITIVE-PORT"), "Primitive port connections that were omitted");
     add("ignored-primitive-parameters", diagnosticCount("FE-PRIMITIVE-PARAM"), "Primitive parameters that were omitted");
     add("unmatched-constraints", diagnosticCount("CON-UNMATCHED"), "Constraint diagnostics for unmatched targets");
+    // A timing exception with -quiet may reduce an ignored option to an informational diagnostic.
+    add("ignored-constraint-options", diagnosticCount("CON-UNKNOWN-OPTION") + diagnosticCount("CON-UNSUPPORTED-OPTION"),
+        "Unknown or unsupported constraint options");
 
     if (result.cdc) {
         const auto& stats = result.cdc->stats;
