@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/silytoxic-arch/open-CDC/actions/workflows/ci.yml/badge.svg)](https://github.com/silytoxic-arch/open-CDC/actions/workflows/ci.yml)
 
-FPGA clock-domain-crossing (CDC) static analysis tool for Verilog, VHDL and mixed designs. The **0.96.0** development version adds an opt-in strict CDC check for CI. Version 0.95.0 added Gowin DVI TX clock-domain analysis for the Tang Nano 20K HDMI example. Version 0.94.0 added Gowin camera/FIFO/PLL coverage, Intel Native PHY RX domains and conservative resolved-net dependencies. Validation evidence and model limits are recorded in the [release checklist](docs/release-checklist.md), [stage 95 report](docs/progress/stage-95.md) and [development plan](docs/development-plan.md).
+FPGA clock-domain-crossing (CDC) static analysis tool for Verilog, VHDL and mixed designs. The **0.96.1** development version rejects malformed waivers and blocks strict CI acceptance on ignored constraint options and unverified protocols. Version 0.96.0 added an opt-in strict CDC check for CI. Version 0.95.0 added Gowin DVI TX clock-domain analysis for the Tang Nano 20K HDMI example. Version 0.94.0 added Gowin camera/FIFO/PLL coverage, Intel Native PHY RX domains and conservative resolved-net dependencies. Validation evidence and model limits are recorded in the [release checklist](docs/release-checklist.md), [0.96.1 verification](docs/progress/stage-96.1.md), [stage 95 report](docs/progress/stage-95.md) and [development plan](docs/development-plan.md).
 
 The architecture is described in [docs/architecture.md](docs/architecture.md).
 
@@ -172,7 +172,7 @@ $ opencdc analyze examples/cdc_advanced/cdc_advanced_waived.ocdc.json -q
 ...
   [completed] Waiver application ... - 2 waiver(s) from 1 file(s); 3 rule hit(s) waived, 0 expired, 0 unused
 ...
-Rules   : 3 error violation(s), 0 warning violation(s), 1 path(s) at potential risk, 0 path(s) need review, 3 hit(s) waived
+Rules   : 3 error violation(s), 0 warning violation(s), 1 path(s) at potential risk, 1 path(s) need review, 3 hit(s) waived
 (exit code 3)
 $ opencdc waivers examples/cdc_advanced/cdc_advanced_waived.ocdc.json --fail-on unused,expired,invalid
 ...
@@ -223,7 +223,7 @@ Use the strict check in CI when warnings, paths that need review, or known analy
 opencdc analyze project.ocdc.json --require-clean --json result.json --quiet
 ```
 
-The check rejects analysis warnings and incomplete stages, missing clocks or CDC results, unsupported RTL, unresolved register clocks, omitted primitive connections or parameters, unmatched constraint targets, assumed clock relations, excluded connections or sources, combinational loops, and unresolved CDC findings. Active waivers still apply to the rule hits they cover. Unknown clock relations and analysis coverage gaps remain independent blockers.
+The check rejects analysis warnings and incomplete stages, missing clocks or CDC results, unsupported RTL, unresolved register clocks, omitted primitive connections or parameters, unmatched constraint targets, unknown or unsupported constraint options, assumed clock relations, excluded connections or sources, combinational loops, and unresolved CDC findings. Active waivers still apply to the rule hits they cover. Unknown clock relations, analysis coverage gaps and unverified protocol conditions remain independent blockers. A path exception with `-quiet` can log an ignored option as informational. Strict policy version 2 reports it under `ignored-constraint-options`. It also blocks paths with unverified protocol conditions, such as qualified data with unchecked source stability, under `unverified-protocol-paths`. Review the path’s `unverifiedConditions` in the JSON report.
 
 With `--require-clean`, the JSON report adds `acceptance` with `policyVersion`, `passed`, and `blockers`. Each blocker has a stable `code`, a `count`, and a human-readable `message`. CI can use the exit code and archive the report even when the check fails. A pass means that this analysis reported none of the listed blockers. Hardware signoff still requires evidence for the applicable protocols, constraints, and device implementation.
 
@@ -279,7 +279,7 @@ A `constraints` entry `{"file": …, "ref": "<module>"}` is a scoped constraint 
 
 `options.unknownModules` (default `error`) sets what happens with instances of modules defined nowhere, typically vendor IP cores whose generated HDL is not in the sources: `error` stops before CDC analysis (the message says how to add the IP's HDL), `blackbox` analyzes them as black boxes with a warning each — their outputs have no clock domain, so crossings through them are not checked.
 
-`options.reconvergenceDepth` (default 2, range 0–8) is the number of register levels after synchronizer outputs that CDC-005 searches for reconvergence.
+`options.reconvergenceDepth` (default 2, range 0–8) bounds CDC-005 reconvergence and CDC-008 multi-bit output analysis after the final synchronizer stage.
 
 Output ports are checked when `set_output_delay -clock <clk>` names the clock the receiver samples them with: every register or input with a clock domain that drives the port must be synchronous to that clock (`CDC-OUTPUT-CLOCK` otherwise, one warning per constraint and driver clock). `set_false_path -to [get_ports …]` exempts a port (with `-from [get_clocks …]`, only the drivers of those clocks); a waiver for rule `CDC-OUTPUT-CLOCK` covers a reviewed one (see [docs/waivers.md](docs/waivers.md)). The JSON result (`cdc.outputCrossings`) and the HTML report list them.
 
@@ -325,7 +325,7 @@ A Gowin EDA project (`.gprj`) can be given wherever a project is expected, as a 
 * without a top module, Gowin EDA chooses the top itself: OpenCDC analyzes the root module with the deepest hierarchy (`options.topSelection: deepest`, `FE-AUTO-TOP`);
 * the Gowin cell models (`options.gowinPrimitives`).
 
-Gowin models include `SP` RAM and a restricted static GW5 PLL configuration. An encrypted Gowin FIFO may use its adjacent `.ipc` only when its standard equal-width, independent-clock configuration is fully recognized; unsupported options produce diagnostics. These are CDC interface models. The supported Gowin DVI TX 1.0 IPC and protected wrapper model the RGB capture and TMDS launch domains using the wired clocks. See [primitive limits](docs/primitives.md) and the [Gowin HDMI validation](docs/progress/stage-95.md).
+Gowin models include `SP` RAM and a restricted static GW5 PLL configuration. The Gowin FIFO 3.0 CDC model supports standard equal-width, independent-clock configurations with optional occupancy counts and a single constant almost-empty threshold. OpenCDC checks the adjacent `.ipc` against the protected source's public wrapper. The Gowin DVI TX 1.0 model uses the wired RGB capture and TMDS launch clocks. See [primitive limits](docs/primitives.md) and the [Gowin HDMI validation](docs/progress/stage-95.md).
 
 Reported: missing files (`PRJ-GPRJ-MISSING`), disabled files, physical constraints (`.cst`), analyzer configurations (`.gao`) and other files (`PRJ-GPRJ-SKIPPED`), unreadable settings (`PRJ-GPRJ-CONFIG`). In Gowin SDC files, `//` starts a comment, also after a command; `report_timing` and the other reporting commands are ignored.
 

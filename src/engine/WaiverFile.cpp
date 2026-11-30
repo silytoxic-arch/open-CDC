@@ -2,16 +2,28 @@
 
 #include "core/PathUtil.h"
 #include "engine/ProjectConfig.h"
+#include "rules/Waiver.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <fstream>
-#include <regex>
 #include <sstream>
 
 namespace opencdc::engine {
 
 namespace {
+
+template <typename Json>
+std::string waiverSchemaProblem(const Json& root) {
+    if (!root.is_object() || !root.contains("format") || root["format"] != kWaiverFormatName)
+        return std::string("not an OpenCDC waiver file (format \"") + kWaiverFormatName + "\" expected)";
+    if (!root.contains("version") || !root["version"].is_number_integer() || root["version"] != kWaiverFormatVersion)
+        return "unsupported waiver file version (1 expected)";
+    if (!root.contains("waivers") || !root["waivers"].is_array())
+        return "field 'waivers' must be an array";
+    return {};
+}
 
 std::uint32_t lineOfId(const std::string& text, const std::string& id) {
     const auto key = "\"" + id + "\"";
@@ -40,30 +52,31 @@ void readWaiverFile(const std::filesystem::path& file, std::vector<cdc::WaiverRe
     try {
         root = nlohmann::json::parse(text);
     }
-    catch (const nlohmann::json::parse_error& e) {
+    catch (const nlohmann::json::exception& e) {
         sink.report({"WAIVER-SCHEMA", Severity::Error, std::string("invalid JSON: ") + e.what(), {name, 1, 1}, {}});
         return;
     }
     auto schema = [&](const std::string& msg) {
         sink.report({"WAIVER-SCHEMA", Severity::Error, msg, {name, 1, 1}, {}});
     };
-    if (!root.is_object() || root.value("format", "") != kWaiverFormatName)
-        return schema(std::string("not an OpenCDC waiver file (format \"") + kWaiverFormatName + "\" expected)");
-    if (root.value("version", 0) != kWaiverFormatVersion)
-        return schema("unsupported waiver file version (1 expected)");
-    const auto it = root.find("waivers");
-    if (it == root.end() || !it->is_array())
-        return schema("field 'waivers' must be an array");
+    if (const auto problem = waiverSchemaProblem(root); !problem.empty())
+        return schema(problem);
 
-    static const std::regex date(R"(\d{4}-\d{2}-\d{2})");
-    for (const auto& w : *it) {
+    for (const auto& w : root["waivers"]) {
         if (!w.is_object()) {
             schema("every waiver must be an object");
             continue;
         }
+        const char* invalidField = nullptr;
         auto str = [&](const char* key) {
-            auto f = w.find(key);
-            return f != w.end() && f->is_string() ? f->get<std::string>() : std::string();
+            const auto f = w.find(key);
+            if (f == w.end())
+                return std::string{};
+            if (f->is_string())
+                return f->get<std::string>();
+            if (!invalidField)
+                invalidField = key;
+            return std::string{};
         };
         cdc::WaiverRecord r;
         r.id = str("id");
@@ -85,6 +98,10 @@ void readWaiverFile(const std::filesystem::path& file, std::vector<cdc::WaiverRe
                 key != "timingException" && key != "reason" && key != "author" && key != "expires" && key != "comment")
                 sink.report({"WAIVER-SCHEMA", Severity::Warning,
                              "waiver '" + r.id + "': unknown field '" + key + "' ignored", r.loc, {}});
+        if (invalidField) {
+            invalid(std::string("'") + invalidField + "' must be a string");
+            continue;
+        }
         if (r.id.empty()) {
             invalid("missing 'id'");
             continue;
@@ -103,8 +120,8 @@ void readWaiverFile(const std::filesystem::path& file, std::vector<cdc::WaiverRe
                     "timingException");
             continue;
         }
-        if (!r.expires.empty() && !std::regex_match(r.expires, date)) {
-            invalid("'expires' must be YYYY-MM-DD");
+        if (!r.expires.empty() && !rules::isValidWaiverDate(r.expires)) {
+            invalid("'expires' must be a valid date in YYYY-MM-DD format");
             continue;
         }
         out.push_back(std::move(r));
@@ -112,7 +129,6 @@ void readWaiverFile(const std::filesystem::path& file, std::vector<cdc::WaiverRe
 }
 
 std::string waiverProblem(const cdc::WaiverRecord& w, const std::vector<std::string>& taken) {
-    static const std::regex date(R"(\d{4}-\d{2}-\d{2})");
     if (w.id.empty())
         return "the waiver needs an id";
     if (std::ranges::find(taken, w.id) != taken.end())
@@ -123,8 +139,8 @@ std::string waiverProblem(const cdc::WaiverRecord& w, const std::vector<std::str
         w.timingException.empty())
         return "it would cover every rule hit: give at least one of rule, fingerprint, source, destination, "
                "timingException";
-    if (!w.expires.empty() && !std::regex_match(w.expires, date))
-        return "the expiry date must be YYYY-MM-DD";
+    if (!w.expires.empty() && !rules::isValidWaiverDate(w.expires))
+        return "the expiry date must be a valid date in YYYY-MM-DD format";
     return {};
 }
 
@@ -141,15 +157,11 @@ std::string loadForEdit(const std::filesystem::path& file, nlohmann::ordered_jso
     try {
         root = nlohmann::ordered_json::parse(buf.str());
     }
-    catch (const nlohmann::json::parse_error& e) {
+    catch (const nlohmann::json::exception& e) {
         return "'" + name + "' is not valid JSON: " + e.what();
     }
-    if (!root.is_object() || root.value("format", "") != kWaiverFormatName)
-        return "'" + name + "' is not an OpenCDC waiver file";
-    if (root.value("version", 0) != kWaiverFormatVersion)
-        return "'" + name + "' has an unsupported waiver file version";
-    if (!root.contains("waivers") || !root["waivers"].is_array())
-        return "'" + name + "': field 'waivers' must be an array";
+    if (const auto problem = waiverSchemaProblem(root); !problem.empty())
+        return "'" + name + "': " + problem;
     return {};
 }
 
@@ -199,7 +211,7 @@ void setFields(nlohmann::ordered_json& e, const cdc::WaiverRecord& w) {
 
 nlohmann::ordered_json* entryWithId(nlohmann::ordered_json& root, const std::string& id) {
     for (auto& e : root["waivers"])
-        if (e.is_object() && e.value("id", "") == id)
+        if (e.is_object() && e.contains("id") && e["id"] == id)
             return &e;
     return nullptr;
 }
@@ -255,7 +267,7 @@ std::string removeWaiver(const std::filesystem::path& file, const std::string& i
         return err;
     auto& list = root["waivers"];
     for (auto it = list.begin(); it != list.end(); ++it)
-        if (it->is_object() && it->value("id", "") == id) {
+        if (it->is_object() && it->contains("id") && (*it)["id"] == id) {
             list.erase(it);
             return writeAtomically(file, root);
         }

@@ -2,6 +2,7 @@
 
 #include "cdc/CdcModel.h"
 #include "core/Diagnostic.h"
+#include "core/Progress.h"
 
 #include <cstdint>
 #include <optional>
@@ -29,11 +30,14 @@ namespace opencdc::rules {
 /// `today` (0 = no warning) are reported (WAIVER-EXPIRING) and get
 /// WaiverRecord::expiresInDays.
 void applyWaivers(std::vector<cdc::WaiverRecord> waivers, cdc::CdcResult& result, std::string_view today,
-                  DiagnosticSink& sink, std::uint32_t expiryWarningDays = 0);
+                  DiagnosticSink& sink, std::uint32_t expiryWarningDays = 0, const CancellationToken& cancel = {});
 
 /// State of an applied waiver: "expired" (not applied), "unused" (covers
 /// nothing), "expiring" (used, expires within the warning period) or "active".
 [[nodiscard]] std::string_view waiverState(const cdc::WaiverRecord& w) noexcept;
+
+/// Validates a proleptic Gregorian expiry date in YYYY-MM-DD format.
+[[nodiscard]] bool isValidWaiverDate(std::string_view date) noexcept;
 
 /// Days from date `from` to date `to` (both YYYY-MM-DD, proleptic
 /// Gregorian); nullopt if either is malformed.
@@ -42,6 +46,6 @@ void applyWaivers(std::vector<cdc::WaiverRecord> waivers, cdc::CdcResult& result
 /// Reports the output crossings that no waiver covers (CDC-OUTPUT-CLOCK,
 /// warning) and counts them in result.stats.outputCrossings. Call after
 /// applyWaivers (or after the analysis when there are no waivers).
-void reportOutputCrossings(cdc::CdcResult& result, DiagnosticSink& sink);
+void reportOutputCrossings(cdc::CdcResult& result, DiagnosticSink& sink, const CancellationToken& cancel = {});
 
 } // namespace opencdc::rules

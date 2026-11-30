@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -332,12 +333,103 @@ struct ResetWalk {
     bool done = false;
 };
 
+enum class ResetCheck { Verified, Unverified, Failed }; ///< strongest result last
+
+ResetCheck sameResetAssertion(const State& st, std::size_t first, std::size_t next) {
+    if (first == next)
+        return ResetCheck::Verified;
+    const auto [ai, ar] = st.sg.localRegister(first);
+    const auto [bi, br] = st.sg.localRegister(next);
+    const auto& a = st.view.bodyOf(ai).registers[ar].asyncResets;
+    const auto& b = st.view.bodyOf(bi).registers[br].asyncResets;
+    if (a.size() != b.size())
+        return ResetCheck::Unverified;
+
+    ResetCheck result = ResetCheck::Verified;
+    const ResetCheck oppositePolarity = a.size() == 1 ? ResetCheck::Failed : ResetCheck::Unverified;
+    const auto aPins = st.sg.pinBits(first, Pin::AsyncReset);
+    const auto bPins = st.sg.pinBits(next, Pin::AsyncReset);
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (aPins[i].isDirect() && bPins[i].isDirect()) {
+            if (aPins[i].directNode != bPins[i].directNode || aPins[i].directBit != bPins[i].directBit) {
+                result = ResetCheck::Unverified;
+                continue;
+            }
+            const bool aActiveHigh = a[i].activeHigh != aPins[i].directInverted;
+            const bool bActiveHigh = b[i].activeHigh != bPins[i].directInverted;
+            if (aActiveHigh != bActiveHigh)
+                return oppositePolarity;
+            continue;
+        }
+        const auto aBit = st.view.bitOf(ai, a[i].signal, 0);
+        const auto bBit = st.view.bitOf(bi, b[i].signal, 0);
+        if (aBit && bBit) {
+            const auto aDriver = st.view.driver(*aBit);
+            const auto bDriver = st.view.driver(*bBit);
+            if (aDriver.kind == DriverKind::Cell && bDriver.kind == DriverKind::Cell && aDriver.bit == bDriver.bit) {
+                if (a[i].activeHigh != b[i].activeHigh)
+                    return oppositePolarity;
+                continue;
+            }
+        }
+        result = ResetCheck::Unverified;
+    }
+    return result;
+}
+
+std::optional<Logic> knownResetValue(const graph::DesignView& view, InstanceId inst, const SigSpec& signal,
+                                     std::uint32_t bit) {
+    if (const auto literal = constantBit(signal, bit))
+        return *literal == Logic::L0 || *literal == Logic::L1 ? literal : std::nullopt;
+    const auto ref = view.bitOf(inst, signal, bit);
+    return ref ? constValue(view, *ref) : std::nullopt;
+}
+
+ResetCheck resetReleaseSequence(const State& st, const ResetWalk& walk) {
+    std::optional<Logic> released;
+    ResetCheck result = ResetCheck::Verified;
+    for (std::size_t i = 0; i < walk.stages.size(); ++i) {
+        const auto [reg, bit] = walk.stages[i];
+        const auto [inst, local] = st.sg.localRegister(reg);
+        const auto& flop = st.view.bodyOf(inst).registers[local];
+        if (i == 0)
+            released = knownResetValue(st.view, inst, flop.d, bit);
+        else if (released && st.sg.pinBits(reg, Pin::Data)[bit].directInverted)
+            released = *released == Logic::L1 ? Logic::L0 : Logic::L1;
+
+        for (const auto& reset : flop.asyncResets) {
+            const auto asserted = knownResetValue(st.view, inst, reset.value, bit);
+            if (asserted && released) {
+                if (asserted == released)
+                    return ResetCheck::Failed;
+            }
+            else
+                result = ResetCheck::Unverified;
+        }
+    }
+    return result;
+}
+
+void recordResetCheck(ResetChain& chain, const char* text, ResetCheck result) {
+    if (result == ResetCheck::Unverified)
+        chain.unverified.emplace_back(text);
+    else
+        chain.conditions.push_back({text, result == ResetCheck::Verified});
+}
+
+ResetCheck resetCheck(const ResetChain& chain) {
+    if (!chain.ok())
+        return ResetCheck::Failed;
+    return chain.unverified.empty() ? ResetCheck::Verified : ResetCheck::Unverified;
+}
+
 } // namespace
 
 void findResetSynchronizers(State& st) {
     const auto& sg = st.sg;
     std::vector<ResetWalk> walks;
     for (std::size_t g = 0; g < st.view.registerCount(); ++g) {
+        st.checkpoint();
         if (st.domain[g].empty() || sg.pinBits(g, Pin::AsyncReset).empty())
             continue;
         if (!sg.pinBits(g, Pin::Enable).empty() || !sg.pinBits(g, Pin::SyncReset).empty())
@@ -365,6 +457,7 @@ void findResetSynchronizers(State& st) {
         level.erase(std::unique(level.begin(), level.end()), level.end());
         st.queryConsumers(level);
         for (auto& w : walks) {
+            st.checkpoint();
             if (w.done)
                 continue;
             const auto [curReg, curBit] = w.stages.back();
@@ -403,6 +496,7 @@ void findResetSynchronizers(State& st) {
     st.queryConsumers(lasts);
 
     for (auto& w : walks) {
+        st.checkpoint();
         const auto [lastReg, lastBit] = w.stages.back();
         std::set<std::size_t> protectedRegs;
         for (const auto& c : st.consumersOf(lastReg))
@@ -418,16 +512,27 @@ void findResetSynchronizers(State& st) {
         ResetChain rc;
         rc.stages = w.stages;
         rc.protectedRegisters = protectedRegs.size();
-        rc.conditions.push_back({"the first stage has a constant data input", true});
-        rc.conditions.push_back({"all stages share the same asynchronous reset", true});
+        rc.conditions.push_back({"the first stage has no data-domain source", true});
+        ResetCheck commonReset = ResetCheck::Verified;
+        for (const auto& stage : w.stages)
+            commonReset = std::max(commonReset, sameResetAssertion(st, w.stages.front().first, stage.first));
+        recordResetCheck(rc, "all stages share the same asynchronous reset assertion", commonReset);
+        recordResetCheck(rc, "each stage's asynchronous reset value differs from its released value",
+                         resetReleaseSequence(st, w));
         rc.conditions.push_back({"at least " + std::to_string(st.opt.minSyncStages) + " stages (found " +
                                      std::to_string(w.stages.size()) + ")",
                                  w.stages.size() >= st.opt.minSyncStages});
         rc.conditions.push_back({"stages before the last drive only the next stage", !middleFanout});
         rc.conditions.push_back({"all stages are clocked by the same clock and edge", true});
         const std::size_t idx = st.resetChains.size();
-        for (const auto& [reg, bit] : rc.stages)
-            st.resetChainOf.try_emplace(reg, idx);
+        const ResetCheck check = resetCheck(rc);
+        for (const auto& stage : rc.stages) {
+            auto [it, inserted] = st.resetChainOf.try_emplace(stage.first, idx);
+            // One word-level register can contain several bit-level chains.
+            // A passing bit must not hide a failing or unverified bit.
+            if (!inserted && it->second != idx && check > resetCheck(st.resetChains[it->second]))
+                it->second = idx;
+        }
         st.resetChains.push_back(std::move(rc));
     }
     st.result->stats.resetSynchronizers = st.resetChains.size();
@@ -436,6 +541,7 @@ void findResetSynchronizers(State& st) {
 void classifyResetPaths(State& st) {
     const auto& nodes = st.sg.nodes();
     for (std::size_t i = 0; i < st.result->paths.size(); ++i) {
+        st.checkpoint();
         CdcPath& p = st.result->paths[i];
         if (p.pin != Pin::AsyncReset)
             continue;
@@ -455,9 +561,14 @@ void classifyResetPaths(State& st) {
             p.syncType = SyncType::ResetSync;
             p.syncStages = static_cast<std::uint32_t>(rc.stages.size());
             p.conditions = rc.conditions;
+            p.unverified = rc.unverified;
             for (const auto& [reg, bit] : rc.stages)
                 p.syncRegisters.push_back(st.stageName(reg, bit));
-            p.syncStatus = rc.ok() ? SyncStatus::NecessaryConditionsVerified : SyncStatus::StructureRecognized;
+            switch (resetCheck(rc)) {
+                case ResetCheck::Verified: p.syncStatus = SyncStatus::NecessaryConditionsVerified; break;
+                case ResetCheck::Unverified: p.syncStatus = SyncStatus::ProtocolUnverified; break;
+                case ResetCheck::Failed: p.syncStatus = SyncStatus::StructureRecognized; break;
+            }
             p.notes.push_back(rc.protectedRegisters > 0
                                   ? "reset synchronizer (asynchronous assertion, synchronous release); its output "
                                     "drives the asynchronous reset of " +
@@ -495,6 +606,7 @@ public:
         std::vector<std::uint32_t> toggleLasts;
         checkSplitGray();
         for (std::size_t i = 0; i < paths.size(); ++i) {
+            st_.checkpoint();
             CdcPath& p = paths[i];
             if (p.pin != Pin::Data || !isChainType(p.syncType) || !st_.isRegister(p.srcNode) ||
                 st_.isConstantDataFlop(p.srcNode) || p.syncType == SyncType::Gray)
@@ -514,9 +626,11 @@ public:
         }
         indexBackPaths();
         prefetchDownstream(2);
-        for (std::size_t i = 0; i < paths.size(); ++i)
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            st_.checkpoint();
             if (paths[i].syncType == SyncType::QualifiedData)
                 checkHandshake(i);
+        }
     }
 
 private:
@@ -766,6 +880,7 @@ private:
         auto& paths = st_.result->paths;
         std::map<std::tuple<std::size_t, std::uint32_t, int>, std::vector<std::size_t>> groups;
         for (std::size_t i = 0; i < paths.size(); ++i) {
+            st_.checkpoint();
             const CdcPath& p = paths[i];
             const bool levelChain = p.syncType == SyncType::TwoFlop || p.syncType == SyncType::ThreeFlop ||
                                     p.syncType == SyncType::MultiFlop;
@@ -810,9 +925,13 @@ private:
             std::erase_if(p.unverified, [](const std::string& s) { return s.find("(CDC-008)") != std::string::npos; });
             p.notes.push_back("each of the " + std::to_string(p.width) +
                               " bits toggles on its own event: the bits are independent toggle synchronizers");
-            if (p.syncStatus == SyncStatus::ProtocolUnverified && p.unverified.empty())
-                p.syncStatus = SyncStatus::NecessaryConditionsVerified;
         }
+        // The chain can transfer a level, but two source transitions between
+        // destination samples cancel before any edge detector can see them.
+        p.unverified.push_back("when transitions carry events, each toggle must be sampled before the next source "
+                               "event; minimum event spacing and destination sampling are unverified");
+        if (p.syncStatus == SyncStatus::NecessaryConditionsVerified)
+            p.syncStatus = SyncStatus::ProtocolUnverified;
         return true;
     }
 
@@ -865,21 +984,22 @@ private:
                 for (const auto& bi : st_.sg.pinBits(c.reg, pin))
                     for (const auto& e : st_.sg.entries(bi, scratch))
                         if (stages.contains(e.node)) {
-                            p.notes.push_back("the destination detects toggles in '" + st_.sg.nodes()[c.reg].name +
-                                              "' (it compares two consecutive samples)");
+                            p.notes.push_back("destination logic in '" + st_.sg.nodes()[c.reg].name +
+                                              "' reads consecutive samples (possible edge detector)");
                             return;
                         }
             }
         }
         p.notes.push_back("no register after the synchronizer compares two consecutive samples (the edge "
-                          "detection may be combinational or outside the design): a level reader sees one change per "
-                          "event, not a pulse");
+                          "detection may be combinational or outside the design); a level reader observes only the "
+                          "sampled state");
     }
 
     /// Indexes for handshake / FIFO matching (built once).
     void indexBackPaths() {
         const auto& paths = st_.result->paths;
         for (std::size_t k = 0; k < paths.size(); ++k) {
+            st_.checkpoint();
             const CdcPath& p = paths[k];
             if (p.pin != Pin::Data || !isChainType(p.syncType) || p.srcUnclocked)
                 continue;
@@ -897,6 +1017,7 @@ private:
         std::unordered_set<std::uint32_t> seen;
         std::vector<std::uint32_t> level;
         for (std::size_t i = 0; i < st_.result->paths.size(); ++i) {
+            st_.checkpoint();
             if (st_.result->paths[i].syncType != SyncType::QualifiedData)
                 continue;
             if (auto q = st_.qualifierPath.find(i); q != st_.qualifierPath.end())
@@ -1164,12 +1285,13 @@ struct GFact {
 
 } // namespace
 
-void analyzeConvergence(State& st) {
+void analyzeConvergence(State& st, std::span<const OutputBit> outputs) {
     auto& paths = st.result->paths;
     const auto& nodes = st.sg.nodes();
 
     // Clocks mixed into the crossing's logic (CDC-009).
     for (auto& p : paths) {
+        st.checkpoint();
         if (!p.throughLogic || p.srcUnclocked || p.pin == Pin::AsyncReset)
             continue;
         std::set<std::string> names;
@@ -1204,6 +1326,7 @@ void analyzeConvergence(State& st) {
     // are one value, not reconvergence (and not CDC-008, which needs level chains).
     std::map<std::tuple<std::uint32_t, std::uint32_t, int>, std::vector<std::size_t>> split;
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        st.checkpoint();
         const CdcPath& p = paths[i];
         const bool levelChain = p.syncType == SyncType::TwoFlop || p.syncType == SyncType::ThreeFlop ||
                                 p.syncType == SyncType::MultiFlop || p.syncType == SyncType::Gray;
@@ -1235,22 +1358,41 @@ void analyzeConvergence(State& st) {
     }
 
     // Synchronizer outputs: the last stage of every chain (reset bridges excluded).
-    std::map<StageRef, std::vector<std::size_t>> lastOf; // last stage bit -> paths
-    std::vector<std::uint32_t> lastRegs;
+    using StageLabels = std::map<StageRef, std::vector<std::size_t>>;
+    StageLabels lastOf; // last stage bit -> paths
+    struct WordBit {
+        std::size_t path;
+        std::uint32_t sourceBit;
+        const Chain* chain;
+    };
+    std::vector<WordBit> wordBits;
+    StageLabels wordLastOf; // last stage bit -> indexes into wordBits
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        st.checkpoint();
         const CdcPath& p = paths[i];
         if (p.pin != Pin::Data || !isChainType(p.syncType) || st.isConstantDataFlop(p.srcNode))
             continue;
+        const bool checkWord = !outputs.empty() && p.syncType != SyncType::Gray && p.syncType != SyncType::Toggle &&
+                               (p.width > 1 || splitGroup[i] != kNoIndex);
         for (const auto& c : st.chains[i]) {
             lastOf[c.stages.back()].push_back(i);
-            lastRegs.push_back(SeqGraph::registerNode(c.stages.back().first));
+            if (!checkWord)
+                continue;
+            const auto [first, bit] = c.stages.front();
+            const auto inputs = st.sg.pinBits(first, Pin::Data);
+            if (bit >= inputs.size())
+                continue;
+            ConeEntry scratch;
+            const auto sources = st.sg.entries(inputs[bit], scratch);
+            const auto src = std::ranges::find(sources, p.srcNode, &ConeEntry::node);
+            if (src != sources.end() && src->lo == src->hi) {
+                wordLastOf[c.stages.back()].push_back(wordBits.size());
+                wordBits.push_back({i, src->lo, &c});
+            }
         }
     }
     if (lastOf.empty())
         return;
-    std::ranges::sort(lastRegs);
-    lastRegs.erase(std::unique(lastRegs.begin(), lastRegs.end()), lastRegs.end());
-    st.queryConsumers(lastRegs);
 
     // Labels: which synchronizers (paths) a register bit depends on. Data
     // pin bits are tracked per bit; enable / reset pins affect every bit of
@@ -1282,28 +1424,41 @@ void analyzeConvergence(State& st) {
     };
 
     // Level 0: direct readers of synchronizer outputs.
-    std::unordered_set<std::size_t> seenAtZero;
-    std::vector<std::size_t> frontier;
-    for (const auto reg : lastRegs) {
-        for (const auto& c : st.consumersOf(reg)) {
-            if (c.pin == Pin::AsyncReset || st.domain[c.reg] != st.domain[reg])
-                continue;
-            std::uint32_t read = 0;
-            for (auto it = lastOf.lower_bound({reg, c.lo}); it != lastOf.end() && it->first.first == reg &&
-                                                            it->first.second <= c.hi;
-                 ++it)
-                for (const auto pi : it->second) {
-                    read = sets.unite(read, sets.single(pi));
-                    perPathReads[{pi, c.reg}].insert(it->first);
-                }
-            if (read == 0)
-                continue;
-            const auto [lo, hi] = pinRange(c);
-            addSet(c.reg, lo, hi, read);
-            if (seenAtZero.insert(c.reg).second)
-                frontier.push_back(c.reg);
+    auto seedReaders = [&](const StageLabels& stages, bool recordDirectReads) {
+        std::vector<std::uint32_t> lastRegs;
+        for (const auto& [ref, unused] : stages) {
+            const auto reg = SeqGraph::registerNode(ref.first);
+            if (lastRegs.empty() || lastRegs.back() != reg)
+                lastRegs.push_back(reg);
         }
-    }
+        st.queryConsumers(lastRegs);
+        std::unordered_set<std::size_t> seen;
+        std::vector<std::size_t> readers;
+        for (const auto reg : lastRegs) {
+            st.checkpoint();
+            for (const auto& c : st.consumersOf(reg)) {
+                if (c.pin == Pin::AsyncReset || st.domain[c.reg] != st.domain[reg])
+                    continue;
+                std::uint32_t read = 0;
+                for (auto it = stages.lower_bound({reg, c.lo}); it != stages.end() && it->first.first == reg &&
+                                                                 it->first.second <= c.hi;
+                     ++it)
+                    for (const auto id : it->second) {
+                        read = sets.unite(read, sets.single(id));
+                        if (recordDirectReads)
+                            perPathReads[{id, c.reg}].insert(it->first);
+                    }
+                if (read == 0)
+                    continue;
+                const auto [lo, hi] = pinRange(c);
+                addSet(c.reg, lo, hi, read);
+                if (seen.insert(c.reg).second)
+                    readers.push_back(c.reg);
+            }
+        }
+        return readers;
+    };
+    auto frontier = seedReaders(lastOf, true);
     for (const auto& [key, bitsRead] : perPathReads)
         if (bitsRead.size() >= 2)
             paths[key.first].bitsCombined = true;
@@ -1455,12 +1610,13 @@ void analyzeConvergence(State& st) {
         uniteMemo.emplace(key, id);
         return id;
     };
-    ops.restrict = [&](std::uint32_t m, const std::vector<SeqGraph::Fact>& facts) -> std::uint32_t {
+    auto restrictAt = [&](std::uint32_t m, const std::vector<SeqGraph::Fact>& facts,
+                          std::uint32_t delay) -> std::uint32_t {
         if (m == SeqGraph::kInfeasible)
             return m;
         std::vector<GFact> add;
         for (const auto& f : facts)
-            add.push_back({f.node, f.bit, 0, f.value});
+            add.push_back({f.node, f.bit, delay, f.value});
         std::ranges::sort(add);
         add.erase(std::unique(add.begin(), add.end()), add.end());
         for (std::size_t i = 1; i < add.size(); ++i)
@@ -1469,6 +1625,9 @@ void analyzeConvergence(State& st) {
         const auto [l, g] = members[m];
         auto merged = mergeGuards(guards[g], add);
         return merged ? member(l, internGuard(std::move(*merged))) : SeqGraph::kInfeasible;
+    };
+    ops.restrict = [&](std::uint32_t m, const std::vector<SeqGraph::Fact>& facts) {
+        return restrictAt(m, facts, 0);
     };
     ops.labelsOnly = [&](std::uint32_t m) {
         return m == SeqGraph::kInfeasible ? m : member(members[m].first, 0);
@@ -1549,10 +1708,14 @@ void analyzeConvergence(State& st) {
         f.resize(k);
         kept = f;
     };
+    bool forCoUse = false;
+    const StageLabels* activeLast = &lastOf;
     ops.either = [&](std::uint32_t a, std::uint32_t b) -> std::uint32_t {
         if (a == SeqGraph::kInfeasible)
             return b;
-        if (b == SeqGraph::kInfeasible || a == b)
+        // Retain a real alternative when checking co-use. A widened union
+        // could promote two mutually exclusive bits to a risk finding.
+        if (b == SeqGraph::kInfeasible || a == b || forCoUse)
             return a;
         const auto [la, ga] = members[a];
         const auto [lb, gb] = members[b];
@@ -1567,43 +1730,115 @@ void analyzeConvergence(State& st) {
         auto w = it->second.find(kWhole);
         return w == it->second.end() ? 0 : w->second;
     };
-    std::map<StageRef, std::vector<std::size_t>> lastByBit(lastOf.begin(), lastOf.end());
-    auto plainLabel = [&](std::uint32_t node, std::uint32_t bit) {
+    std::unordered_map<std::size_t, std::set<std::uint32_t>> meetingBits;
+    auto isMeetingBit = [&](std::size_t reg, std::uint32_t bit) {
+        const auto found = meetingBits.find(reg);
+        return found != meetingBits.end() && (found->second.contains(kWhole) || found->second.contains(bit));
+    };
+    // Preserve the other bits of a packed register when one bit has already met.
+    auto forwardedLabels = [&](std::size_t reg, std::uint32_t lo, std::uint32_t hi, bool stopAtMeetingBits) {
+        const auto source = labels.find(reg);
+        if (source == labels.end())
+            return 0U;
+        const auto& bits = source->second;
+        const auto stopped = stopAtMeetingBits ? meetingBits.find(reg) : meetingBits.end();
+        std::uint32_t read = wholeOf(reg);
+        if (stopped != meetingBits.end()) {
+            const auto& blocked = stopped->second;
+            if (blocked.contains(kWhole))
+                return 0U;
+            if (read != 0) {
+                const auto covered = std::distance(blocked.lower_bound(lo), blocked.upper_bound(hi));
+                if (static_cast<std::uint64_t>(covered) == static_cast<std::uint64_t>(hi) - lo + 1)
+                    read = 0;
+            }
+        }
+        for (auto it = bits.lower_bound(lo); it != bits.end() && it->first <= hi; ++it)
+            if (stopped == meetingBits.end() || !stopped->second.contains(it->first))
+                read = sets.unite(read, it->second);
+        return read;
+    };
+    auto finalStageLabels = [&](std::size_t reg, std::uint32_t lo, std::uint32_t hi) {
         std::uint32_t id = 0;
-        if (auto it = lastByBit.find({node, bit}); it != lastByBit.end())
-            for (const auto pi : it->second)
-                id = sets.unite(id, sets.single(pi));
+        for (auto it = activeLast->lower_bound({reg, lo}); it != activeLast->end() && it->first.first == reg &&
+                                                         it->first.second <= hi; ++it)
+            for (const auto path : it->second)
+                id = sets.unite(id, sets.single(path));
+        return id;
+    };
+    auto plainLabel = [&](std::uint32_t node, std::uint32_t bit) {
+        auto id = finalStageLabels(node, bit, bit);
         if (auto it = labels.find(node); it != labels.end()) {
             if (auto b = it->second.find(bit); b != it->second.end())
                 id = sets.unite(id, b->second);
         }
         return sets.unite(id, wholeOf(node));
     };
-    // Cell families per clock domain (labels outside the domain do not count).
-    std::map<std::vector<std::pair<std::uint32_t, int>>, SeqGraph::FamilyCache> familyCaches;
+    std::set<StageRef> inProgress;
+    // The output co-use walk must not reuse a family proven with a larger
+    // remaining register budget.
+    auto walkDepth = [&] { return forCoUse ? inProgress.size() : 0U; };
+    using Domain = std::vector<std::pair<std::uint32_t, int>>;
+    std::map<std::pair<Domain, std::size_t>, SeqGraph::FamilyCache> familyCaches;
     auto cacheFor = [&](std::size_t reg) -> SeqGraph::FamilyCache& {
-        std::vector<std::pair<std::uint32_t, int>> key;
+        Domain key;
         for (const auto& ce : st.domain[reg])
             key.emplace_back(ce.clock.value, static_cast<int>(ce.edge));
-        return familyCaches[key];
+        return familyCaches[{std::move(key), walkDepth()}];
     };
     // Family of a register output bit, conditions shifted by one cycle.
-    std::map<StageRef, std::vector<std::uint32_t>> familyMemo;
-    std::set<StageRef> inProgress;
+    std::map<std::pair<StageRef, std::size_t>, std::vector<std::uint32_t>> familyMemo;
+    std::map<StageRef, std::vector<std::uint32_t>> wordFamilies;
+    auto wordFamily = [&](const StageRef& ref, const std::vector<std::size_t>& ids) {
+        auto [cached, inserted] = wordFamilies.try_emplace(ref);
+        auto& family = cached->second;
+        if (inserted) {
+            for (const auto id : ids) {
+                const auto& chain = wordBits[id].chain->stages;
+                auto live = member(sets.single(id), 0);
+                auto cycles = static_cast<std::uint32_t>(chain.size());
+                // A synchronous reset in any stage can replace its input.
+                // Account for when that stage loaded before labelling the output.
+                for (const auto& [reg, unused] : chain) {
+                    if (const auto off = st.sg.syncResetFacts(reg, false))
+                        live = restrictAt(live, *off, cycles);
+                    if (const auto on = st.sg.syncResetFacts(reg, true))
+                        family.push_back(restrictAt(0, *on, cycles));
+                    --cycles;
+                }
+                family.push_back(live);
+            }
+            std::erase(family, SeqGraph::kInfeasible);
+            std::ranges::sort(family);
+            family.erase(std::unique(family.begin(), family.end()), family.end());
+            if (family.empty())
+                family.push_back(0);
+        }
+        return family;
+    };
     std::size_t evalDomainOf = 0; // register whose clock domain the walk is in
+    std::optional<std::uint32_t> outputDepth;
     ops.leaf = [&](std::uint32_t node, std::uint32_t bit) -> std::vector<std::uint32_t> {
         // labels only mean something inside the destination domain
         if (st.domain[node] != st.domain[evalDomainOf])
             return {0};
         const StageRef ref{node, bit};
-        if (auto it = familyMemo.find(ref); it != familyMemo.end())
+        if (forCoUse)
+            if (const auto found = activeLast->find(ref); found != activeLast->end())
+                return wordFamily(ref, found->second);
+        if (outputDepth && (*outputDepth == 0 || (!forCoUse && isMeetingBit(node, bit))))
+            return {member(finalStageLabels(node, bit, bit), 0)};
+        const auto key = std::pair{ref, walkDepth()};
+        if (auto it = familyMemo.find(key); it != familyMemo.end())
             return it->second;
         const std::uint32_t plain = member(plainLabel(node, bit), 0);
         // synchronizer outputs, unlabeled registers, latches, loops and deep
         // register nesting: as is
-        if (plain == 0 || lastByBit.contains(ref) || !st.isRegister(node) || !labels.contains(node) ||
-            inProgress.contains(ref) || inProgress.size() >= 2)
+        if (plain == 0 || activeLast->contains(ref) || !st.isRegister(node) || !labels.contains(node))
             return {plain};
+        const auto depthLimit = forCoUse ? outputDepth.value_or(0) : 2U;
+        if (inProgress.contains(ref) || inProgress.size() >= depthLimit)
+            return {forCoUse ? 0U : plain};
         inProgress.insert(ref);
         auto fam = st.sg.dataAlternatives(node, bit, ops, cacheFor(evalDomainOf));
         inProgress.erase(ref);
@@ -1624,7 +1859,7 @@ void analyzeConvergence(State& st) {
         };
         const auto srstOff = st.sg.syncResetFacts(node, false);
         if (!fam)
-            out = {plain};
+            out = {forCoUse ? 0U : plain};
         else
             for (auto m : *fam) {
                 if (srstOff) // the data input is taken while the reset is inactive
@@ -1637,17 +1872,25 @@ void analyzeConvergence(State& st) {
         std::ranges::sort(out);
         out.erase(std::unique(out.begin(), out.end()), out.end());
         if (out.empty())
-            out = {plain};
-        familyMemo.emplace(ref, out);
+            out = {forCoUse ? 0U : plain};
+        familyMemo.emplace(key, out);
         return out;
     };
-    auto meeting = [&](std::size_t reg) {
+    struct MeetingSet {
+        std::uint32_t labels;
+        std::uint32_t depth;
+    };
+    auto addMeeting = [](std::vector<MeetingSet>& meetings, std::uint32_t set, std::uint32_t depth) {
+        if (std::ranges::find(meetings, set, &MeetingSet::labels) == meetings.end())
+            meetings.push_back({set, depth});
+    };
+    std::map<std::size_t, std::vector<MeetingSet>> points; // register -> label sets of its meeting bits
+    auto meeting = [&](std::size_t reg, std::uint32_t depth) {
         evalDomainOf = reg;
-        std::vector<std::uint32_t> out;
         const auto bl = labels[reg]; // copy: lookups below may add entries
         const auto whole = bl.contains(kWhole) ? bl.at(kWhole) : 0U;
         for (const auto& [bit, id] : bl) {
-            if (bit == kWhole && bl.size() > 1)
+            if (isMeetingBit(reg, bit) || (bit == kWhole && bl.size() > 1))
                 continue;
             const auto all = sets.unite(id, whole);
             if (!meets(all))
@@ -1657,64 +1900,180 @@ void analyzeConvergence(State& st) {
                     for (const auto m : *fam) {
                         // a refinement of the union found by the propagation, never more
                         const auto l = sets.intersect(sets.unite(members[m].first, whole), all);
-                        if (meets(l) && std::ranges::find(out, l) == out.end())
-                            out.push_back(l);
+                        if (meets(l)) {
+                            addMeeting(points[reg], l, depth);
+                            meetingBits[reg].insert(bit);
+                        }
                     }
                     continue;
                 }
-            if (std::ranges::find(out, all) == out.end())
-                out.push_back(all);
+            addMeeting(points[reg], all, depth);
+            meetingBits[reg].insert(bit);
         }
-        return out;
     };
 
-    std::map<std::size_t, std::vector<std::uint32_t>> points; // register -> label sets of its meeting bits
-    std::unordered_map<std::size_t, std::uint32_t> pointDepth;
-    for (const auto reg : frontier)
-        if (auto m = meeting(reg); !m.empty()) {
-            points.emplace(reg, std::move(m));
-            pointDepth.emplace(reg, 0);
+    auto clearFamilies = [&] {
+        familyMemo.clear();
+        for (auto& [key, cache] : familyCaches)
+            cache.clear();
+    };
+    std::map<std::size_t, std::vector<MeetingSet>> outputPoints; // output bit index -> meeting label sets
+    auto inspectOutputs = [&](std::uint32_t depth, const auto& qualifies, const auto& record) {
+        clearFamilies();
+        outputDepth = depth;
+        for (std::size_t index = 0; index < outputs.size(); ++index) {
+            st.checkpoint();
+            const auto& out = outputs[index];
+            std::vector<std::pair<std::size_t, std::uint32_t>> byDomain;
+            ConeEntry scratch;
+            for (const auto& source : st.sg.entries(out.input, scratch)) {
+                auto read = finalStageLabels(source.node, source.lo, source.hi);
+                if (depth != 0)
+                    read = sets.unite(read, forwardedLabels(source.node, source.lo, source.hi, !forCoUse));
+                if (read == 0)
+                    continue;
+                auto group = std::ranges::find_if(byDomain, [&](const auto& entry) {
+                    return st.domain[entry.first] == st.domain[source.node];
+                });
+                if (group == byDomain.end())
+                    group = byDomain.emplace(byDomain.end(), source.node, 0);
+                group->second = sets.unite(group->second, read);
+            }
+            for (const auto& [reg, labelsAtOutput] : byDomain) {
+                if (!qualifies(labelsAtOutput))
+                    continue;
+                evalDomainOf = reg;
+                const auto root = st.view.padInternal(out.port).value_or(out.port);
+                if (const auto alternatives = st.sg.bitAlternatives(root, ops, cacheFor(reg))) {
+                    for (const auto m : *alternatives) {
+                        const auto l = sets.intersect(members[m].first, labelsAtOutput);
+                        if (qualifies(l))
+                            record(index, l, depth);
+                    }
+                }
+                else if (!forCoUse)
+                    record(index, labelsAtOutput, depth);
+            }
         }
+        outputDepth.reset();
+        clearFamilies();
+    };
 
-    // Forward propagation through destination-domain registers up to depth K.
-    for (std::uint32_t depth = 1; depth <= st.opt.reconvergenceDepth && !frontier.empty(); ++depth) {
+    auto propagate = [&](const std::vector<std::size_t>& current, bool forOutput) {
+        struct PendingLabels {
+            std::size_t reg;
+            std::uint32_t lo, hi, labels;
+        };
         std::vector<std::uint32_t> query;
-        for (const auto reg : frontier)
-            if (!points.contains(reg)) // report the first meeting point only
+        for (const auto reg : current)
+            if (forOutput || !points.contains(reg))
                 query.push_back(SeqGraph::registerNode(reg));
         std::ranges::sort(query);
         st.queryConsumers(query);
         std::vector<std::size_t> next;
+        std::vector<PendingLabels> propagated;
         for (const auto n : query) {
+            st.checkpoint();
             const std::size_t reg = n;
-            const BitLabels src = labels[reg];
-            const auto whole = src.contains(kWhole) ? src.at(kWhole) : 0U;
             for (const auto& c : st.consumersOf(reg)) {
                 if (c.pin == Pin::AsyncReset || st.domain[c.reg] != st.domain[reg] || c.reg == reg)
                     continue;
-                // Union of the labels of the bits read.
-                std::uint32_t read = whole;
-                for (auto it = src.lower_bound(c.lo); it != src.end() && it->first <= c.hi; ++it)
-                    read = sets.unite(read, it->second);
+                const auto read = forwardedLabels(reg, c.lo, c.hi, forOutput && !forCoUse);
                 if (read == 0)
                     continue;
                 const auto [lo, hi] = pinRange(c);
-                if (addSet(c.reg, lo, hi, read))
+                if (forOutput)
+                    propagated.push_back({c.reg, lo, hi, read});
+                else if (addSet(c.reg, lo, hi, read))
                     next.push_back(c.reg);
             }
         }
+        // The output depth counts actual registers, so apply each output wave together.
+        for (const auto& change : propagated) {
+            st.checkpoint();
+            if (addSet(change.reg, change.lo, change.hi, change.labels))
+                next.push_back(change.reg);
+        }
         std::ranges::sort(next);
         next.erase(std::unique(next.begin(), next.end()), next.end());
-        familyMemo.clear(); // labels grew
-        for (auto& [k, c] : familyCaches)
-            c.clear();
-        for (const auto reg : next)
+        return next;
+    };
+
+    // Only the output pass needs the earlier label sets at each depth.
+    const bool followOutputRegisters = !outputs.empty() && !frontier.empty() && st.opt.reconvergenceDepth != 0;
+    auto outputLabels = followOutputRegisters ? labels : decltype(labels){};
+    auto outputFrontier = followOutputRegisters ? frontier : std::vector<std::size_t>{};
+    for (const auto reg : frontier)
+        meeting(reg, 0);
+    for (std::uint32_t depth = 1; depth <= st.opt.reconvergenceDepth && !frontier.empty(); ++depth) {
+        frontier = propagate(frontier, false);
+        clearFamilies(); // labels grew
+        for (const auto reg : frontier)
             if (!points.contains(reg))
-                if (auto m = meeting(reg); !m.empty()) {
-                    points.emplace(reg, std::move(m));
-                    pointDepth.emplace(reg, depth);
-                }
-        frontier = std::move(next);
+                meeting(reg, depth);
+    }
+
+    // A direct output adds no register level. The outputs of the first readers
+    // are one level past the final synchronizer stage.
+    auto inspectOutputLevels = [&](std::vector<std::size_t> readers, const auto& qualifies, const auto& record) {
+        inspectOutputs(0, qualifies, record);
+        for (std::uint32_t depth = 1; depth <= st.opt.reconvergenceDepth && !readers.empty(); ++depth) {
+            inspectOutputs(depth, qualifies, record);
+            if (depth < st.opt.reconvergenceDepth)
+                readers = propagate(readers, true);
+        }
+    };
+    labels = std::move(outputLabels);
+    inspectOutputLevels(std::move(outputFrontier), meets, [&](std::size_t index, std::uint32_t set, std::uint32_t depth) {
+        addMeeting(outputPoints[index], set, depth);
+    });
+
+    if (std::ranges::any_of(wordBits, [&](const WordBit& bit) { return !paths[bit.path].bitsCombined; })) {
+        // In this pass a label identifies a source bit, including when one
+        // CDC path represents the entire synchronizer vector.
+        forCoUse = true;
+        activeLast = &wordLastOf;
+        labels.clear();
+        auto readers = st.opt.reconvergenceDepth == 0 ? std::vector<std::size_t>{} : seedReaders(wordLastOf, false);
+        using Word = std::tuple<std::uint32_t, std::uint32_t, int>;
+        auto wordOf = [&](const WordBit& bit) {
+            const auto& p = paths[bit.path];
+            return Word{p.srcNode, p.dstClock.clock.value, static_cast<int>(p.dstClock.edge)};
+        };
+        std::unordered_map<std::uint32_t, std::vector<std::size_t>> combined;
+        auto combinedPaths = [&](std::uint32_t set) -> const std::vector<std::size_t>& {
+            auto [found, inserted] = combined.try_emplace(set);
+            if (!inserted || sets.get(set).size() < 2)
+                return found->second;
+            std::map<Word, std::uint32_t> firstBits;
+            std::set<Word> combinedWords;
+            for (const auto id : sets.get(set)) {
+                const auto& bit = wordBits[id];
+                const auto word = wordOf(bit);
+                const auto [first, fresh] = firstBits.try_emplace(word, bit.sourceBit);
+                if (!fresh && first->second != bit.sourceBit)
+                    combinedWords.insert(word);
+            }
+            for (const auto id : sets.get(set))
+                if (combinedWords.contains(wordOf(wordBits[id])))
+                    found->second.push_back(wordBits[id].path);
+            return found->second;
+        };
+        auto hasNewCoUse = [&](std::uint32_t set) {
+            return std::ranges::any_of(combinedPaths(set), [&](std::size_t path) { return !paths[path].bitsCombined; });
+        };
+        inspectOutputLevels(std::move(readers), hasNewCoUse,
+                            [&](std::size_t index, std::uint32_t set, std::uint32_t depth) {
+                                for (const auto path : combinedPaths(set)) {
+                                    auto& p = paths[path];
+                                    if (p.bitsCombined)
+                                        continue;
+                                    p.bitsCombined = true;
+                                    p.notes.push_back("synchronized source bits are used together at top-level output '" +
+                                                      st.view.name(outputs[index].port) + "' (register depth " +
+                                                      std::to_string(depth) + ")");
+                                }
+                            });
     }
 
     // Pointers, requests and acknowledges of FIFOs and handshakes: signals the
@@ -1730,26 +2089,33 @@ void analyzeConvergence(State& st) {
         return t == SyncType::Gray || t == SyncType::Handshake || t == SyncType::AsyncFifo || roles.contains(k);
     };
 
-    // Report: each path gets one record per meeting register, listing (up to
-    // kMaxListed of) the related paths it meets in any bit of that register.
-    for (const auto& [reg, meetingSets] : points) {
-        std::unordered_map<std::size_t, std::vector<std::size_t>> listed;
-        std::unordered_map<std::size_t, std::size_t> counted;
-        for (const auto id : meetingSets) {
-            const auto& l = sets.get(id);
+    // Each path gets one record per meeting point, listing at most kMaxListed partners.
+    auto reportMeeting = [&](const std::string& name, const SourceLocation& location,
+                             const std::vector<MeetingSet>& meetingSets, bool topLevelOutput) {
+        struct Partners {
+            std::vector<std::size_t> listed;
+            std::size_t count = 0;
+            std::uint32_t depth = std::numeric_limits<std::uint32_t>::max();
+        };
+        std::unordered_map<std::size_t, Partners> partners;
+        for (const auto& meetingSet : meetingSets) {
+            const auto& l = sets.get(meetingSet.labels);
             const auto counts = partnerCounts(l);
             for (std::size_t i = 0; i < l.size(); ++i) {
                 if (counts[i] == 0)
                     continue;
                 const auto pa = l[i];
-                auto& shown = listed[pa];
+                auto& details = partners[pa];
+                auto& shown = details.listed;
                 for (std::size_t k = 0; k < l.size() && shown.size() < kMaxListed; ++k)
                     if (related(pa, l[k]) && std::ranges::find(shown, l[k]) == shown.end())
                         shown.push_back(l[k]);
-                counted[pa] = std::max(counted[pa], counts[i]); // over all meeting bits (lower bound)
+                details.count = std::max(details.count, counts[i]); // over all meeting bits (lower bound)
+                details.depth = std::min(details.depth, meetingSet.depth);
             }
         }
-        for (auto& [pa, shown] : listed) {
+        for (auto& [pa, details] : partners) {
+            auto& shown = details.listed;
             if (shown.empty() || paths[pa].reconvergences.size() >= 4)
                 continue;
             // inside one asynchronous FIFO or handshake the synchronized
@@ -1762,22 +2128,30 @@ void analyzeConvergence(State& st) {
                 std::ranges::all_of(shown, [&](std::size_t k) {
                     return paths[k].structure == sp && protocolMember(k);
                 })) {
-                paths[pa].notes.push_back("reconverges at '" + nodes[reg].name + "' with other synchronized signals "
+                paths[pa].notes.push_back("reconverges at '" + name + "' with other synchronized signals "
                                           "of the same " + std::string(toString(st.result->structures[sp].type)) +
                                           " structure (part of its protocol, not reported)");
                 continue;
             }
             Reconvergence rv;
-            rv.at = nodes[reg].name;
-            rv.loc = nodes[reg].loc;
-            rv.depth = pointDepth[reg];
+            rv.at = name;
+            rv.loc = location;
+            rv.depth = details.depth;
+            rv.topLevelOutput = topLevelOutput;
             std::ranges::sort(shown);
             rv.paths = std::move(shown);
-            rv.partners = std::max(counted[pa], rv.paths.size());
+            rv.partners = std::max(details.count, rv.paths.size());
             paths[pa].reconvergences.push_back(std::move(rv));
         }
+    };
+    for (const auto& [reg, meetingSets] : points)
+        reportMeeting(nodes[reg].name, nodes[reg].loc, meetingSets, false);
+    for (const auto& [index, meetingSets] : outputPoints) {
+        st.checkpoint();
+        const auto port = outputs[index].port;
+        reportMeeting(st.view.name(port), st.view.bodyOf(port.inst).net(port.net).loc, meetingSets, true);
     }
-    st.result->stats.reconvergencePoints = points.size();
+    st.result->stats.reconvergencePoints = points.size() + outputPoints.size();
 }
 
 // ----------------------------------------------------------------------
@@ -1823,6 +2197,7 @@ void buildStructures(State& st) {
     // Handshakes and FIFOs first: they include their request/acknowledge paths.
     std::map<std::tuple<SyncType, std::size_t, std::size_t>, std::size_t> protocol;
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        st.checkpoint();
         const CdcPath& p = paths[i];
         if (p.syncType != SyncType::Handshake && p.syncType != SyncType::AsyncFifo)
             continue;
@@ -1854,6 +2229,7 @@ void buildStructures(State& st) {
     // update/acknowledge flags, reset synchronizers between the same two
     // clocks, inside the instance of its memory) belong to the FIFO.
     for (std::size_t s = 0; s < res.structures.size(); ++s) {
+        st.checkpoint();
         if (res.structures[s].type != SyncType::AsyncFifo || res.structures[s].paths.empty())
             continue;
         const CdcPath& m = paths[res.structures[s].paths.front()];
@@ -1865,6 +2241,7 @@ void buildStructures(State& st) {
         if (std::ranges::count(scope, '.') < 2)
             continue;
         for (std::size_t i = 0; i < paths.size(); ++i) {
+            st.checkpoint();
             const CdcPath& p = paths[i];
             if (p.syncType == SyncType::None || p.pin == Pin::AsyncReset)
                 continue;
@@ -1880,6 +2257,7 @@ void buildStructures(State& st) {
         }
     }
     for (std::size_t i = 0; i < paths.size(); ++i) {
+        st.checkpoint();
         const CdcPath& p = paths[i];
         if (p.syncType == SyncType::None || p.structure != kNoIndex)
             continue;

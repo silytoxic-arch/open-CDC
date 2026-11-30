@@ -20,6 +20,7 @@
 #include "engine/WaiverFile.h"
 
 #include <QApplication>
+#include <QAction>
 #include <QElapsedTimer>
 
 #include <algorithm>
@@ -392,6 +393,64 @@ int runSmokeTest(MainWindow& window, const QString& project, const QString& scre
         std::fprintf(stderr, "GUI smoke test FAILED: timeout\n");
         QApplication::exit(1);
     });
+    return QApplication::exec();
+}
+
+int runCancellationTest(MainWindow& window, const QString& project) {
+    if (!window.openProject(project))
+        return fail("cancellation test project could not be loaded");
+    auto* controller = window.controller();
+    auto* cancel = window.findChild<QAction*>(QStringLiteral("cancelAnalysis"));
+    if (!cancel || cancel->isEnabled())
+        return fail("Cancel must be disabled while idle");
+
+    enum class Run { Initial, Cancelling, Retry };
+    Run run = Run::Initial;
+    opencdc::gui::AnalysisController::ResultPtr published;
+    QObject observation;
+    QObject::connect(controller, &opencdc::gui::AnalysisController::started, &observation, [&] {
+        if (!controller->isRunning() || !cancel->isEnabled()) {
+            QApplication::exit(fail("Cancel must be enabled during start"));
+            return;
+        }
+        if (run == Run::Cancelling)
+            cancel->trigger();
+    });
+    QObject::connect(controller, &opencdc::gui::AnalysisController::finished, &observation,
+                     [&](const opencdc::gui::AnalysisController::ResultPtr& result) {
+                         if (!result || controller->isRunning() || cancel->isEnabled()) {
+                             QApplication::exit(fail("analysis must return to idle after each run"));
+                             return;
+                         }
+                         switch (run) {
+                             case Run::Initial:
+                                 if (!result->cdc || window.lastResult() != result) {
+                                     QApplication::exit(fail("initial result was not published"));
+                                     return;
+                                 }
+                                 published = result;
+                                 run = Run::Cancelling;
+                                 break;
+                             case Run::Cancelling:
+                                 if (!result->wasCancelled() || result->cdc || window.lastResult() != published) {
+                                     QApplication::exit(fail("cancelled run replaced the previous complete result"));
+                                     return;
+                                 }
+                                 run = Run::Retry;
+                                 break;
+                             case Run::Retry:
+                                 if (result->wasCancelled() || !result->cdc || result == published ||
+                                     window.lastResult() != result) {
+                                     QApplication::exit(fail("retry did not publish a new complete result"));
+                                     return;
+                                 }
+                                 QApplication::exit(0);
+                                 return;
+                         }
+                         QTimer::singleShot(0, &observation, [&] { window.runAnalysis(); });
+                     });
+    QTimer::singleShot(0, &observation, [&] { window.runAnalysis(); });
+    QTimer::singleShot(20000, &observation, [] { QApplication::exit(fail("cancellation test timed out")); });
     return QApplication::exec();
 }
 
@@ -791,6 +850,8 @@ int main(int argc, char* argv[]) {
     parser.addVersionOption();
     QCommandLineOption smokeOption("smoke-test", "Run a headless GUI self-test on <project> and exit.", "project");
     parser.addOption(smokeOption);
+    QCommandLineOption cancelOption("cancel-test", "Run a headless cancellation and retry self-test.", "project");
+    parser.addOption(cancelOption);
     QCommandLineOption screenshotOption("screenshot", "With --smoke-test: save a window screenshot to <png>.", "png");
     parser.addOption(screenshotOption);
     QCommandLineOption editOption("edit-test", "Run a headless project editing self-test on <project> and exit.",
@@ -808,6 +869,8 @@ int main(int argc, char* argv[]) {
         return runEditTest(window, parser.value(editOption));
     if (parser.isSet(waiveOption))
         return runWaiveTest(window, parser.value(waiveOption));
+    if (parser.isSet(cancelOption))
+        return runCancellationTest(window, parser.value(cancelOption));
     if (parser.isSet(smokeOption))
         return runSmokeTest(window, parser.value(smokeOption), parser.value(screenshotOption));
 
