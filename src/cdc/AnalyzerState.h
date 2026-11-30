@@ -41,6 +41,7 @@ struct SyncOut {
 struct ResetChain {
     std::vector<StageRef> stages;
     std::vector<Condition> conditions;
+    std::vector<std::string> unverified;
     std::size_t protectedRegisters = 0; ///< registers whose asynchronous reset is driven by the last stage
     [[nodiscard]] bool ok() const {
         for (const auto& c : conditions)

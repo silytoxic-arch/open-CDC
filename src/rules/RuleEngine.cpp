@@ -242,7 +242,7 @@ public:
             "Registers whose asynchronous reset comes from another clock domain (Violation), or from an input / "
             "black box without a clock domain (PotentialRisk), without passing a reset synchronizer: flops of the "
             "destination clock that share the reset and whose first stage has a constant data input. Also reset "
-            "synchronizers that fail a necessary condition (too few stages, tapped stages).",
+            "synchronizers with a failed or unverified condition, including reset assertion and release values.",
             Severity::Error,
             "Paths are grouped per reset source and destination clock. An input reset that is synchronized outside "
             "the design is reported unless it is declared with set_input_delay -clock for that clock.",
@@ -255,6 +255,14 @@ public:
         if (p.pin != Pin::AsyncReset)
             return std::nullopt;
         if (p.syncType == SyncType::ResetSync) {
+            if (p.syncStatus == SyncStatus::ProtocolUnverified) {
+                std::string unverified;
+                for (const auto& condition : p.unverified)
+                    unverified += (unverified.empty() ? "" : "; ") + condition;
+                return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::NeedsReview,
+                               "reset synchronizer '" + p.dstName + "' for clock " + p.dstClockName +
+                                   " is unverified: " + unverified);
+            }
             if (p.syncStatus != SyncStatus::StructureRecognized)
                 return std::nullopt;
             std::string failed;

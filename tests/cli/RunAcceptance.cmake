@@ -206,6 +206,47 @@ file(WRITE "${output_tap_work}/deep_chain.ocdc.json" [=[
 ]=])
 run_case(output-tap/deep_chain 0 --require-clean)
 
+set(reset_release_work "${WORK}/reset-release")
+file(MAKE_DIRECTORY "${reset_release_work}")
+file(COPY "${CMAKE_CURRENT_LIST_DIR}/../reference/reset-release/reset.v" DESTINATION "${reset_release_work}")
+file(WRITE "${reset_release_work}/clocks.sdc" "create_clock -name clk -period 10 [get_ports clk]\n")
+foreach(top IN ITEMS correct_release wrong_reset_value wrong_reset_polarity shared_bus unverified_reset)
+    file(WRITE "${reset_release_work}/${top}.ocdc.json"
+        "{\"format\":\"opencdc-project\",\"version\":1,\"top\":\"${top}\","
+        "\"sources\":[\"reset.v\"],\"constraints\":[\"clocks.sdc\"]}\n")
+endforeach()
+
+run_case(reset-release/correct_release 0 --require-clean)
+string(JSON reset_path GET "${result}" cdc paths 0)
+string(JSON reset_sync_status GET "${reset_path}" synchronizerStatus)
+if(NOT reset_sync_status STREQUAL "necessary-conditions-verified")
+    message(FATAL_ERROR "equivalent active-low and inverted active-high controls should verify")
+endif()
+
+expect_blocked(reset-release/wrong_reset_value 3 violating-paths)
+string(JSON reset_hits GET "${result}" cdc paths 0 ruleHits)
+if(NOT reset_hits MATCHES "CDC-006" OR NOT reset_hits MATCHES "asynchronous reset value differs")
+    message(FATAL_ERROR "the vector reset value should fail the release sequence check")
+endif()
+
+expect_blocked(reset-release/wrong_reset_polarity 3 violating-paths)
+string(JSON reset_hits GET "${result}" cdc paths 0 ruleHits)
+if(NOT reset_hits MATCHES "CDC-006" OR NOT reset_hits MATCHES "same asynchronous reset assertion")
+    message(FATAL_ERROR "opposite polarity on the same net should fail the reset assertion check")
+endif()
+
+expect_blocked(reset-release/shared_bus 3 violating-paths)
+string(JSON failing_bit GET "${result}" cdc paths 0 synchronizerRegisters 1)
+if(NOT failing_bit STREQUAL "shared_bus.stages[3]")
+    message(FATAL_ERROR "the passing chain in the same vector must not hide the failing reset bit")
+endif()
+
+expect_blocked(reset-release/unverified_reset 5 unverified-protocol-paths)
+string(JSON reset_status GET "${result}" cdc paths 0 status)
+if(NOT reset_status STREQUAL "needs-review")
+    message(FATAL_ERROR "distinct reset expressions with common sources should require review")
+endif()
+
 file(WRITE "${WORK}/crossing.v" [=[
 module top(input a, b, input [7:0] d, output reg [7:0] q);
     reg [7:0] tx;
