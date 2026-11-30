@@ -74,6 +74,7 @@ STANDARD_FIFO=true
 FWFT=false
 OUTPUT_REG=false
 RDEN_CTRL=false
+IMPL=0
 RESET=true
 RESET_SYNC=true
 COUNT_R=false
@@ -432,7 +433,7 @@ endmodule
     REQUIRE(result->cdc);
     CHECK(result->cdc->stats.synchronized > 0);
     // An unsupported mode must never silently receive the standard model.
-    dir.write("video_fifo.ipc", replaceExpected(fifoIpc, "OUTPUT_REG=false", "OUTPUT_REG=true"));
+    dir.write("video_fifo.ipc", replaceExpected(fifoIpc, "RDEN_CTRL=false", "RDEN_CTRL=true"));
     result = run(cfg);
     CHECK(result->hasErrors());
     CHECK(count(*result, "FE-GOWIN-IP") == 1);
@@ -511,6 +512,55 @@ endmodule
         CHECK(count(*rejected, "FE-GOWIN-IP") == 1);
         CHECK_FALSE(rejected->cdc);
     }
+}
+
+TEST_CASE("Gowin FIFO registered Q uses its read clock and configured read enable", "[engine][gowin][fifo]") {
+    test::TempDir dir;
+    const auto registered = replaceExpected(fifoIpc, "OUTPUT_REG=false", "OUTPUT_REG=true");
+    const auto fifo = dir.write("video_fifo.v", protectedFifo(false));
+    const auto top = dir.write("top.v", R"(
+module top(input a,b,rst, input [7:0] d, input we, request, output reg [7:0] observed);
+wire [7:0] q;
+reg read_request;
+always @(posedge a) begin
+    read_request <= request;
+    observed <= q;
+end
+video_fifo u(.WrClk(a), .RdClk(b), .Reset(rst), .Data(d), .WrEn(we), .RdEn(read_request),
+             .Q(q), .Full(), .Empty());
+endmodule
+)");
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.sources = {top, fifo};
+    cfg.options.gowinPrimitives = true;
+    cfg.constraints = {dir.write("clocks.sdc", "create_clock -name a -period 10 [get_ports a]\n"
+                                            "create_clock -name b -period 15 [get_ports b]\n"
+                                            "set_clock_groups -asynchronous -group a -group b\n")};
+    for (const bool readEnableControl : {false, true}) {
+        CAPTURE(readEnableControl);
+        dir.write("video_fifo.ipc", readEnableControl
+                                        ? replaceExpected(registered, "RDEN_CTRL=false", "RDEN_CTRL=true")
+                                        : registered);
+        const auto result = run(cfg);
+        REQUIRE_FALSE(result->hasErrors());
+        REQUIRE(result->cdc);
+        CHECK(count(*result, "FE-GOWIN-IP-MODEL") == 1);
+        CHECK(std::ranges::any_of(result->cdc->paths, [](const auto& path) {
+            return path.srcName == "top.u.oc_registered_q" && path.dstName == "top.observed" &&
+                   path.srcClockName == "b" && path.dstClockName == "a" && path.width == 8;
+        }));
+        CHECK(std::ranges::any_of(result->cdc->paths, [](const auto& path) {
+            return path.srcName == "top.read_request" && path.dstName == "top.u.oc_registered_q" &&
+                   path.srcClockName == "a" && path.dstClockName == "b" && path.pin == cdc::Pin::Enable;
+        }) == readEnableControl);
+    }
+    dir.write("video_fifo.ipc", replaceExpected(registered, "IMPL=0", "IMPL=1"));
+    const auto unsupported = run(cfg);
+    CHECK(unsupported->hasErrors());
+    CHECK_FALSE(unsupported->cdc);
+    CHECK(count(*unsupported, "FE-GOWIN-IP") == 1);
+    CHECK(count(*unsupported, "FE-GOWIN-IP-MODEL") == 0);
 }
 
 TEST_CASE("Gowin and Microchip PLL models remain distinct", "[engine][gowin][primitives]") {

@@ -42,6 +42,10 @@
 
 故障注入验证逐位同步的多位值可能在顶层组合读取时失去一致性。CDC-008 报告已识别的联合读取，并记录输出位置和深度。详见 [多位输出验证](progress/stage-multibit-output-incoherency.md)。
 
+## 0.96.1 候选的 Gowin FIFO 读输出寄存器
+
+原始 Cam2DVI FIFO 验证读时钟域、输出和占用端口的位宽，以及外部异步采样的严格验收判定。两种读使能模式经过文档参考仿真。详见 [Gowin FIFO 读输出验证](progress/stage-gowin-registered-fifo.md)。
+
 ## 0.94.0 开发交付验收记录
 
 范围：接手开发计划 P0–P3，以及语料回归暴露的多驱动漏报修复。下表区分本机实测和远端检查；合并以 [PR #1 全部检查通过](https://github.com/silytoxic-arch/open-CDC/pull/1/checks) 为门禁，不能用单一平台结果替代。包作为验证/交付产物，不代表已发布 GitHub Release。

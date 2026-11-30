@@ -280,6 +280,8 @@ struct Port {
     bool countMsbs = false; ///< data count: the most significant bits (FIFO Generator), else the low bits
 };
 
+enum class FifoReadOutput { Bypass, Registered, ReadEnableRegistered };
+
 struct FifoSpec {
     std::string module;
     bool independent = true;
@@ -288,6 +290,7 @@ struct FifoSpec {
     unsigned stages = 2;
     bool fwft = false;
     bool registeredOccupancy = false;
+    FifoReadOutput readOutput = FifoReadOutput::Bypass;
     long long progFull = 0, progEmpty = 0;
     std::vector<Port> ports;
 };
@@ -452,9 +455,25 @@ std::string generate(const FifoSpec& s, std::vector<std::string>& notes) {
     v << "  wire [AW:0] oc_rbin_n = oc_rbin + {{AW{1'b0}}, oc_re};\n"
       << "  always @(posedge " << R << ")\n"
       << "    if (" << rrst << ") begin oc_rbin <= 0; oc_rgray <= 0; end\n"
-      << "    else begin oc_rbin <= oc_rbin_n; oc_rgray <= (oc_rbin_n >> 1) ^ oc_rbin_n; end\n"
-      << "  always @(posedge " << R << ") if (oc_re) oc_rdata <= oc_mem[oc_rbin[AW-1:0]];\n"
-      << "  wire [AW:0] oc_rcount = oc_wqb - oc_rbin;\n";
+      << "    else begin oc_rbin <= oc_rbin_n; oc_rgray <= (oc_rbin_n >> 1) ^ oc_rbin_n; end\n";
+    std::string readData = "oc_rdata";
+    if (s.readOutput == FifoReadOutput::Bypass) {
+        v << "  always @(posedge " << R << ") if (oc_re) oc_rdata <= oc_mem[oc_rbin[AW-1:0]];\n";
+    }
+    else {
+        // In the generated Gowin B-SRAM, the read and the output clocks
+        // are the same. RdEn control connects OCE to the accepted read.
+        const auto outputEnable = s.readOutput == FifoReadOutput::ReadEnableRegistered ? "oc_re" : "oc_ov";
+        v << "  always @(posedge " << R << " or posedge " << rrst << ")\n"
+          << "    if (" << rrst << ") oc_rdata <= 0;\n"
+          << "    else if (oc_re) oc_rdata <= oc_mem[oc_rbin[AW-1:0]];\n"
+          << "  reg " << vec(MW) << " oc_registered_q = 0;\n"
+          << "  always @(posedge " << R << " or posedge " << rrst << ")\n"
+          << "    if (" << rrst << ") oc_registered_q <= 0;\n"
+          << "    else if (" << outputEnable << ") oc_registered_q <= oc_rdata;\n";
+        readData = "oc_registered_q";
+    }
+    v << "  wire [AW:0] oc_rcount = oc_wqb - oc_rbin;\n";
     const std::string emptyOut = s.fwft ? "~oc_ov" : "oc_empty";
 
     // registered status outputs
@@ -477,7 +496,7 @@ std::string generate(const FifoSpec& s, std::vector<std::string>& notes) {
             return c + "[" + std::to_string(p.width - 1) + ":0]";
         };
         switch (p.role) {
-            case Role::Dout: rhs = "oc_rdata[" + std::to_string(p.width - 1) + ":0]"; break;
+            case Role::Dout: rhs = readData + "[" + std::to_string(p.width - 1) + ":0]"; break;
             case Role::MField:
                 rhs = "oc_rdata[" + std::to_string(p.offset + p.width - 1) + ":" + std::to_string(p.offset) + "]";
                 break;
@@ -5523,16 +5542,22 @@ Result<XciModel> modelFromGowinFifo(std::string_view text, const std::string& st
     };
     const std::map<std::string, std::string> required = {
         {"type", "fifo"}, {"version", "3.0"}, {"STANDARD_FIFO", "true"}, {"FWFT", "false"},
-        {"OUTPUT_REG", "false"}, {"RDEN_CTRL", "false"}, {"RESET", "true"}, {"RESET_SYNC", "true"},
+        {"RESET", "true"}, {"RESET_SYNC", "true"},
         {"ECC", "false"}, {"EN_ALFULL", "false"}, {"Read_Write_Check_on_RAM", "true"}};
     for (const auto& [key, value] : required)
         if (!fields.contains(key) || fields.at(key) != value) return reject(key);
-    for (const std::string key : {"COUNT_R", "COUNT_W", "EN_ALEMPTY"})
+    for (const std::string key : {"COUNT_R", "COUNT_W", "EN_ALEMPTY", "OUTPUT_REG", "RDEN_CTRL"})
         if (!fields.contains(key) || (fields.at(key) != "true" && fields.at(key) != "false"))
             return reject(key);
     const bool almostEmpty = fields.at("EN_ALEMPTY") == "true";
+    const bool registeredOutput = fields.at("OUTPUT_REG") == "true";
+    const bool readEnableControl = fields.at("RDEN_CTRL") == "true";
+    if (readEnableControl && !registeredOutput)
+        return reject("RDEN_CTRL requires OUTPUT_REG");
+    if (registeredOutput && (!fields.contains("IMPL") || fields.at("IMPL") != "0"))
+        return reject("registered Q requires the B-SRAM implementation (IMPL=0)");
     const std::set<std::string> metadata = {"ipc_version", "file", "module", "target_device", "ALEMPTY", "ALFULL",
-        "ALEMPTY_SET", "COUNT_R", "COUNT_W", "EN_ALEMPTY",
+        "ALEMPTY_SET", "COUNT_R", "COUNT_W", "EN_ALEMPTY", "OUTPUT_REG", "RDEN_CTRL",
         "DEPTH_R", "DEPTH_W", "SIZE_W", "IMPL", "IO_INSERTION", "LANG", "Synthesis_tool"};
     for (const auto& [key, value] : fields) {
         (void)value;
@@ -5558,6 +5583,8 @@ Result<XciModel> modelFromGowinFifo(std::string_view text, const std::string& st
     spec.depthBits = depthIndex + 1;
     spec.memWidth = width;
     spec.registeredOccupancy = true;
+    if (registeredOutput)
+        spec.readOutput = readEnableControl ? FifoReadOutput::ReadEnableRegistered : FifoReadOutput::Registered;
     spec.ports = {scalar("WrClk", false, Role::WrClk), scalar("RdClk", false, Role::RdClk),
                   scalar("Reset", false, Role::RstAsyncHigh), vectorPort("Data", false, width, Role::Din),
                   scalar("WrEn", false, Role::WrEn), scalar("RdEn", false, Role::RdEn),
@@ -5586,6 +5613,10 @@ Result<XciModel> modelFromGowinFifo(std::string_view text, const std::string& st
     model.verilog.erase(0, model.verilog.find('\n') + 1);
     model.verilog.insert(0, "// Generated by OpenCDC from a Gowin IPC: CDC model, not a functional model.\n");
     model.notes.push_back("CDC abstraction from IPC: Gray pointer synchronization and synchronized reset release; not a functional or implementation equivalence model");
+    if (registeredOutput)
+        model.notes.push_back(readEnableControl
+                                  ? "Q is registered in RdClk and advances on a successful read"
+                                  : "Q is registered in RdClk and advances one cycle after a successful read");
     return model;
 }
 

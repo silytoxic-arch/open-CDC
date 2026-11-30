@@ -325,7 +325,7 @@ A Gowin EDA project (`.gprj`) can be given wherever a project is expected, as a 
 * without a top module, Gowin EDA chooses the top itself: OpenCDC analyzes the root module with the deepest hierarchy (`options.topSelection: deepest`, `FE-AUTO-TOP`);
 * the Gowin cell models (`options.gowinPrimitives`).
 
-Gowin models include `SP` RAM and a restricted static GW5 PLL configuration. The Gowin FIFO 3.0 CDC model supports standard equal-width, independent-clock configurations with optional occupancy counts and a single constant almost-empty threshold. OpenCDC checks the adjacent `.ipc` against the protected source's public wrapper. The Gowin DVI TX 1.0 model uses the wired RGB capture and TMDS launch clocks. See [primitive limits](docs/primitives.md) and the [Gowin HDMI validation](docs/progress/stage-95.md).
+Gowin models include `SP` RAM and a restricted static GW5 PLL configuration. The Gowin FIFO 3.0 CDC model supports standard equal-width, independent-clock configurations with optional occupancy counts, a single constant almost-empty threshold, and B-SRAM registered reads. OpenCDC checks the adjacent `.ipc` against the protected source's public wrapper. The Gowin DVI TX 1.0 model uses the wired RGB capture and TMDS launch clocks. See [primitive limits](docs/primitives.md) and the [Gowin HDMI validation](docs/progress/stage-95.md).
 
 Reported: missing files (`PRJ-GPRJ-MISSING`), disabled files, physical constraints (`.cst`), analyzer configurations (`.gao`) and other files (`PRJ-GPRJ-SKIPPED`), unreadable settings (`PRJ-GPRJ-CONFIG`). In Gowin SDC files, `//` starts a comment, also after a command; `report_timing` and the other reporting commands are ignored.
 

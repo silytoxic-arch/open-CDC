@@ -46,8 +46,8 @@ struct XciModel {
 };
 
 /// CDC model for an independent-clock, equal-width Gowin FIFO 3.0 with
-/// standard read, optional occupancy counts and a constant Almost_Empty
-/// threshold. Requires the matching plaintext wrapper of the protected HDL.
+/// standard read, optional B-SRAM output register, occupancy counts and a
+/// constant Almost_Empty threshold. Requires the matching plaintext wrapper.
 [[nodiscard]] Result<XciModel> modelFromGowinFifo(std::string_view text, const std::string& stem, const std::string& hdl);
 
 /// CDC interface model for the supported Gowin DVI TX IPC and public wrapper.

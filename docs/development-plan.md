@@ -140,3 +140,7 @@ Tang Mega 138K Pro 的原始 SD 卡音频工程复现了 Gowin FIFO 写计数配
 ## 逐位同步后的顶层多位读取
 
 独立仿真确认，两位编码经过逐位同步后，顶层校验逻辑可能看到源端未发送的组合。CDC-008 已覆盖在同一目的域中直接或经配置范围内流水读取多个源位的顶层输出。详见 [多位输出阶段记录](progress/stage-multibit-output-incoherency.md)。
+
+## Cam2DVI FIFO 读输出寄存器
+
+Cam2DVI 的原始 FIFO 使用 B-SRAM 输出寄存器和读使能控制。候选可分析这个未改动的 FIFO，并保留读时钟域和两种使能模式的输出依赖。完整项目的 DVI TX、帧缓冲和 DDR3 PHY 仍有未支持的接口。详见 [读输出寄存器验证](progress/stage-gowin-registered-fifo.md)。
