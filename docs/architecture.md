@@ -5,6 +5,12 @@
 
 ---
 
+## 当前实现导读（0.96.1）
+
+`src/cli` 和 `src/gui` 共用 `engine::AnalysisSession`。工程导入和配置由 `src/engine` 处理。Verilog/SystemVerilog 由 slang 展开，自研 VHDL 前端与其通过混合语言桥接汇入同一 Design IR。约束解释和时钟域推导分别由 `src/constraints` 和 `src/clock` 负责。路径搜索、同步结构识别、CDC-001～010 与豁免应用组成分析流水线，JSON、HTML、CSV 和桌面视图读取同一分析结果。CMake 在配置期验证核心和 CLI 的依赖图中没有 Qt。
+
+CLI 在共享分析完成后调用 `engine::evaluateAcceptance` 生成可选的 Strict CDC 判定。JSON 的 `acceptance.policyVersion` 标识门禁规则，`blockers` 列出触发条件。0.96.1 的策略为版本 2。结构识别、已检查的必要条件及待验证的协议或时序假设需要分别记录。当前开发与验证证据见 [开发计划](development-plan.md) 和 [验收清单](release-checklist.md)。以下章节保留各阶段的设计背景和实现记录。
+
 ## 0. 结论摘要
 
 | 问题 | 建议 |
@@ -749,7 +755,7 @@ public:
 | 受控（MUX/使能型）数据：选择信号直接来自同步器 | 在目标寄存器的使能锥和数据锥的选择输入中查找，可沿目标域寄存的控制逻辑追溯最多 2 级；排除同步复位输入，并排除源触发器 D 端为常量的同步器（复位桥） | 真实设计（verilog-axis 异步 FIFO）中，限定信号经过比较逻辑和寄存器；复位同步器若被误当作限定信号会造成漏报 |
 | 输入端口的时钟域"由约束或配置指定，否则 Unknown" | 没有 `set_input_delay -clock` 的输入不参与 CDC 分析，以 `CDC-NO-DOMAIN` 列出 | 若按 Unknown 处理，单时钟设计的每个数据输入都会被报告 |
 | 异步复位跨域在交叉识别中一起处理 | 阶段 4 只统计；阶段 5 起生成路径，按（复位源、目标时钟、复位同步器）分组（`groupSize`），由 CDC-006 判断。没有时钟域的输入或黑盒作为异步复位源时也生成路径（`srcUnclocked`，判为 PotentialRisk）；用 `set_input_delay -clock` 声明后视为同步 | 一个外部复位常驱动成千上万个寄存器，不分组会淹没其他结果；外部复位天然与所有时钟异步 |
-| `SyncType` 含 Pulse、MuxEnable、Unknown | 实现为 Toggle（包含脉冲同步器）、QualifiedData（即 MuxEnable）；不设 Pulse、Unknown。协议类类型（Toggle/Gray/Handshake/AsyncFifo）沿用 `syncStages` 描述底层触发器链 | 脉冲同步器的结构就是 toggle 加边沿检测；边沿检测是否存在作为说明给出，不影响判定 |
+| `SyncType` 含 Pulse、MuxEnable、Unknown | 实现为 Toggle（包含脉冲同步器）、QualifiedData（即 MuxEnable）；不设 Pulse、Unknown。协议类类型（Toggle/Gray/Handshake/AsyncFifo）沿用 `syncStages` 描述底层触发器链 | 目的域逻辑同时使用相邻采样只提示可能存在边沿检测。事件间隔与目的域采样是独立的协议条件，未验证时保留为待审查 |
 | Gray 识别：源端存在 `g = b ^ (b >> 1)`，目标端存在 gray→bin | 只检查源端：沿 XOR/XNOR、NOT、常量移位、带常量分支/保持分支/常量选择的 MUX 追溯，要求 `D[k] = X[k] ^ X[k+1]`、`D[N-1] = X[N-1]`；另外证明二进制值每次至多 ±1（加/减一位增量，含 Verilog 位宽扩展后的常量 0；或"增量/保持"MUX），证明成功则为"必要条件已验证" | 目标端是否转回二进制不影响跨域安全性；"每次只变一位"是 Gray 同步成立的真正条件，能静态证明时就不留作未验证项 |
 | 同步链：中间级只驱动下一级 | 当链长已达到 `minSyncStages` 后，某级若还被其他逻辑读取，链在该级结束（该级就是同步器输出） | `s1 → s2 → s3; pulse = s2 ^ s3` 中 s3 是边沿检测的延迟寄存器，不是第三级 |
 | CDC-005 标签按 SDG 节点 | 标签按"寄存器输入位"记录（使能/同步复位作用于整个寄存器），标签集合驻留去重、并集记忆化；同一源寄存器的不同位分别同步不算重汇聚（由 CDC-008 报告），同一位同步两次（发散）算重汇聚 | 按寄存器记录会把打包的状态寄存器误报为重汇聚；驻留集合让宽数据通路（4000 位加法器）的内存保持线性 |

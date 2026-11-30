@@ -209,6 +209,8 @@ if(TARGET opencdc-gui)
     add_test(NAME gui.smoke
         COMMAND opencdc-gui --smoke-test ${_smoke_project})
     set_tests_properties(gui.smoke PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_test(NAME gui.cancellation COMMAND opencdc-gui --cancel-test ${_smoke_project})
+    set_tests_properties(gui.cancellation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_test(NAME gui.cdc_rules
         COMMAND opencdc-gui --smoke-test ${PROJECT_SOURCE_DIR}/examples/cdc_rules/cdc_rules.ocdc.json)
     set_tests_properties(gui.cdc_rules PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

@@ -38,6 +38,9 @@ AcceptanceResult evaluateAcceptance(const AnalysisResult& result) {
     add("ignored-primitive-ports", diagnosticCount("FE-PRIMITIVE-PORT"), "Primitive port connections that were omitted");
     add("ignored-primitive-parameters", diagnosticCount("FE-PRIMITIVE-PARAM"), "Primitive parameters that were omitted");
     add("unmatched-constraints", diagnosticCount("CON-UNMATCHED"), "Constraint diagnostics for unmatched targets");
+    // A timing exception with -quiet may reduce an ignored option to an informational diagnostic.
+    add("ignored-constraint-options", diagnosticCount("CON-UNKNOWN-OPTION") + diagnosticCount("CON-UNSUPPORTED-OPTION"),
+        "Unknown or unsupported constraint options");
 
     if (result.cdc) {
         const auto& stats = result.cdc->stats;
@@ -45,6 +48,11 @@ AcceptanceResult evaluateAcceptance(const AnalysisResult& result) {
         add("excluded-destinations", stats.excludedUnclockedDestinations, "Connections skipped at unclocked destinations");
         add("unknown-clock-crossings", stats.unknownRelation, "Crossings with unknown clock relations");
         add("combinational-loops", stats.combLoops, "Combinational loops cut during analysis");
+        const auto unverifiedProtocols = std::ranges::count_if(result.cdc->paths, [](const cdc::CdcPath& path) {
+            return path.syncStatus == cdc::SyncStatus::ProtocolUnverified || !path.unverified.empty();
+        });
+        add("unverified-protocol-paths", static_cast<std::size_t>(unverifiedProtocols),
+            "Paths with unverified protocol conditions");
         add("paths-need-review", result.pathsWithStatus(cdc::AnalysisStatus::NeedsReview), "Paths needing review");
         add("paths-at-risk", result.pathsWithStatus(cdc::AnalysisStatus::PotentialRisk), "Paths at potential risk");
         add("violating-paths", result.pathsWithStatus(cdc::AnalysisStatus::Violation), "Paths with unwaived violations");
