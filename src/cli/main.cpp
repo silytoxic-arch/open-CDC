@@ -104,9 +104,9 @@ bool registerOutputConflicts(const Outputs& outs) {
         return false;
     const auto inventory = fromUtf8(outs.registersJsonl);
     std::error_code ec;
-    const auto normalize = [](const std::filesystem::path& path, std::error_code& ec) {
-        const auto absolute = std::filesystem::absolute(path, ec);
-        return ec ? absolute : std::filesystem::weakly_canonical(absolute, ec);
+    const auto normalize = [](const std::filesystem::path& path, std::error_code& error) {
+        const auto absolute = std::filesystem::absolute(path, error);
+        return error ? absolute : std::filesystem::weakly_canonical(absolute, error);
     };
     const auto normalized = normalize(inventory, ec);
     if (ec)

@@ -1,3 +1,5 @@
+cmake_minimum_required(VERSION 3.25)
+
 file(MAKE_DIRECTORY "${WORK}")
 set(inventory "${WORK}/registers.jsonl")
 set(report "${WORK}/result.json")
