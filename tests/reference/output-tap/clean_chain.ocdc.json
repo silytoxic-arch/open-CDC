@@ -1,1 +1,0 @@
-{"format":"opencdc-project","version":1,"name":"clean_chain","top":"clean_chain","sources":["tap.v"],"constraints":["clocks.sdc"]}

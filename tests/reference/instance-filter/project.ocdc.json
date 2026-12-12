@@ -1,7 +1,0 @@
-{
-  "format": "opencdc-project",
-  "version": 1,
-  "top": "top",
-  "sources": ["design.v"],
-  "constraints": ["clocks.sdc"]
-}

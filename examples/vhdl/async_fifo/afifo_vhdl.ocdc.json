@@ -1,8 +1,0 @@
-{
-  "format": "opencdc-project",
-  "version": 1,
-  "name": "async_fifo_vhdl",
-  "top": "afifo",
-  "sources": ["rtl/afifo.vhd"],
-  "constraints": ["../../async_fifo/constraints/afifo.xdc"]
-}
