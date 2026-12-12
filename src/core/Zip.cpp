@@ -309,11 +309,13 @@ std::optional<std::map<std::string, std::string>> readZip(std::string_view z) {
     return files;
 }
 
-std::optional<std::map<std::string, std::string>> readZipFile(const std::filesystem::path& file) {
+std::optional<std::map<std::string, std::string>> readZipFile(const std::filesystem::path& file,
+                                                             SourceFileReads* reads) {
     std::ifstream in(file, std::ios::binary);
     if (!in)
         return std::nullopt;
     const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    recordSourceFileRead(file, reads);
     return readZip(bytes);
 }
 

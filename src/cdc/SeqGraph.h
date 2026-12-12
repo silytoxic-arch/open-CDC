@@ -2,14 +2,18 @@
 
 #include "cdc/CdcModel.h"
 #include "core/Diagnostic.h"
+#include "core/Progress.h"
+#include "graph/ConstantEvaluator.h"
 #include "graph/DesignView.h"
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace opencdc::cdc {
@@ -36,6 +40,7 @@ struct BitInput {
     std::uint32_t directNode = kNone;  ///< set if the bit is a plain wire (or inverter) from one source bit
     std::uint32_t directBit = 0;
     bool directInverted = false;
+    bool inactiveAsyncReset = false; ///< preserves the IR index of an inactive or shadowed reset
 
     [[nodiscard]] bool isDirect() const noexcept { return directNode != kNone; }
 };
@@ -65,7 +70,25 @@ struct Consumer {
 /// (`BitInput::direct*`) because synchronizer recognition needs them.
 class SeqGraph {
 public:
-    SeqGraph(const graph::DesignView& view, DiagnosticSink& sink);
+    struct InputClockRun {
+        std::uint32_t first, end; ///< half-open interval of physical port offsets
+        std::size_t group;
+        std::uint32_t offset; ///< first bit of the run within its clock group
+    };
+    struct InputClockGroup {
+        std::vector<clock::ClockEdge> clocks;
+        std::vector<InputClockRun> runs;
+        std::uint32_t width = 0;
+        bool fromClockWaveform = false;
+    };
+    struct InputClockPort {
+        std::vector<InputClockRun> runs; ///< physical order, including unconstrained runs
+        std::vector<InputClockGroup> groups;
+    };
+    using InputClockMap = std::unordered_map<graph::BitRef, InputClockPort, graph::BitRefHash>;
+
+    SeqGraph(const graph::DesignView& view, DiagnosticSink& sink, const CancellationToken* cancel = nullptr,
+             InputClockMap inputClocks = {}, const clock::ClockModel* clocks = nullptr);
 
     [[nodiscard]] const graph::DesignView& view() const noexcept { return view_; }
     [[nodiscard]] const std::vector<SourceNode>& nodes() const noexcept { return nodes_; }
@@ -74,9 +97,16 @@ public:
     [[nodiscard]] static std::uint32_t registerNode(std::size_t globalReg) noexcept {
         return static_cast<std::uint32_t>(globalReg);
     }
+    [[nodiscard]] std::uint32_t latchNode(std::size_t globalLatch) const { return latchNode_.at(globalLatch); }
+    [[nodiscard]] const std::vector<clock::ClockEdge>& inputDomain(const graph::BitRef& bit,
+                                                                 bool asyncReset = false) const;
+    /// Physical bit corresponding to an offset in a source node.
+    [[nodiscard]] graph::BitRef sourceBit(std::uint32_t node, std::uint32_t offset) const;
 
     /// Input bits of a register pin. AsyncReset: one entry per asynchronous control.
     [[nodiscard]] std::span<const BitInput> pinBits(std::size_t globalReg, Pin pin) const;
+    /// Register data after selecting any permanently asserted synchronous reset.
+    [[nodiscard]] const ir::SigSpec& dataSignal(std::size_t globalReg) const;
     /// Sources of an input bit (resolves kDirectCone into `scratch`).
     [[nodiscard]] std::span<const ConeEntry> entries(const BitInput& bi, ConeEntry& scratch) const {
         if (bi.cone == BitInput::kDirectCone) {
@@ -96,14 +126,26 @@ public:
     consumersOf(const std::vector<std::uint32_t>& nodes) const;
 
     /// Source set of an arbitrary bit (used to reconstruct paths).
-    [[nodiscard]] BitInput inputOf(const graph::BitRef& b);
+    [[nodiscard]] BitInput inputOf(const graph::BitRef& b, std::uint32_t sinkWidth = 1);
+    /// Whether a data bit is driven by a Boolean gate proven to have a fixed binary output.
+    [[nodiscard]] bool isMaskedGate(const graph::BitRef& bit) const;
     /// Cell input bits that a given output bit depends on, with the flags the
     /// dependency adds (kLogic/kSelect). Used for path reconstruction.
     struct CellInput {
         graph::BitRef bit;
         std::uint8_t flags = 0;
+        bool forwarded = false; ///< a fixed select forwards this input bit
     };
-    [[nodiscard]] std::vector<CellInput> cellInputs(ir::InstanceId inst, std::size_t cell, std::uint32_t outBit) const;
+    /// A select trace can skip terminal inputs that are reached only as data.
+    [[nodiscard]] std::vector<CellInput> cellInputs(ir::InstanceId inst, std::size_t cell, std::uint32_t outBit,
+                                                    bool omitDataLeaves = false) const;
+    [[nodiscard]] bool hasFixedReadIndex(ir::InstanceId inst, std::size_t cell) const;
+    [[nodiscard]] bool hasFixedWriteIndex(ir::InstanceId inst, std::size_t cell) const;
+    [[nodiscard]] ir::IndexedSelectorBits indexedSelector(ir::InstanceId inst, std::size_t cell) const;
+    [[nodiscard]] ir::IndexedDataBits indexedData(ir::InstanceId inst, std::size_t cell, std::uint32_t outputBit) const;
+    [[nodiscard]] const std::optional<graph::ConstantEvaluator::IndexedSelectorDomain>&
+    indexedDomain(ir::InstanceId inst, std::size_t cell) const;
+    [[nodiscard]] bool indexedDataMayMiss(ir::InstanceId inst, std::size_t cell, std::uint32_t outputBit) const;
 
     /// Labels a data bit of a register can read *together* in one evaluation.
     /// A mux passes one data input at a time (and always its select), so its
@@ -142,6 +184,8 @@ public:
     struct FamilyCache;
     [[nodiscard]] std::optional<std::vector<std::uint32_t>> dataAlternatives(std::size_t globalReg, std::uint32_t bit,
                                                                            const FamilyOps& ops, FamilyCache& cache) const;
+    [[nodiscard]] std::optional<std::vector<std::uint32_t>> bitAlternatives(const graph::BitRef& root,
+                                                                          const FamilyOps& ops, FamilyCache& cache) const;
     /// Register bit values implied by `b == value` (through inverters, and/or,
     /// comparisons with constants and muxes with a constant input); empty when
     /// nothing is known.
@@ -155,7 +199,12 @@ public:
     /// not); nullopt when it has none.
     [[nodiscard]] std::optional<std::vector<Fact>> syncResetFacts(std::size_t globalReg, bool active) const;
 
-    [[nodiscard]] std::size_t combLoops() const noexcept { return combLoops_; }
+    [[nodiscard]] std::size_t combLoops() const noexcept { return loopCuts_.size(); }
+    /// Emits the warning for cuts discovered since the last report.
+    void reportLoopCuts();
+    [[nodiscard]] std::vector<CombinationalLoopCut> takeLoopCuts() { return std::move(loopCuts_); }
+    /// Report incomplete dependencies after register pins and timed outputs have been traced.
+    void reportDependencyDiagnostics();
     [[nodiscard]] std::size_t globalRegisterOf(ir::InstanceId inst, std::size_t reg) const {
         return view_.globalRegister(inst, reg);
     }
@@ -169,10 +218,16 @@ public:
     [[nodiscard]] std::optional<ir::Logic> constantBit(ir::InstanceId inst, const ir::SigSpec& sig,
                                                        std::uint32_t index, int depth = 0) const;
 
-    /// The register's enable is constant 0: it keeps its initial value and is
-    /// no source of anything (e.g. the write side of a read-only RAM port).
+    /// Ordinary clocked data is blocked by a fixed enable or reset.
+    /// Synchronous and asynchronous controls can still update the register.
     [[nodiscard]] bool neverLoads(std::size_t globalReg) const {
         return globalReg < neverLoads_.size() && neverLoads_[globalReg];
+    }
+
+    /// A local register bit proven invariant from initialization and every reachable write.
+    [[nodiscard]] bool invariantRegisterBit(std::size_t reg, std::uint32_t bit) const {
+        return reg < regLocal_.size() && bit < nodes_[reg].width &&
+               isFixedRegisterOutput(reg, nodes_[reg].first.bit + bit);
     }
 
 private:
@@ -197,10 +252,10 @@ private:
         std::uint32_t en = 0, enLen = 0;
         std::uint32_t srst = 0, srstLen = 0;
         std::uint32_t arst = 0, arstLen = 0;
+        bool syncResetForced = false;
     };
     static constexpr std::uint32_t kAll = 0xFFFFFFFFu;
-    /// The inputs every bit of a per-bit cell reads (the data and index of a
-    /// DynInsert): their cone is computed once per cell under this key bit.
+    /// An indexed operation's selector cone shared by the bits it can reach.
     static constexpr std::uint32_t kShared = 0xFFFFFFFEu;
 
 public:
@@ -216,28 +271,51 @@ public:
 
 private:
 
-    std::uint32_t nodeFor(const graph::Driver& d);
+    [[nodiscard]] std::pair<const InputClockPort*, const InputClockRun*>
+    inputClockRun(const graph::BitRef& bit) const;
+    std::uint32_t nodeFor(const graph::Driver& d, const InputClockGroup* group = nullptr);
     std::uint32_t intern(std::vector<ConeEntry>& entries);
     static void accumulate(std::vector<ConeEntry>& acc, ConeEntry e,
                            std::unordered_map<std::uint32_t, std::size_t>& where);
     /// Inputs of all output bits of a cell (wide cells tracked as one unit).
     [[nodiscard]] std::vector<CellInput> allCellInputs(ir::InstanceId inst, std::size_t cell) const;
+    [[nodiscard]] bool isFixedBooleanGate(ir::InstanceId inst, const ir::Cell& cell,
+                                         std::optional<std::uint32_t> outBit) const;
+    [[nodiscard]] std::optional<std::size_t> selectedMuxArm(ir::InstanceId inst, const ir::Cell& cell) const;
+    using FixedIndexedRead = graph::ConstantEvaluator::FixedIndexedRead;
+    [[nodiscard]] std::optional<FixedIndexedRead> fixedIndexedRead(ir::InstanceId inst, std::size_t cell) const;
+    [[nodiscard]] std::optional<ir::IndexedBitSpan> fixedIndexedWrite(ir::InstanceId inst, std::size_t cell) const;
+    void forEachIndexedReadRun(ir::InstanceId inst, const ir::Cell& cell, const ir::IndexedDataBits& data,
+                               const auto& visit) const;
+    [[nodiscard]] std::vector<CellInput> cellInputs(ir::InstanceId inst, std::size_t cell, std::uint32_t outBit,
+                                                   bool omitDataLeaves, bool shareIndex) const;
     static constexpr std::uint32_t kWideCell = 4096;
-    CellKey keyFor(ir::InstanceId inst, std::size_t cell, std::uint32_t bit) const;
+    CellKey keyFor(ir::InstanceId inst, std::size_t cell, std::uint32_t bit, bool aggregateWide) const;
     /// Resolves a driver to a BitInput, computing cell cones as needed.
-    BitInput resolve(const graph::Driver& d);
+    BitInput resolve(const graph::Driver& d, bool aggregateWide = false);
+    [[nodiscard]] bool isFixedRegisterOutput(std::size_t globalReg, std::uint32_t bit) const;
+    void recordAliasLoop(const graph::BitRef& cycleEntry);
     struct ResolvedInput {
         CellInput in;
         graph::Driver driver;
         bool shared = false; ///< the cone of the cell's shared inputs (key bit kShared), not `driver`
     };
     BitInput computeCell(const CellKey& root);
-    BitInput combine(const CellKey& k, const std::vector<ResolvedInput>& inputs);
+    BitInput combine(const CellKey& k, const std::vector<ResolvedInput>& inputs, bool aggregateInputs);
+
+    void checkpoint() const {
+        if (cancel_)
+            cancel_->checkpoint();
+    }
 
     const graph::DesignView& view_;
+    graph::ConstantEvaluator constantLevels_;
     DiagnosticSink& sink_;
+    const CancellationToken* cancel_;
     std::vector<SourceNode> nodes_;
-    std::unordered_map<graph::BitRef, std::uint32_t, graph::BitRefHash> extraNodes_; ///< inputs/black boxes, keyed by bit 0
+    InputClockMap inputClocks_;
+    std::unordered_set<std::uint32_t> sparseInputs_;
+    std::unordered_map<graph::BitRef, std::uint32_t, graph::BitRefHash> extraNodes_; ///< inputs/black boxes by first bit
     std::vector<std::uint32_t> latchNode_;  ///< global latch -> node
 
     std::vector<ConeEntry> pool_;                         ///< interned cones, stored back to back
@@ -246,13 +324,24 @@ private:
     std::unordered_map<std::size_t, std::uint32_t> coneIndex_; ///< hash -> first cone id
     std::unordered_map<CellKey, Memo, CellKeyHash> memo_;
     std::unordered_map<CellKey, std::vector<ResolvedInput>, CellKeyHash> pending_; ///< inputs of cells waiting for dependencies
+    mutable std::unordered_map<CellKey, std::optional<FixedIndexedRead>, CellKeyHash> indexedReads_;
+    mutable std::unordered_map<CellKey, std::optional<ir::IndexedBitSpan>, CellKeyHash> indexedWrites_;
+    mutable std::unordered_map<CellKey, ir::IndexedSelectorBits, CellKeyHash> indexedSelectors_;
+    mutable std::unordered_map<CellKey, std::optional<graph::ConstantEvaluator::IndexedSelectorDomain>, CellKeyHash>
+        indexedDomains_;
+    std::unordered_set<CellKey, CellKeyHash> outOfRangeReads_;
 
     std::vector<BitInput> bits_;
     std::vector<PinRange> pins_;  ///< per global register
     std::vector<std::pair<ir::InstanceId, std::size_t>> regLocal_;
     std::vector<bool> neverLoads_;
-    std::size_t combLoops_ = 0;
-    std::vector<std::string> loopSamples_; ///< a few loop cells for the diagnostic
+    std::unordered_map<std::size_t, std::vector<bool>> fixedRegisterOutputs_;
+    std::vector<CombinationalLoopCut> loopCuts_;
+    std::unordered_set<graph::BitRef, graph::BitRefHash> reportedAliasLoopBits_;
+    std::size_t reportedLoopCuts_ = 0;
+    // One example (lowest visited bit offset) per instance and net.
+    std::map<std::pair<ir::InstanceId, ir::NetId>, std::uint32_t> undriven_;
+    bool collectUndriven_ = true;
 };
 
 } // namespace opencdc::cdc

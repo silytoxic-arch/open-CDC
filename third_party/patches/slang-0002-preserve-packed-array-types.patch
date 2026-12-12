@@ -1,0 +1,66 @@
+diff --git a/source/ast/expressions/SelectExpressions.cpp b/source/ast/expressions/SelectExpressions.cpp
+--- a/source/ast/expressions/SelectExpressions.cpp
++++ b/source/ast/expressions/SelectExpressions.cpp
+@@ -37,7 +37,7 @@ static const Type& getIndexedType(TTypeProvider& typeProvider, const ASTContext&
+     const Type& ct = valueType.getCanonicalType();
+     if (ct.isArray()) {
+         auto& elemType = *ct.getArrayElementType();
+-        if (valueType.kind == SymbolKind::PackedArrayType && valueType.isSigned())
++        if (ct.kind == SymbolKind::PackedArrayType && ct.isSigned())
+             return elemType.makeUnsigned(typeProvider);
+
+         return elemType;
+diff --git a/source/ast/types/AllTypes.cpp b/source/ast/types/AllTypes.cpp
+--- a/source/ast/types/AllTypes.cpp
++++ b/source/ast/types/AllTypes.cpp
+@@ -679,10 +679,17 @@ void EnumValueSymbol::serializeTo(ASTSerializer& serializer) const {
+     serializer.write("value", getValue());
+ }
+
++// [7.4.1] A packed array is signed only when declared signed, which slang records on its
++// scalar element. The sign of a typedef, struct, or enum element applies to that element alone.
++static bool isSignedArrayOf(const Type& elementType) {
++    return elementType.isSigned() && (elementType.kind == SymbolKind::ScalarType ||
++                                      elementType.kind == SymbolKind::PackedArrayType);
++}
++
+ PackedArrayType::PackedArrayType(const Type& elementType, ConstantRange range,
+                                  bitwidth_t fullWidth) :
+     IntegralType(SymbolKind::PackedArrayType, "", SourceLocation(), fullWidth,
+-                 elementType.isSigned(), elementType.isFourState()),
++                 isSignedArrayOf(elementType), elementType.isFourState()),
+     elementType(elementType), range(range) {
+ }
+
+diff --git a/source/ast/types/Type.cpp b/source/ast/types/Type.cpp
+--- a/source/ast/types/Type.cpp
++++ b/source/ast/types/Type.cpp
+@@ -472,8 +472,12 @@ bool Type::isMatching(const Type& rhs) const {
+             return false;
+
+         if (l->kind == SymbolKind::PackedArrayType) {
+-            // If packed size, ranges must match.
+-            if (l->as<PackedArrayType>().range != r->as<PackedArrayType>().range)
++            // If packed size, ranges must match. The signedness of the array
++            // must also match, since a packed array of signed elements
++            // is itself unsigned [7.4.1].
++            auto& lp = l->as<PackedArrayType>();
++            auto& rp = r->as<PackedArrayType>();
++            if (lp.range != rp.range || lp.isSigned != rp.isSigned)
+                 return false;
+         }
+         else if (l->kind == SymbolKind::FixedSizeUnpackedArrayType) {
+@@ -1125,8 +1125,11 @@ static const Type* changeSign(const TypeProvider& typeProvider, const Type& type
+     else
+         flags &= ~IntegralFlags::Signed;
+
+-    if (dims.size() == 1)
+-        return &typeProvider.getType(type.getBitWidth(), flags);
++    // A single dimension with the canonical [N-1:0] range can use a cached vector type.
++    // Anything else needs to be rebuilt to preserve the declared range.
++    auto width = type.getBitWidth();
++    if (dims.size() == 1 && dims[0] == ConstantRange{int32_t(width - 1), 0})
++        return &typeProvider.getType(width, flags);
+
+     // Rebuild the array with the new element type.
+     curr = &typeProvider.getScalarType(flags);

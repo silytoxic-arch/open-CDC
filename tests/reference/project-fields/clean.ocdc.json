@@ -1,0 +1,11 @@
+{
+  "format": "opencdc-project",
+  "version": 1,
+  "top": "top",
+  "sources": [
+    "crossing.v"
+  ],
+  "constraints": [
+    "clocks.sdc"
+  ]
+}

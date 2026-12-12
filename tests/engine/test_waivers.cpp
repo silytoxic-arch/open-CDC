@@ -1,8 +1,10 @@
 // Stage 7: waivers (matching, application, file format, session integration).
 
 #include "core/Progress.h"
+#include "core/PathUtil.h"
 #include "engine/AnalysisSession.h"
 #include "engine/ProjectConfig.h"
+#include "engine/Report.h"
 #include "engine/ResultJson.h"
 #include "engine/WaiverFile.h"
 #include "rules/Waiver.h"
@@ -16,6 +18,7 @@
 #include <filesystem>
 #include <ctime>
 #include <fstream>
+#include <iterator>
 
 using namespace opencdc;
 using namespace opencdc::cdc;
@@ -66,6 +69,35 @@ TEST_CASE("Glob matching", "[waiver]") {
     CHECK_FALSE(globMatch("top.a", "top.ab"));
 }
 
+TEST_CASE("A joint timing exception waiver covers both clauses", "[waiver][engine]") {
+    CdcPath path;
+    const std::string setup = "set_false_path -setup (/project/proof and setup.sdc:2)";
+    const std::string hold = "set_false_path -hold (/project/proof_hold.sdc:3)";
+    path.timingException = setup + " and " + hold;
+    path.timingExceptionSplit = setup.size();
+    RuleHit hit;
+    hit.ruleId = "CDC-004";
+
+    auto selector = waiver("W-proof", hit.ruleId);
+    selector.timingException = "*proof and setup.sdc*";
+    CHECK_FALSE(rules::covers(selector, path, hit, {}));
+    selector.timingException = "*proof_hold.sdc*";
+    CHECK_FALSE(rules::covers(selector, path, hit, {}));
+    selector.timingException = "*proof*.sdc*";
+    CHECK(rules::covers(selector, path, hit, {}));
+    selector.timingException = path.timingException;
+    CHECK(rules::covers(selector, path, hit, {}));
+
+    const auto proposal = engine::waiverForException(path, hit);
+    CHECK(proposal.timingException ==
+          "set_false_path -setup (*proof and setup.sdc:2) and set_false_path -hold (*proof_hold.sdc:3)");
+    CHECK(rules::covers(proposal, path, hit, {}));
+    CHECK(engine::shortException(path) == "set_false_path -setup proof and setup.sdc:2 and set_false_path -hold proof_hold.sdc:3");
+    path.timingException.replace(path.timingException.find("proof_hold.sdc"), std::string("proof_hold.sdc").size(),
+                                 "revised_hold.sdc");
+    CHECK_FALSE(rules::covers(proposal, path, hit, {}));
+}
+
 TEST_CASE("Waivers cover hits, recompute status, and report expired/unused", "[waiver]") {
     auto r = test::cdc::analyze(kTwoBugs);
     REQUIRE(r.cdc->paths.size() == 2);
@@ -95,6 +127,26 @@ TEST_CASE("Waivers cover hits, recompute status, and report expired/unused", "[w
     CHECK(r.cdc->waivers[0].uses == 1);
     CHECK(r.cdc->waivers[1].expired);
     CHECK(r.cdc->waivers[2].uses == 0);
+}
+
+TEST_CASE("Waiving a toggle rule hit leaves its event protocol in review", "[waiver][toggle]") {
+    CdcResult result;
+    auto& path = result.paths.emplace_back();
+    path.syncType = SyncType::Toggle;
+    path.syncStatus = SyncStatus::StructureRecognized;
+    path.unverified.emplace_back("minimum event spacing");
+    path.status = AnalysisStatus::Violation;
+    auto& hit = path.hits.emplace_back();
+    hit.ruleId = "CDC-004";
+    hit.status = AnalysisStatus::Violation;
+
+    CollectingDiagnosticSink sink;
+    applyWaivers({waiver("W-1", "CDC-004")}, result, "2026-10-21", sink);
+
+    CHECK(path.hits.front().waiver == "W-1");
+    CHECK(path.waived);
+    CHECK(path.status == AnalysisStatus::NeedsReview);
+    CHECK(result.stats.waivedHits == 1);
 }
 
 TEST_CASE("Waiver by fingerprint and destination glob; partial waiver keeps the rest", "[waiver]") {
@@ -127,6 +179,79 @@ TEST_CASE("Waiver by fingerprint and destination glob; partial waiver keeps the 
     CHECK(std::ranges::all_of(c.hits, [](const RuleHit& h) { return h.waiver == "W-DST"; }));
 }
 
+TEST_CASE("A fingerprint waiver requires verified endpoint dependencies", "[waiver]") {
+    CdcPath path;
+    path.fingerprint = "0123456789abcdef";
+    path.status = AnalysisStatus::Violation;
+    auto& hit = path.hits.emplace_back();
+    hit.ruleId = "CDC-003";
+    hit.status = AnalysisStatus::Violation;
+    CdcResult result;
+    result.paths.push_back(path);
+    path.id = 1;
+    path.fingerprintVerified = false;
+    result.paths.push_back(std::move(path));
+
+    auto record = waiver("W-FP", "CDC-003");
+    record.fingerprint = result.paths.front().fingerprint;
+    CollectingDiagnosticSink sink;
+    applyWaivers({record}, result, "2026-10-21", sink);
+
+    CHECK(result.paths[0].waived);
+    CHECK_FALSE(result.paths[1].waived);
+    CHECK(result.paths[1].status == AnalysisStatus::Violation);
+    REQUIRE(result.waivers.size() == 1);
+    CHECK(result.waivers[0].uses == 1);
+}
+
+TEST_CASE("Fingerprint and general waivers preserve first-match order", "[waiver]") {
+    auto exact = [](std::string id, std::string rule, std::string fingerprint) {
+        auto record = waiver(std::move(id), std::move(rule));
+        record.fingerprint = std::move(fingerprint);
+        return record;
+    };
+    auto expired = exact("expired", "CDC-001", "path");
+    expired.expires = "2026-01-01";
+    auto wrongSource = exact("wrong-source", "CDC-001", "path");
+    wrongSource.source = "top.other";
+    auto general = waiver("general", "CDC-*");
+
+    CdcPath path;
+    path.srcName = "top.launch";
+    path.fingerprint = "path";
+    path.hits.emplace_back().ruleId = "CDC-001";
+    CdcResult result;
+    result.paths.push_back(path);
+    path.fingerprintVerified = false;
+    result.paths.push_back(path);
+
+    OutputCrossing output;
+    output.fingerprint = "early";
+    result.outputs.push_back(output);
+    output.fingerprintVerified = false;
+    result.outputs.push_back(output);
+    output.fingerprint = "late";
+    output.fingerprintVerified = true;
+    result.outputs.push_back(output);
+
+    CollectingDiagnosticSink sink;
+    applyWaivers({expired, wrongSource, exact("path-match", "CDC-001", "path"),
+                  exact("output-match", "CDC-OUTPUT-CLOCK", "early"), general,
+                  exact("late-output", "CDC-OUTPUT-CLOCK", "late"), exact("late-path", "CDC-001", "path")},
+                 result, "2026-10-21", sink);
+
+    CHECK(result.paths[0].hits[0].waiver == "path-match");
+    CHECK(result.paths[1].hits[0].waiver == "general");
+    CHECK(result.outputs[0].waiver == "output-match");
+    CHECK(result.outputs[1].waiver == "general");
+    CHECK(result.outputs[2].waiver == "general");
+    CHECK(result.stats.waivedHits == 5);
+    REQUIRE(result.waivers.size() == 7);
+    CHECK(result.waivers[4].uses == 3);
+    CHECK(countCode(sink.diagnostics(), "WAIVER-EXPIRED") == 1);
+    CHECK(countCode(sink.diagnostics(), "WAIVER-UNUSED") == 3);
+}
+
 TEST_CASE("Waiver file: valid entries are read, invalid ones reported", "[waiver][engine]") {
     const auto file = writeFile("opencdc_waivers_test.json",
                                 "{\n"
@@ -141,25 +266,94 @@ TEST_CASE("Waiver file: valid entries are read, invalid ones reported", "[waiver
                                 "    {\"id\": \"EXTRA\", \"rule\": \"CDC-003\", \"reason\": \"x\", \"color\": \"red\"}\n"
                                 "  ]\n"
                                 "}\n");
-    std::vector<WaiverRecord> out;
     CollectingDiagnosticSink sink;
-    engine::readWaiverFile(file, out, sink);
+    const auto out = engine::readProjectWaivers({file}, sink);
     const auto diags = sink.take();
-    REQUIRE(out.size() == 2);
-    CHECK(out[0].id == "OK");
-    CHECK(out[0].loc.line == 5);
-    CHECK(out[0].expires == "2030-01-01");
-    CHECK(out[1].id == "EXTRA");
-    CHECK(countCode(diags, "WAIVER-INVALID") == 4);
+    REQUIRE(out.size() == 1);
+    CHECK(out[0].id == "EXTRA");
+    CHECK(countCode(diags, "WAIVER-INVALID") == 5);
+    std::vector<std::uint32_t> duplicateLines;
+    for (const auto& d : diags)
+        if (d.message.find("duplicate id") != std::string::npos)
+            duplicateLines.push_back(d.location.line);
+    CHECK(duplicateLines == std::vector<std::uint32_t>{5, 9});
     CHECK(countCode(diags, "WAIVER-SCHEMA") == 1); // unknown field (warning)
     std::filesystem::remove(file);
 
-    std::vector<WaiverRecord> none;
-    engine::readWaiverFile(writeFile("opencdc_waivers_bad.json", "{\"format\": \"other\"}"), none, sink);
-    CHECK(none.empty());
+    const auto bad = writeFile("opencdc_waivers_bad.json", "{\"format\": \"other\"}");
+    CHECK(engine::readProjectWaivers({bad}, sink).empty());
+    std::filesystem::remove(bad);
     CHECK(countCode(sink.take(), "WAIVER-SCHEMA") == 1);
-    engine::readWaiverFile("/no/such/waivers.json", none, sink);
+    CHECK(engine::readProjectWaivers({"/no/such/waivers.json"}, sink).empty());
     CHECK(countCode(sink.take(), "WAIVER-OPEN") == 1);
+}
+
+TEST_CASE("Project waiver conflicts keep distinct approvals and point to every definition", "[waiver][engine]") {
+    test::TempDir dir;
+    const auto first = dir.write("first.json", R"({
+  "format": "opencdc-waivers", "version": 1,
+  "waivers": [
+    {"id": "W-1", "rule": "CDC-001", "reason": "first"},
+    {
+      "id": "KEEP", "rule": "CDC-002", "reason": "distinct"
+    }
+  ]
+})");
+    const auto second = dir.write("second.json", R"({
+  "format": "opencdc-waivers", "version": 1,
+  "waivers": [
+    {"id": "W-\u0031", "rule": "CDC-002"}
+  ]
+})");
+    CollectingDiagnosticSink sink;
+    for (const auto& files : {std::vector{first, second}, std::vector{second, first}}) {
+        const auto records = engine::readProjectWaivers(files, sink);
+        REQUIRE(records.size() == 1);
+        CHECK(records.front().id == "KEEP");
+        CHECK(records.front().loc.line == 6);
+        const auto diagnostics = sink.take();
+        CHECK(countCode(diagnostics, "WAIVER-INVALID") == 3);
+        for (const auto& here : files) {
+            const auto d = std::ranges::find_if(diagnostics, [&](const Diagnostic& diagnostic) {
+                return diagnostic.location.file == toUtf8(here) &&
+                       diagnostic.message.find("duplicate id") != std::string::npos;
+            });
+            REQUIRE(d != diagnostics.end());
+            CHECK(d->location.line == 4);
+            CHECK(d->notes == std::vector{std::string("also defined at ") +
+                                         toUtf8(here == first ? second : first) + ":4:1"});
+        }
+    }
+
+    engine::ProjectConfig project;
+    project.waivers = {first, second};
+    const auto destination = dir.path() / "new.json";
+    CHECK_FALSE(engine::addProjectWaiver(project, waiver("W-1", "CDC-003"), destination).error.empty());
+    CHECK_FALSE(std::filesystem::exists(destination));
+    CHECK(engine::addProjectWaiver(project, waiver("", "CDC-003"), destination).id == "W-2");
+}
+
+TEST_CASE("A repeated waiver path refers to one definition", "[waiver][engine]") {
+    test::TempDir dir;
+    const auto file = dir.write("w.json", R"({
+  "format": "opencdc-waivers", "version": 1,
+  "waivers": [{"id": "W-1", "rule": "CDC-001", "reason": "tested"}]
+})");
+    const auto relativeAlias = dir.path() / "." / "w.json";
+    CollectingDiagnosticSink sink;
+    REQUIRE(engine::readProjectWaivers({relativeAlias, file, file}, sink).size() == 1);
+    CHECK(sink.take().empty());
+
+#ifndef _WIN32
+    const auto symlink = dir.path() / "linked.json";
+    std::filesystem::create_symlink(file.filename(), symlink);
+    REQUIRE(engine::readProjectWaivers({symlink, file}, sink).size() == 1);
+    CHECK(sink.take().empty());
+    CHECK(engine::removeWaiver(symlink, "W-1").empty());
+    CHECK(std::filesystem::is_symlink(symlink));
+    CHECK(engine::readProjectWaivers({file}, sink).empty());
+    CHECK(sink.take().empty());
+#endif
 }
 
 TEST_CASE("Session applies the project's waivers (cdc_advanced_waived example)", "[waiver][engine][example]") {
@@ -286,9 +480,8 @@ TEST_CASE("appendWaiver: creates a file, appends keeping the file's entries, ref
     w.fingerprint = "0123456789abcdef";
     w.reason = "level";
     CHECK(engine::appendWaiver(file, w, {}).empty());
-    std::vector<cdc::WaiverRecord> read;
     CollectingDiagnosticSink sink;
-    engine::readWaiverFile(file, read, sink);
+    auto read = engine::readProjectWaivers({file}, sink);
     CHECK(sink.take().empty());
     REQUIRE(read.size() == 1);
     CHECK(read[0].fingerprint == "0123456789abcdef");
@@ -305,8 +498,7 @@ TEST_CASE("appendWaiver: creates a file, appends keeping the file's entries, ref
     }();
     CHECK(text.find("\"note\": \"team file\"") != std::string::npos);
     CHECK(text.find("\"reason\": \"r\",\n      \"id\": \"A\"") != std::string::npos); // order kept
-    read.clear();
-    engine::readWaiverFile(own, read, sink);
+    read = engine::readProjectWaivers({own}, sink);
     CHECK(sink.take().empty());
     REQUIRE(read.size() == 2);
     CHECK(read[1].id == "B");
@@ -325,12 +517,11 @@ TEST_CASE("appendWaiver: creates a file, appends keeping the file's entries, ref
     noSelector.fingerprint.clear();
     CHECK(!engine::appendWaiver(own, noSelector, {}).empty());
     auto badDate = w;
-    badDate.expires = "2027-1-1";
+    badDate.expires = "2027-02-29";
     CHECK(!engine::appendWaiver(own, badDate, {}).empty());
     const auto other = dir.write("other.json", "{\"format\": \"opencdc-project\"}");
     CHECK(engine::appendWaiver(other, w, {}).find("not an OpenCDC waiver file") != std::string::npos);
-    read.clear();
-    engine::readWaiverFile(own, read, sink);
+    read = engine::readProjectWaivers({own}, sink);
     CHECK(read.size() == 2); // nothing was written by the refused calls
 
     CHECK(engine::nextWaiverId({}) == "W-1");
@@ -385,15 +576,52 @@ TEST_CASE("A waiver made for one rule hit covers that path only (cdc_advanced, C
     CHECK(!again.projectChanged);
 }
 
+TEST_CASE("Duplicate JSON waiver fields invalidate the file and prevent edits", "[waiver][engine]") {
+    constexpr auto duplicate = R"json({
+  "format":"opencdc-waivers", "version":1,
+  "waivers":[
+    {"id":"W-EXPIRY","rule":"CDC-001","reason":"reviewed","expires":"2000-01-01","\u0065xpires":""},
+    {"id":"W-OTHER","rule":"CDC-002","reason":"reviewed"}
+  ]
+}
+)json";
+    constexpr auto valid = R"json({
+  "format":"opencdc-waivers", "version":1,
+  "waivers":[
+    {"id":"W-VALID","rule":"CDC-003","reason":"separate review","comment":[{"key":1},{"key":2}]}
+  ]
+}
+)json";
+    test::TempDir dir;
+    const auto file = dir.write("duplicate.json", duplicate);
+    const auto other = dir.write("valid.json", valid);
+    CollectingDiagnosticSink sink;
+    const auto collected = engine::readProjectWaivers({file, other}, sink);
+    REQUIRE(collected.size() == 1);
+    CHECK(collected.front().id == "W-VALID");
+    const auto diagnostics = sink.take();
+    REQUIRE(diagnostics.size() == 1);
+    CHECK(diagnostics.front().code == "WAIVER-SCHEMA");
+    CHECK(diagnostics.front().message.find("duplicate JSON field 'expires'") != std::string::npos);
+    CHECK(diagnostics.front().location.line == 4);
+    CHECK(diagnostics.front().location.column == 5);
+
+    const auto draft = waiver("W-NEXT", "CDC-001");
+    CHECK(engine::appendWaiver(file, draft, {}).find("duplicate JSON field 'expires'") != std::string::npos);
+    CHECK(engine::updateWaiver(file, "W-EXPIRY", draft, {}).find("duplicate JSON field 'expires'") != std::string::npos);
+    CHECK(engine::removeWaiver(file, "W-EXPIRY").find("duplicate JSON field 'expires'") != std::string::npos);
+    std::ifstream stream(file, std::ios::binary);
+    CHECK(std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()) == duplicate);
+}
+
 TEST_CASE("updateWaiver and removeWaiver edit one entry and keep the rest of the file", "[waiver][engine]") {
     test::TempDir dir;
     const auto file = dir.write("w.json", "{\"format\": \"opencdc-waivers\", \"version\": 1, \"waivers\": [\n"
                                           " {\"id\": \"A\", \"rule\": \"CDC-001\", \"reason\": \"a\", \"comment\": \"keep me\"},\n"
                                           " {\"id\": \"B\", \"source\": \"top.b*\", \"reason\": \"b\", \"author\": \"x\"}]}\n");
     auto readAll = [&] {
-        std::vector<cdc::WaiverRecord> v;
         CollectingDiagnosticSink sink;
-        engine::readWaiverFile(file, v, sink);
+        auto v = engine::readProjectWaivers({file}, sink);
         CHECK(sink.take().empty());
         return v;
     };
@@ -438,6 +666,64 @@ TEST_CASE("updateWaiver and removeWaiver edit one entry and keep the rest of the
     CHECK(readAll().size() == 1);
 }
 
+TEST_CASE("Checked waiver edits preserve the selected definition and its file", "[waiver][engine]") {
+    namespace fs = std::filesystem;
+    test::TempDir dir;
+    const auto read = [](const fs::path& file) {
+        CollectingDiagnosticSink sink;
+        auto entries = engine::readProjectWaivers({file}, sink);
+        REQUIRE(entries.size() == 1);
+        REQUIRE(entries[0].revision);
+        return std::move(entries[0]);
+    };
+    const auto contents = [](const fs::path& file) {
+        std::ifstream in(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const std::string original =
+        R"({"format":"opencdc-waivers","version":1,"waivers":[{"id":"A","rule":"CDC-001","reason":"review","comment":{"team":"one","owner":"me"}}]})";
+    const auto file = dir.write("waivers.json", original);
+    const auto checkBlocked = [&](const fs::path& selected, const WaiverRecord& entry) {
+        const auto before = contents(selected);
+        REQUIRE_FALSE(before.empty());
+        auto draft = entry;
+        draft.reason = "draft review";
+        CHECK(engine::updateWaiver(selected, "A", draft, {}, entry.revision).find("changed") != std::string::npos);
+        CHECK(engine::removeWaiver(selected, "A", entry.revision).find("changed") != std::string::npos);
+        CHECK(contents(selected) == before);
+    };
+    SECTION("auxiliary metadata changed") {
+        const auto entry = read(file);
+        auto external = nlohmann::json::parse(original);
+        external["waivers"][0]["comment"]["owner"] = "reviewer";
+        dir.write("waivers.json", external.dump());
+        checkBlocked(file, entry);
+    }
+    SECTION("formatting and field order changed") {
+        const auto entry = read(file);
+        dir.write("waivers.json", nlohmann::json::parse(original).dump(4));
+        auto draft = entry;
+        draft.reason = "new review";
+        REQUIRE(engine::updateWaiver(file, "A", draft, {}, entry.revision).empty());
+        const auto updated = read(file);
+        CHECK(updated.reason == draft.reason);
+        CHECK(engine::removeWaiver(file, "A", updated.revision).empty());
+    }
+#if defined(__APPLE__)
+    SECTION("a symlink was redirected to an identical definition in a different file") {
+        const auto other = dir.write("other.json", original);
+        const auto selected = dir.path() / "link.json";
+        fs::create_symlink(file.filename(), selected);
+        const auto entry = read(selected);
+        fs::remove(selected);
+        fs::create_symlink(other.filename(), selected);
+        checkBlocked(selected, entry);
+        CHECK(contents(file) == original);
+        CHECK(contents(other) == original);
+    }
+#endif
+}
+
 TEST_CASE("Dates: days between two YYYY-MM-DD dates", "[waiver]") {
     CHECK(rules::daysBetween("2026-11-01", "2026-11-01") == 0);
     CHECK(rules::daysBetween("2026-11-01", "2026-12-01") == 30);
@@ -447,6 +733,10 @@ TEST_CASE("Dates: days between two YYYY-MM-DD dates", "[waiver]") {
     CHECK(rules::daysBetween("2027-01-01", "2026-12-31") == -1);
     CHECK(!rules::daysBetween("2026-13-01", "2026-12-01"));
     CHECK(!rules::daysBetween("2026-1-1", "2026-12-01"));
+    CHECK(rules::isValidWaiverDate("2000-02-29"));
+    CHECK_FALSE(rules::isValidWaiverDate("2100-02-29"));
+    CHECK_FALSE(rules::isValidWaiverDate("2027-04-31"));
+    CHECK_FALSE(rules::isValidWaiverDate("2027-01-00"));
 }
 
 TEST_CASE("Waivers about to expire are reported (WAIVER-EXPIRING)", "[waiver]") {
@@ -536,9 +826,8 @@ TEST_CASE("Waiver and project files can be rewritten while another program has t
     b.reason = "b2";
     CHECK(engine::updateWaiver(file, "B", b, {"A", "B"}).empty());
     CHECK(engine::removeWaiver(file, "A").empty());
-    std::vector<cdc::WaiverRecord> v;
     CollectingDiagnosticSink sink;
-    engine::readWaiverFile(file, v, sink);
+    const auto v = engine::readProjectWaivers({file}, sink);
     REQUIRE(v.size() == 1);
     CHECK(v[0].reason == "b2");
     CHECK(!std::filesystem::exists(file.string() + ".tmp"));

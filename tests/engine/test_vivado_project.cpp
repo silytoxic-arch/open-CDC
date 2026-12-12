@@ -116,6 +116,8 @@ TEST_CASE("Vivado project: the sources, IP and constraints of the current synthe
                          {{"ScopedToRef", "sync"}, {"UsedIn", "synthesis"}, {"UsedIn", "implementation"}}) +
                     file("$PSRCDIR/constrs_1/new/cell.xdc", {{"ScopedToCell", "u_core"}, {"UsedIn", "synthesis"}}) +
                     file("$PSRCDIR/constrs_1/new/ooc.xdc", {{"UsedIn", "out_of_context"}}) +
+                    file("$PSRCDIR/constrs_1/new/pending.xdc",
+                         {{"ScopedToRef", "sync"}, {"UsedIn", "synthesis"}}) +
                     file("$PSRCDIR/constrs_1/new/impl.tcl", {{"UsedIn", "implementation"}})) +
         fileSet("constrs_2", "Constrs", file("$PPRDIR/../other/c.xdc")) +
         fileSet("sim_1", "SimulationSrcs", file("$PPRDIR/../rtl/model.v"), opt("TopModule", "tb"));
@@ -137,8 +139,8 @@ TEST_CASE("Vivado project: the sources, IP and constraints of the current synthe
     CHECK(cfg.projectFile.empty()); // never saved over the .xpr
     CHECK(cfg.importedFrom == std::filesystem::absolute(x).lexically_normal());
     CHECK(names(cfg.sources) == std::vector<std::string>{"pkg.vhd", "core.vhd", "top.v", "sys.bd", "sys_wrapper.v",
-                                                         "cc.xcix", "fifo.xci"});
-    CHECK(cfg.sourceLibraries == std::vector<std::string>{"my_lib", "xil_defaultlib", "", "", "", "", ""});
+                                                         "cc.xcix", "missing.v", "fifo.xci"});
+    CHECK(cfg.sourceLibraries == std::vector<std::string>{"my_lib", "xil_defaultlib", "", "", "", "", "", ""});
     // headers are no sources: their directories are include directories (and VerilogDir)
     CHECK(names(cfg.includeDirs) == std::vector<std::string>{"new", "inc", "inc2"});
     REQUIRE(cfg.defines.size() == 3);
@@ -148,8 +150,8 @@ TEST_CASE("Vivado project: the sources, IP and constraints of the current synthe
     CHECK(cfg.defines[1].value == "16");
     CHECK(cfg.defines[2].value == "2");
     CHECK(cfg.parameters == std::vector<std::pair<std::string, std::string>>{{"DEPTH", "32"}});
-    CHECK(names(cfg.constraints) == std::vector<std::string>{"top.xdc", "sync.xdc", "impl.tcl"});
-    CHECK(cfg.constraintScopes == std::vector<std::string>{"", "sync", ""});
+    CHECK(names(cfg.constraints) == std::vector<std::string>{"top.xdc", "sync.xdc", "pending.xdc", "impl.tcl"});
+    CHECK(cfg.constraintScopes == std::vector<std::string>{"", "sync", "sync", ""});
     REQUIRE(cfg.ipRepositories.size() == 1);
     CHECK(cfg.ipRepositories[0].filename() == "repo");
     // negative: what is not read is said
@@ -158,9 +160,10 @@ TEST_CASE("Vivado project: the sources, IP and constraints of the current synthe
     CHECK(hasNote(cfg, "PRJ-XPR-SKIPPED", "model.v (not used in synthesis)"));
     CHECK(hasNote(cfg, "PRJ-XPR-NETLIST", "core.dcp"));
     CHECK(hasNote(cfg, "PRJ-XPR-MISSING", "rtl/missing.v"));
+    CHECK(hasNote(cfg, "PRJ-XPR-MISSING", "pending.xdc"));
     CHECK(hasNote(cfg, "PRJ-XPR-MISSING", "IP repository not found: $PPRDIR/../nowhere"));
     CHECK(hasNote(cfg, "PRJ-XPR-SCOPED", "cell 'u_core'"));
-    CHECK(hasNote(cfg, "PRJ-XPR-IMPORT", "7 source(s), 3 constraint file(s), top 'top'"));
+    CHECK(hasNote(cfg, "PRJ-XPR-IMPORT", "8 source(s), 4 constraint file(s), top 'top'"));
     for (const auto& d : cfg.importNotes)
         CHECK(d.severity != Severity::Error);
 }
@@ -236,13 +239,13 @@ TEST_CASE("Vivado project: analyzed directly, the import notes with the diagnost
     NullProgressSink progress;
     CancellationToken cancel;
     const auto result = session.run(cfg.value(), progress, cancel);
-    REQUIRE(result->cdc);
-    CHECK(result->cdc->stats.unsynchronized == 1);
+    CHECK_FALSE(result->cdc);
     const auto has = [&](const std::string& code) {
         return std::ranges::any_of(result->diagnostics, [&](const Diagnostic& d) { return d.code == code; });
     };
     CHECK(has("PRJ-XPR-IMPORT"));
     CHECK(has("PRJ-XPR-MISSING"));
+    CHECK(has("FE-FILE-NOT-FOUND"));
     // saved as an OpenCDC project, it loads back with the same sources and no import notes
     const auto saved = dir.path() / "p.ocdc.json";
     REQUIRE_FALSE(saveProjectFile(cfg.value(), saved));
@@ -253,4 +256,8 @@ TEST_CASE("Vivado project: analyzed directly, the import notes with the diagnost
     CHECK(back.value().top == "top");
     CHECK(back.value().importNotes.empty());
     CHECK(back.value().importedFrom.empty());
+    dir.write("rtl/gone.v", "module formerly_missing; endmodule\n");
+    const auto repaired = session.run(back.value(), progress, cancel);
+    REQUIRE(repaired->cdc);
+    CHECK(repaired->cdc->stats.unsynchronized == 1);
 }

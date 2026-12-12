@@ -40,6 +40,7 @@ struct AnalysisResult {
     std::string startedAtUtc; ///< ISO-8601
     double elapsedSeconds = 0.0;
     std::optional<frontend::ElaborationSummary> elaboration;
+    SourceFileReads frontendInputs; ///< HDL and IP inputs read by the frontend
     std::shared_ptr<const ir::Design> design; ///< null if RTL extraction did not run
     std::shared_ptr<const graph::DesignView> view;              ///< over `design` (declared after it)
     std::shared_ptr<const constraints::ConstraintSet> constraints;
@@ -49,6 +50,7 @@ struct AnalysisResult {
     std::vector<StageReport> stages;
 
     [[nodiscard]] bool hasErrors() const noexcept;
+    [[nodiscard]] bool wasCancelled() const noexcept;
     [[nodiscard]] std::size_t count(Severity severity) const noexcept;
     /// Rule hits with status Violation and this severity that are not waived.
     [[nodiscard]] std::size_t violations(Severity severity) const noexcept;
@@ -56,6 +58,8 @@ struct AnalysisResult {
     [[nodiscard]] std::size_t waivedHits() const noexcept;
     /// Number of CDC paths with the given overall status.
     [[nodiscard]] std::size_t pathsWithStatus(cdc::AnalysisStatus status) const noexcept;
+    /// Presentation counts include independent, unverified protocol assumptions.
+    [[nodiscard]] std::size_t pathsWithReviewStatus(cdc::AnalysisStatus status) const noexcept;
 };
 
 /// Facade used by both the CLI and the GUI. A session is cheap; create one

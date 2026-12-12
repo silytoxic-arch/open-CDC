@@ -514,8 +514,7 @@ void Elaborator::createBuiltins() {
         for (const auto& [n, b] : {std::pair<const char*, Builtin>{"=", Builtin::NumEq}, {"/=", Builtin::NumNe},
                                    {"<", Builtin::NumLt}, {"<=", Builtin::NumLe}, {">", Builtin::NumGt},
                                    {">=", Builtin::NumGe}}) {
-            if (!synopsys || (b != Builtin::NumEq && b != Builtin::NumNe))
-                N.fn(n, b, {slv, slv}, std_.boolean);
+            N.fn(n, b, {slv, slv}, std_.boolean);
             N.fn(n, b, {slv, in}, std_.boolean);
             N.fn(n, b, {in, slv}, std_.boolean);
         }
@@ -1050,7 +1049,15 @@ SVal Elaborator::callBuiltin(Builtin b, const Symbol& sym, std::vector<SVal>& ar
                                    : b == Builtin::NumLe ? ir::CellKind::Le
                                    : b == Builtin::NumGt ? ir::CellKind::Gt
                                                          : ir::CellKind::Ge;
-            return boolean(cell(k, {operand(a, aVec), operand(c, cVec)}, 1, l, true));
+            const ir::SigSpec lhs = operand(a, aVec);
+            const ir::SigSpec rhs = operand(c, cVec);
+            if (k == ir::CellKind::Eq || k == ir::CellKind::Ne) {
+                const auto left = lhs.asConst();
+                const auto right = rhs.asConst();
+                if (left && right && left->isFullyDefined() && right->isFullyDefined())
+                    return makeConst(std_.boolean, Value::integer((k == ir::CellKind::Eq) == (*left == *right)));
+            }
+            return boolean(cell(k, {lhs, rhs}, 1, l, true));
         }
         case Builtin::FindLeftmost:
         case Builtin::FindRightmost:

@@ -3,6 +3,8 @@ add_library(opencdc_vhdl STATIC
     VhdlAst.h
     VhdlBuiltins.cpp
     VhdlElab.cpp
+    VhdlConfiguration.cpp
+    VhdlGenericParts.cpp
     VhdlElab.h
     VhdlExpr.cpp
     VhdlFrontend.cpp

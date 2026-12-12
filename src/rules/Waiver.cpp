@@ -1,6 +1,7 @@
 #include "rules/Waiver.h"
 
 #include <algorithm>
+#include <unordered_map>
 
 namespace opencdc::rules {
 
@@ -31,18 +32,45 @@ bool globMatch(std::string_view pattern, std::string_view text) noexcept {
     return p == pattern.size();
 }
 
-bool covers(const WaiverRecord& w, const CdcPath& p, const RuleHit& hit) {
+static bool matchesTimingException(std::string_view pattern, const CdcPath& path) {
+    const auto [first, second] = path.timingExceptionClauses();
+    if (first.empty())
+        return false;
+    if (second.empty())
+        return globMatch(pattern, first);
+    if (globMatch(pattern, first) && globMatch(pattern, second))
+        return true;
+    // A saved joint selector can name both clauses explicitly.
+    constexpr std::string_view boundary = ") and ";
+    for (auto at = pattern.find(boundary); at != std::string_view::npos; at = pattern.find(boundary, at + 1))
+        if (globMatch(pattern.substr(0, at + 1), first) &&
+            globMatch(pattern.substr(at + boundary.size()), second))
+            return true;
+    return false;
+}
+
+bool covers(const WaiverRecord& w, const CdcPath& p, const RuleHit& hit, std::span<const SourceNode> nodes,
+            const CancellationToken& cancel) {
     if (!w.rule.empty() && !globMatch(w.rule, hit.ruleId))
         return false;
-    if (!w.fingerprint.empty() && w.fingerprint != p.fingerprint)
+    if (!w.fingerprint.empty() && (!p.fingerprintVerified || w.fingerprint != p.fingerprint))
         return false;
     if (!w.source.empty() && !globMatch(w.source, p.srcName))
         return false;
-    if (!w.destination.empty() && !globMatch(w.destination, p.dstName))
+    if (!w.timingException.empty() && !matchesTimingException(w.timingException, p))
         return false;
-    if (!w.timingException.empty() && (p.timingException.empty() || !globMatch(w.timingException, p.timingException)))
+    if (w.destination.empty())
+        return true;
+    const auto matches = [&](std::string_view name) { return globMatch(w.destination, name); };
+    if (!matches(p.dstName))
         return false;
-    return true;
+    if (p.groupSize <= 1)
+        return true;
+    return p.groupSize - 1 == p.groupMemberNodes.size() &&
+           std::ranges::all_of(p.groupMemberNodes, [&](std::uint32_t node) {
+               cancel.checkpoint();
+               return node < nodes.size() && matches(nodes[node].name);
+           });
 }
 
 namespace {
@@ -70,10 +98,51 @@ std::optional<std::int64_t> dayNumber(std::string_view s) noexcept {
         return v;
     };
     const auto y = num(0, 4), m = num(5, 2), d = num(8, 2);
-    if (!y || !m || !d || *m < 1 || *m > 12 || *d < 1 || *d > 31)
+    if (!y || !m || !d || *m < 1 || *m > 12 || *d < 1)
+        return std::nullopt;
+    constexpr unsigned daysInMonth[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = *y % 4 == 0 && (*y % 100 != 0 || *y % 400 == 0);
+    const unsigned maxDay = daysInMonth[*m - 1] + (*m == 2 && leap ? 1u : 0u);
+    if (*d > maxDay)
         return std::nullopt;
     return daysFromCivil(*y, *m, *d);
 }
+
+class WaiverCandidates {
+public:
+    // Add active records in the order of their positions in the same vector.
+    void add(WaiverRecord& waiver) {
+        if (waiver.fingerprint.empty())
+            general_.push_back(&waiver);
+        else
+            byFingerprint_[waiver.fingerprint].push_back(&waiver);
+    }
+
+    WaiverRecord* firstMatching(std::string_view fingerprint, const CancellationToken& cancel,
+                               const auto& matches) const {
+        std::span<WaiverRecord* const> exact;
+        if (!byFingerprint_.empty() && !fingerprint.empty()) {
+            if (const auto it = byFingerprint_.find(fingerprint); it != byFingerprint_.end())
+                exact = it->second;
+        }
+        auto general = general_.begin();
+        auto specific = exact.begin();
+        while (general != general_.end() || specific != exact.end()) {
+            cancel.checkpoint();
+            // Compare positions in the original vector to preserve first-match precedence.
+            const bool useSpecific =
+                general == general_.end() || (specific != exact.end() && *specific < *general);
+            auto* waiver = useSpecific ? *specific++ : *general++;
+            if (matches(*waiver))
+                return waiver;
+        }
+        return nullptr;
+    }
+
+private:
+    std::vector<WaiverRecord*> general_;
+    std::unordered_map<std::string_view, std::vector<WaiverRecord*>> byFingerprint_;
+};
 } // namespace
 
 std::string_view waiverState(const WaiverRecord& w) noexcept {
@@ -84,6 +153,10 @@ std::string_view waiverState(const WaiverRecord& w) noexcept {
     return w.expiresInDays >= 0 ? "expiring" : "active";
 }
 
+bool isValidWaiverDate(std::string_view date) noexcept {
+    return dayNumber(date).has_value();
+}
+
 std::optional<std::int64_t> daysBetween(std::string_view from, std::string_view to) noexcept {
     const auto a = dayNumber(from), b = dayNumber(to);
     if (!a || !b)
@@ -92,8 +165,10 @@ std::optional<std::int64_t> daysBetween(std::string_view from, std::string_view 
 }
 
 void applyWaivers(std::vector<WaiverRecord> waivers, CdcResult& result, std::string_view today,
-                  DiagnosticSink& sink, std::uint32_t expiryWarningDays) {
+                  DiagnosticSink& sink, std::uint32_t expiryWarningDays, const CancellationToken& cancel) {
+    WaiverCandidates candidates;
     for (auto& w : waivers) {
+        cancel.checkpoint();
         w.uses = 0;
         w.expiresInDays = -1;
         w.expired = !w.expires.empty() && !today.empty() && w.expires < today;
@@ -109,61 +184,66 @@ void applyWaivers(std::vector<WaiverRecord> waivers, CdcResult& result, std::str
         if (w.expired)
             sink.report({"WAIVER-EXPIRED", Severity::Warning,
                          "waiver '" + w.id + "' expired on " + w.expires + " and is not applied", w.loc, {}});
+        else
+            candidates.add(w);
     }
     result.stats.waivedHits = 0;
     for (auto& p : result.paths) {
+        cancel.checkpoint();
         bool any = false;
+        const std::string_view fingerprint = p.fingerprintVerified ? p.fingerprint : std::string_view{};
         for (auto& h : p.hits) {
             h.waiver.clear();
-            for (auto& w : waivers) {
-                if (w.expired || !covers(w, p, h))
-                    continue;
-                h.waiver = w.id;
-                ++w.uses;
+            if (auto* w = candidates.firstMatching(fingerprint, cancel, [&](const WaiverRecord& candidate) {
+                    return covers(candidate, p, h, result.nodes, cancel);
+                })) {
+                h.waiver = w->id;
+                ++w->uses;
                 ++result.stats.waivedHits;
                 any = true;
-                break;
             }
         }
         p.waived = !p.hits.empty() && std::ranges::all_of(p.hits, [](const RuleHit& h) { return !h.waiver.empty(); });
         if (!any)
             continue;
-        // Status from the hits that remain. A recognized structure whose
-        // conditions fail keeps needing review unless a waiver covered it.
-        AnalysisStatus status = AnalysisStatus::Safe;
+        // Waiving a rule hit leaves independent protocol conditions open.
+        AnalysisStatus status = p.hasUnverifiedProtocol() ? AnalysisStatus::NeedsReview : AnalysisStatus::Safe;
         for (const auto& h : p.hits)
             if (h.waiver.empty())
                 status = std::max(status, h.status);
         p.status = status;
     }
-    // output ports timed against an asynchronous clock (CDC-OUTPUT-CLOCK):
-    // a waiver covers a record when its source and destination globs match
-    // one of the drivers and one of the ports
+    // An output record groups all dependencies for one constraint and source clock.
+    const auto coversAll = [&](const std::string& pattern, const std::vector<std::string>& names) {
+        return pattern.empty() || std::ranges::all_of(names, [&](const std::string& name) {
+            cancel.checkpoint();
+            return globMatch(pattern, name);
+        });
+    };
     for (auto& o : result.outputs) {
+        cancel.checkpoint();
         o.waiver.clear();
-        for (auto& w : waivers) {
-            // a timing-exception selector only covers crossings
-            if (w.expired || !w.timingException.empty() || (!w.rule.empty() && !globMatch(w.rule, "CDC-OUTPUT-CLOCK")) ||
-                (!w.fingerprint.empty() && w.fingerprint != o.fingerprint) ||
-                (!w.source.empty() &&
-                 std::ranges::none_of(o.sources, [&](const std::string& n) { return globMatch(w.source, n); })) ||
-                (!w.destination.empty() &&
-                 std::ranges::none_of(o.ports, [&](const std::string& n) { return globMatch(w.destination, n); })))
-                continue;
-            o.waiver = w.id;
-            ++w.uses;
+        const std::string_view fingerprint = o.fingerprintVerified ? o.fingerprint : std::string_view{};
+        if (auto* w = candidates.firstMatching(fingerprint, cancel, [&](const WaiverRecord& candidate) {
+                return candidate.timingException.empty() &&
+                       (candidate.rule.empty() || globMatch(candidate.rule, "CDC-OUTPUT-CLOCK")) &&
+                       coversAll(candidate.source, o.sources) && coversAll(candidate.destination, o.ports);
+            })) {
+            o.waiver = w->id;
+            ++w->uses;
             ++result.stats.waivedHits;
-            break;
         }
     }
-    for (const auto& w : waivers)
+    for (const auto& w : waivers) {
+        cancel.checkpoint();
         if (!w.expired && w.uses == 0)
             sink.report({"WAIVER-UNUSED", Severity::Warning,
                          "waiver '" + w.id + "' does not match any rule hit (stale or too narrow?)", w.loc, {}});
+    }
     result.waivers = std::move(waivers);
 }
 
-void reportOutputCrossings(CdcResult& result, DiagnosticSink& sink) {
+void reportOutputCrossings(CdcResult& result, DiagnosticSink& sink, const CancellationToken& cancel) {
     auto listOf = [](const std::vector<std::string>& v) {
         std::string t;
         for (std::size_t i = 0; i < v.size() && i < 4; ++i)
@@ -174,6 +254,7 @@ void reportOutputCrossings(CdcResult& result, DiagnosticSink& sink) {
     };
     result.stats.outputCrossings = 0;
     for (const auto& o : result.outputs) {
+        cancel.checkpoint();
         if (!o.waiver.empty())
             continue;
         ++result.stats.outputCrossings;
@@ -188,7 +269,8 @@ void reportOutputCrossings(CdcResult& result, DiagnosticSink& sink) {
                                 "or synchronize the output"
                               : "drive the output from the clock it is timed against, or exempt it with set_false_path "
                                 "-to (or a waiver for rule CDC-OUTPUT-CLOCK) if the receiver synchronizes it",
-                      "fingerprint " + o.fingerprint}});
+                      (o.fingerprintVerified ? "fingerprint " + o.fingerprint
+                                             : "The output source bits could not be fully verified for a fingerprint waiver")}});
     }
 }
 

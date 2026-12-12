@@ -213,6 +213,7 @@ public:
         cfg_.name = lastPart(topCore_.name);
         cfg_.top = t->str("toplevel");
         cfg_.importedFrom = top_;
+        cfg_.recordConfigurationInput(top_);
 
         visit(topCore_, t, true);
         // the synthesis tools define SYNTHESIS (Vivado, Yosys and the flows built on it):
@@ -287,6 +288,8 @@ private:
             const auto text = readFile(p);
             if (!text)
                 continue;
+            if (p != top_)
+                cfg_.recordConfigurationInput(p);
             std::string err;
             auto doc = parseYaml(*text, err);
             if (!doc || !(*doc)->isMap() || (*doc)->str("name").empty()) {

@@ -4,6 +4,7 @@
   gen_bench.py soc --domains 8 --blocks 1250 --out bench/soc_100k    (~102k registers)
   gen_bench.py soc --domains 8 --blocks 12500 --out bench/soc_1m     (~1.02M registers)
   gen_bench.py pipeline --stages 340000 --width 1 --out bench/pipe_1m (~1.02M registers)
+  gen_bench.py reset --blocks 1 --width 64000 --out bench/reset_wide (192001 register bits)
 
 soc:      D clock domains (create_clock + set_clock_groups -asynchronous).
           Every domain has B datapath blocks (3 registers each: input,
@@ -12,6 +13,8 @@ soc:      D clock domains (create_clock + set_clock_groups -asynchronous).
           captured under it (qualified data, safe). Every 16th block uses a
           Gray-pointer FIFO instead, every 64th has a deliberate bug
           (unsynchronized bus, CDC-003).
+reset:    B independent three-stage reset chains, each W bits wide, with an
+          internal reader at --tap (default 2): B*(3*W+1) register bits.
 pipeline: one clock, S stages of 3 registers (W bits) with an
           asynchronous reset through a reset synchronizer: pure size test.
 """
@@ -200,6 +203,29 @@ endmodule
     return v, "create_clock -name clk -period 4 [get_ports clk]\n", "pipe_top"
 
 
+def reset_chains(blocks, width, tap):
+    v = f"""
+module reset_cell #(parameter W = {width}) (
+    input wire clk, rst_n, d, output wire stable, output reg q);
+    reg [W-1:0] s1,s2,s3;
+    always @(posedge clk or negedge rst_n)
+        if(!rst_n)begin s1<=0;s2<=0;s3<=0;end
+        else begin s1<={{W{{1'b1}}}};s2<=s1;s3<=s2;end
+    assign stable=&s3;
+    always @(posedge clk or negedge s{tap}[W-1])if(!s{tap}[W-1])q<=0;else q<=d;
+endmodule
+module reset_top(input wire clk,rst_n,d,output wire stable,output wire [{blocks-1}:0] q);
+    wire [{blocks-1}:0] tails;
+    genvar i;
+    generate for(i=0;i<{blocks};i=i+1)begin:g
+        reset_cell u(.clk(clk),.rst_n(rst_n),.d(d),.stable(tails[i]),.q(q[i]));
+    end endgenerate
+    assign stable=&tails;
+endmodule
+"""
+    return v, "create_clock -name B -period 13 [get_ports clk]\nset_input_delay -clock B 0 [get_ports d]\n", "reset_top"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="kind", required=True)
@@ -210,11 +236,19 @@ def main():
     p = sub.add_parser("pipeline")
     p.add_argument("--stages", type=int, default=10000)
     p.add_argument("--width", type=int, default=8)
-    for x in (s, p):
+    r = sub.add_parser("reset")
+    r.add_argument("--blocks", type=int, default=1)
+    r.add_argument("--width", type=int, default=1024)
+    r.add_argument("--tap", type=int, choices=(1, 2, 3), default=2)
+    for x in (s, p, r):
         x.add_argument("--out", required=True)
     a = ap.parse_args()
     if a.kind == "soc":
         v, sdc, top = soc(a.domains, a.blocks, a.width)
+    elif a.kind == "reset":
+        if a.blocks < 1 or a.width < 1:
+            ap.error("reset blocks and width must be positive")
+        v, sdc, top = reset_chains(a.blocks, a.width, a.tap)
     else:
         v, sdc, top = pipeline(a.stages, a.width)
     os.makedirs(a.out, exist_ok=True)

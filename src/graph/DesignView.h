@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ir/Design.h"
+#include "core/Progress.h"
 
 #include <cstdint>
 #include <functional>
@@ -46,9 +47,10 @@ enum class DriverKind : std::uint8_t {
 
 struct Driver {
     DriverKind kind = DriverKind::Undriven;
-    BitRef bit;              ///< the driven bit at the source (register Q bit, cell output bit, port bit)
-    std::uint32_t index = 0; ///< register / latch / cell index in the body of bit.inst
+    BitRef bit;              ///< the driven bit at the source, or a bit on the cycle for Loop
+    std::uint32_t index = 0; ///< register / latch / cell / child index in the body of bit.inst
     ir::Logic constant = ir::Logic::X;
+    bool ambiguousBlackBox = false; ///< several ports of unknown direction could drive the bit
 };
 
 /// Read-only, flattened view of a Design: driver lookup across hierarchy
@@ -56,7 +58,7 @@ struct Driver {
 /// walk the alias chain (typically a handful of steps).
 class DesignView {
 public:
-    explicit DesignView(const ir::Design& design);
+    explicit DesignView(const ir::Design& design, const CancellationToken& cancel = {});
 
     [[nodiscard]] const ir::Design& design() const noexcept { return design_; }
 
@@ -68,12 +70,19 @@ public:
     /// (used to show the hierarchical path of a crossing).
     [[nodiscard]] Driver driver(const BitRef& b, const std::function<bool(const BitRef&)>& stop = {},
                                 std::vector<BitRef>* hops = nullptr) const;
+    /// Input bit of a bitwise NOT or a one-bit logical NOT.
+    [[nodiscard]] std::optional<BitRef> inverterInput(const Driver& driver) const;
     /// The driver of `b` and the number n (1 <= n <= maxLen) of bits from `b` on whose
     /// drivers are the same element at consecutive bits (bit b + j is driven by bit
     /// d.bit.bit + j of the same register / cell / port; for a constant driver the
     /// bits are constant, `constant` is the value of the first). One walk for a whole
     /// run of a wide signal (a RAM's read and write logic: millions of bits).
     [[nodiscard]] std::pair<Driver, std::uint32_t> driverRun(const BitRef& b, std::uint32_t maxLen) const;
+
+    /// The next alias hop from a bit returned by a Loop driver.
+    [[nodiscard]] BitRef aliasLoopDependency(const BitRef& b) const;
+    /// Source of an assignment or port binding, with the net declaration as a fallback.
+    [[nodiscard]] const SourceLocation& aliasLocation(const BitRef& b) const;
 
     /// A bit of a top-level inout port driven through a tristate (oe ? d : 'z): a pad.
     /// Logic reading it sees the pin, a primary input; padInternal() gives the bit
@@ -105,7 +114,7 @@ public:
     [[nodiscard]] std::size_t latchCount() const noexcept { return totalLatches_; }
 
 private:
-    enum class EntryKind : std::uint8_t { Conn, Reg, Latch, Cell, InPort, ChildOut };
+    enum class EntryKind : std::uint8_t { Conn, Reg, Latch, Cell, InPort, ChildOut, AmbiguousChildOut };
     struct Entry {
         std::uint32_t lo;  ///< bit range [lo, hi) of the net
         std::uint32_t hi;
@@ -120,6 +129,7 @@ private:
     };
 
     [[nodiscard]] const Entry* find(const BodyIndex& idx, ir::NetId net, std::uint32_t bit) const;
+    void indexPad(const BitRef& pin);
 
     const ir::Design& design_;
     std::vector<BodyIndex> bodies_;                      ///< per ModuleId
@@ -129,6 +139,8 @@ private:
     std::size_t totalLatches_ = 0;
     /// top-level tristate pad bits -> the bit driving them from inside
     std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, BitRef> pads_;
+    /// inout ports on the pad's driver path -> the external pad they read
+    std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, BitRef> padReadAliases_;
 };
 
 } // namespace opencdc::graph

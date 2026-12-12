@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <limits>
 
 namespace opencdc::ir {
 
@@ -27,6 +28,17 @@ std::optional<std::uint64_t> constUint(const SigSpec& s) {
     if (!c)
         return std::nullopt;
     return c->toUint();
+}
+
+std::optional<SigSpec> foldTwoState(const SigSpec& signal) {
+    const auto value = signal.asConst();
+    if (!value)
+        return std::nullopt;
+    ConstBits binary(value->width(), Logic::L0);
+    for (std::uint32_t bit = 0; bit < value->width(); ++bit)
+        if ((*value)[bit] == Logic::L1)
+            binary[bit] = Logic::L1;
+    return SigSpec::constant(std::move(binary));
 }
 
 SigSpec bool1(bool v) {
@@ -251,7 +263,54 @@ std::optional<SigSpec> foldWide(const Cell& c) {
     }
 }
 
+std::optional<SigSpec> foldCaseComparison(const Cell& c) {
+    if (c.inputs.size() != 2 || c.inputs[0].empty() || c.inputs[0].width() != c.inputs[1].width())
+        return std::nullopt;
+    if (c.inputs[0] == c.inputs[1])
+        return SigSpec::constant(1, c.width);
+    const auto& lhs = c.inputs[0].chunks();
+    const auto& rhs = c.inputs[1].chunks();
+    auto a = lhs.begin();
+    auto b = rhs.begin();
+    std::uint32_t left = 0;
+    std::uint32_t right = 0;
+    bool dynamic = false;
+    while (a != lhs.end() && b != rhs.end()) {
+        const auto run = std::min(a->width - left, b->width - right);
+        if (!a->isConst() && !b->isConst()) {
+            dynamic = true;
+        }
+        else {
+            for (std::uint32_t bit = 0; bit < run; ++bit) {
+                const auto match = caseBitMatch(
+                    c.kind, a->isConst() ? std::optional{a->constant[left + bit]} : std::nullopt,
+                    b->isConst() ? std::optional{b->constant[right + bit]} : std::nullopt);
+                if (match == false)
+                    return SigSpec::constant(0, c.width);
+                dynamic |= !match;
+            }
+        }
+        left += run;
+        if (left == a->width) {
+            ++a;
+            left = 0;
+        }
+        right += run;
+        if (right == b->width) {
+            ++b;
+            right = 0;
+        }
+    }
+    return dynamic ? std::nullopt : std::optional{SigSpec::constant(1, c.width)};
+}
+
 } // namespace
+
+bool hasLiteralNonBinary(const SigSpec& signal) noexcept {
+    return std::ranges::any_of(signal.chunks(), [](const SigChunk& chunk) {
+        return chunk.isConst() && !chunk.constant.isFullyDefined();
+    });
+}
 
 std::optional<std::uint32_t> elementOffset(std::int64_t index, std::int32_t left, std::int32_t right) noexcept {
     const std::int64_t lo = std::min(left, right);
@@ -261,8 +320,299 @@ std::optional<std::uint32_t> elementOffset(std::int64_t index, std::int32_t left
     return static_cast<std::uint32_t>(left >= right ? index - right : right - index);
 }
 
+namespace {
+
+struct IndexedLayout {
+    std::int64_t origin;
+    std::int64_t direction;
+    std::int64_t first;
+    std::int64_t last;
+    std::uint32_t available;
+};
+
+std::optional<IndexedLayout> indexedReadLayout(const Cell& c) noexcept {
+    if (c.inputs.size() != 2 || c.elemWidth == 0 || c.width == 0 || c.inputs[0].empty())
+        return std::nullopt;
+    const std::int64_t direction = c.rangeLeft >= c.rangeRight ? 1 : -1;
+    const auto elements = static_cast<std::uint64_t>((static_cast<std::int64_t>(c.rangeLeft) - c.rangeRight) *
+                                                     direction + 1);
+    const auto available = static_cast<std::uint32_t>(std::min<std::uint64_t>(c.inputs[0].width(), elements * c.elemWidth));
+    const auto origin = static_cast<std::int64_t>(c.rangeRight) - c.indexAdjustment;
+    if (c.padPartialRead) {
+        const auto first = -static_cast<std::int64_t>((c.width - 1) / c.elemWidth);
+        return IndexedLayout{origin, direction, first, (available - 1) / c.elemWidth, available};
+    }
+    const auto required = std::max(c.width, c.elemWidth);
+    if (available < required)
+        return std::nullopt;
+    return IndexedLayout{origin, direction, 0, (available - required) / c.elemWidth, available};
+}
+
+IndexedBitSpan indexedOverlap(const Cell& c, const IndexedLayout& layout, std::uint32_t spanWidth,
+                              std::uint64_t selector) noexcept {
+    if (c.inputs[1].empty() ||
+        (!c.isSigned && selector > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+        return {};
+    const auto index = c.isSigned ? signExtend(selector, c.inputs[1].width()) : static_cast<std::int64_t>(selector);
+    const auto first = layout.origin + layout.direction * layout.first;
+    const auto last = layout.origin + layout.direction * layout.last;
+    // Bound the selector before subtracting or multiplying.
+    if (index < std::min(first, last) || index > std::max(first, last))
+        return {};
+    const auto offset = (index - layout.origin) * layout.direction * c.elemWidth;
+    const auto from = static_cast<std::uint32_t>(std::max<std::int64_t>(0, offset));
+    const auto to = static_cast<std::uint32_t>(std::max<std::int64_t>(0, -offset));
+    return {from, to, std::min(layout.available - from, spanWidth - to)};
+}
+
+std::pair<std::int64_t, std::int64_t> indexedSelectorBounds(const Cell& c) noexcept {
+    const auto bits = c.inputs[1].width();
+    if (c.isSigned) {
+        if (bits >= 64)
+            return {std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()};
+        const auto half = std::int64_t{1} << (bits - 1);
+        return {-half, half - 1};
+    }
+    return {0, bits >= 63 ? std::numeric_limits<std::int64_t>::max() : (std::int64_t{1} << bits) - 1};
+}
+
+std::uint64_t projectSelector(std::uint64_t key, const IndexedSelectorBits& bits) noexcept {
+    auto projected = (key & ~bits.mask & ~bits.links->followers) | (bits.value & bits.mask);
+    for (const auto& group : bits.links->groups) {
+        const auto followers = group.members ^ group.leader;
+        auto inverted = group.inverted;
+        // The selector key flips the sign bit. When it leads a group, the
+        // other bits now have the opposite relationship to the key bit.
+        if (group.leader == (std::uint64_t{1} << 63))
+            inverted ^= followers;
+        projected |= ((projected & group.leader ? followers : 0) ^ inverted);
+    }
+    return projected;
+}
+
+std::optional<std::uint64_t> adjacentCorrelatedSelector(std::uint64_t limit, const IndexedSelectorBits& bits,
+                                                        bool after) noexcept {
+    const auto projected = projectSelector(limit, bits);
+    if (projected == limit)
+        return limit;
+    // A leader is always more significant than its followers. The highest
+    // mismatch therefore identifies the first prefix that cannot match.
+    const auto mismatch = std::bit_floor(limit ^ projected);
+    if ((projected > limit) == after) {
+        const auto suffix = mismatch - 1;
+        return projectSelector(after ? limit & ~suffix : limit | suffix, bits);
+    }
+    const auto free = ~(bits.mask | bits.links->followers);
+    const auto movable = free & ~(mismatch | (mismatch - 1)) & (after ? ~limit : limit);
+    if (!movable)
+        return std::nullopt;
+    const auto move = std::uint64_t{1} << std::countr_zero(movable);
+    const auto suffix = move - 1;
+    const auto prefix = limit & ~(move | suffix);
+    return projectSelector(prefix | (after ? move : suffix), bits);
+}
+
+std::optional<std::uint64_t> matchingAtOrAfter(std::uint64_t limit, const IndexedSelectorBits& bits) noexcept {
+    if (bits.links)
+        return adjacentCorrelatedSelector(limit, bits, true);
+    const auto differs = (limit ^ bits.value) & bits.mask;
+    if (!differs)
+        return limit;
+    const auto position = static_cast<std::uint32_t>(std::bit_width(differs) - 1);
+    const auto differingBit = std::uint64_t{1} << position;
+    const auto suffix = mask(position + 1);
+    if (!(limit & differingBit))
+        return (limit & ~suffix) | (bits.value & bits.mask & suffix);
+    // The highest mismatch would lower the value. Raise the lowest free
+    // zero above it, then fill the rest with the smallest matching suffix.
+    const auto available = ~limit & ~bits.mask & ~suffix;
+    if (!available)
+        return std::nullopt;
+    const auto raised = static_cast<std::uint32_t>(std::countr_zero(available));
+    const auto below = mask(raised + 1);
+    return (limit & ~below) | (std::uint64_t{1} << raised) | (bits.value & bits.mask & below);
+}
+
+std::optional<std::uint64_t> matchingAtOrBefore(std::uint64_t limit, const IndexedSelectorBits& bits) noexcept {
+    if (bits.links)
+        return adjacentCorrelatedSelector(limit, bits, false);
+    auto complement = bits;
+    complement.value = ~complement.value;
+    const auto result = matchingAtOrAfter(~limit, complement);
+    return result ? std::optional(~*result) : std::nullopt;
+}
+
+std::uint64_t matchingCount(std::uint64_t first, std::uint64_t last, std::uint64_t known) noexcept {
+    if (!known)
+        return last - first + 1;
+    // In the sequence of matching values, the free bits form a dense counter.
+    // Higher bits that agree cancel when subtracting the two counter values.
+    auto free = ~known & mask(static_cast<std::uint32_t>(std::bit_width(first ^ last)));
+    std::uint64_t a = 0, b = 0, weight = 1;
+    while (free) {
+        const auto bit = std::uint64_t{1} << std::countr_zero(free);
+        if (first & bit)
+            a |= weight;
+        if (last & bit)
+            b |= weight;
+        free &= free - 1;
+        weight <<= 1;
+    }
+    return b - a + 1;
+}
+
+IndexedDataBits indexedCandidates(const Cell& cell, std::uint32_t firstBit, std::int64_t firstSelector,
+                                 std::int64_t lastSelector, IndexedSelectorBits bits) noexcept {
+    if (bits.impossible || cell.inputs[1].empty())
+        return {};
+    const auto [selectorMin, selectorMax] = indexedSelectorBounds(cell);
+    const auto low = std::max(selectorMin, std::min(firstSelector, lastSelector));
+    const auto high = std::min(selectorMax, std::max(firstSelector, lastSelector));
+    if (low > high)
+        return {};
+    constexpr auto sign = std::uint64_t{1} << 63;
+    // Signed and unsigned indices share a monotone key. In the legal index
+    // interval the sign bias changes only the sign bit of the raw encoding.
+    bits.value ^= sign & bits.mask;
+    const auto minKey = static_cast<std::uint64_t>(low) ^ sign;
+    const auto maxKey = static_cast<std::uint64_t>(high) ^ sign;
+    const auto firstMatch = matchingAtOrAfter(minKey, bits);
+    if (!firstMatch || *firstMatch > maxKey)
+        return {};
+    const auto lastMatch = *matchingAtOrBefore(maxKey, bits);
+    const bool decreasing = firstSelector > lastSelector;
+    const auto start = decreasing ? lastMatch : *firstMatch;
+    const auto original = static_cast<std::uint64_t>(firstSelector) ^ sign;
+    const auto skip = decreasing ? original - start : start - original;
+    const auto first = firstBit + static_cast<std::uint32_t>(skip * cell.elemWidth);
+    const auto last = first + static_cast<std::uint32_t>((lastMatch - *firstMatch) * cell.elemWidth);
+    const auto fixedOrDependent = bits.mask | (bits.links ? bits.links->followers : 0);
+    return {first, static_cast<std::uint32_t>(matchingCount(*firstMatch, lastMatch, fixedOrDependent)),
+            last, cell.elemWidth, start, std::move(bits), decreasing};
+}
+
+} // namespace
+
+std::optional<std::uint32_t> IndexedDataBits::atOrAfter(std::uint32_t bit) const noexcept {
+    if (!count || bit > last)
+        return std::nullopt;
+    if (bit <= first)
+        return first;
+    const auto offset = (bit - first - 1) / stride + 1;
+    const auto limit = decreasing ? firstSelector - offset : firstSelector + offset;
+    const auto match = decreasing ? matchingAtOrBefore(limit, selector) : matchingAtOrAfter(limit, selector);
+    if (!match)
+        return std::nullopt;
+    const auto distance = decreasing ? firstSelector - *match : *match - firstSelector;
+    if (distance > (last - first) / stride)
+        return std::nullopt;
+    return first + static_cast<std::uint32_t>(distance) * stride;
+}
+
+std::optional<std::uint32_t> IndexedDataBits::atOrBefore(std::uint32_t bit) const noexcept {
+    if (!count || bit < first)
+        return std::nullopt;
+    if (bit >= last)
+        return last;
+    const auto offset = (bit - first) / stride;
+    const auto limit = decreasing ? firstSelector - offset : firstSelector + offset;
+    const auto match = decreasing ? matchingAtOrAfter(limit, selector) : matchingAtOrBefore(limit, selector);
+    if (!match)
+        return std::nullopt;
+    const auto distance = decreasing ? firstSelector - *match : *match - firstSelector;
+    if (distance > (last - first) / stride)
+        return std::nullopt;
+    return first + static_cast<std::uint32_t>(distance) * stride;
+}
+
+IndexedBitSpan indexedReadSpan(const Cell& c, std::uint64_t selector) noexcept {
+    const auto read = indexedReadLayout(c);
+    return read ? indexedOverlap(c, *read, c.width, selector) : IndexedBitSpan{};
+}
+
+IndexedDataBits indexedReadDataBits(const Cell& c, std::uint32_t outputBit, IndexedSelectorBits bits) noexcept {
+    const auto read = indexedReadLayout(c);
+    if (!read || outputBit >= c.width || c.inputs[1].empty())
+        return {};
+    // Require this output bit to overlap the available input, even when the
+    // rest of a padded read can extend beyond the declared data.
+    const auto firstForBit = -static_cast<std::int64_t>(outputBit / c.elemWidth);
+    auto lastForBit = static_cast<std::int64_t>(read->available) - 1 - outputBit;
+    if (lastForBit < 0)
+        lastForBit -= c.elemWidth - 1; // round toward negative infinity
+    const auto first = std::max(read->first, firstForBit);
+    const auto last = std::min(read->last, lastForBit / c.elemWidth);
+    if (first > last)
+        return {};
+    const auto left = read->origin + read->direction * first;
+    const auto right = read->origin + read->direction * last;
+    return indexedCandidates(c, static_cast<std::uint32_t>(first * c.elemWidth + outputBit), left, right, bits);
+}
+
+namespace {
+
+std::optional<IndexedLayout> indexedWriteLayout(const Cell& c) noexcept {
+    if (c.inputs.size() != 3 || c.elemWidth == 0)
+        return std::nullopt;
+    const auto baseWidth = c.inputs[0].width();
+    const auto dataWidth = c.inputs[2].width();
+    if (!baseWidth || !dataWidth)
+        return std::nullopt;
+    const std::int64_t direction = c.rangeLeft >= c.rangeRight ? 1 : -1;
+    const auto range = (static_cast<std::int64_t>(c.rangeLeft) - c.rangeRight) * direction;
+    const auto origin = static_cast<std::int64_t>(c.rangeRight) - c.indexAdjustment;
+    if (c.clipPartialWrite) {
+        const auto available = static_cast<std::uint32_t>(std::min<std::uint64_t>(baseWidth,
+            (static_cast<std::uint64_t>(range) + 1) * c.elemWidth));
+        return IndexedLayout{origin, direction, -static_cast<std::int64_t>((dataWidth - 1) / c.elemWidth),
+                             (available - 1) / c.elemWidth, available};
+    }
+    if (dataWidth > baseWidth)
+        return std::nullopt;
+    return IndexedLayout{origin, direction, 0, std::min<std::int64_t>(range, (baseWidth - dataWidth) / c.elemWidth),
+                         baseWidth};
+}
+
+} // namespace
+
+IndexedBitSpan indexedWriteSpan(const Cell& c, std::uint64_t selector) noexcept {
+    const auto write = indexedWriteLayout(c);
+    if (!write)
+        return {};
+    const auto overlap = indexedOverlap(c, *write, c.inputs[2].width(), selector);
+    return {overlap.outputOffset, overlap.inputOffset, overlap.width};
+}
+
+IndexedDataBits indexedWriteDataBits(const Cell& c, std::uint32_t outputBit, IndexedSelectorBits bits) noexcept {
+    const auto write = indexedWriteLayout(c);
+    if (!write || outputBit >= std::min(c.width, write->available))
+        return {};
+    // A candidate window must begin at or below this bit and end at or above it.
+    const auto distance = static_cast<std::int64_t>(outputBit) - (c.inputs[2].width() - 1);
+    const auto firstElement = std::max(write->first, (distance + (distance > 0 ? c.elemWidth - 1 : 0)) / c.elemWidth);
+    const auto lastElement = std::min<std::int64_t>(write->last, outputBit / c.elemWidth);
+    if (firstElement > lastElement)
+        return {};
+    const auto left = write->origin + write->direction * lastElement;
+    const auto right = write->origin + write->direction * firstElement;
+    return indexedCandidates(c, static_cast<std::uint32_t>(outputBit - lastElement * c.elemWidth), left, right, bits);
+}
+
 std::optional<SigSpec> simplifyCell(const Cell& c) {
     switch (c.kind) {
+        case CellKind::ToTwoState: return foldTwoState(c.inputs.at(0));
+        case CellKind::CaseEq:
+        case CellKind::CaseZEq:
+        case CellKind::CaseXEq: return foldCaseComparison(c);
+        case CellKind::CaseInferredDefault:
+        case CellKind::CaseZInferredDefault: {
+            const auto selector = c.inputs.at(1).asConst();
+            if (!selector)
+                return std::nullopt;
+            if (std::ranges::any_of(selector->bits(), [&](Logic level) { return caseDefaultNeedsMatch(c.kind, level); }))
+                return c.inputs.at(0);
+            return SigSpec::constant(1, c.width);
+        }
         case CellKind::Mux: {
             const auto& A = c.inputs.at(0);
             const auto& B = c.inputs.at(1);
@@ -275,27 +625,31 @@ std::optional<SigSpec> simplifyCell(const Cell& c) {
             return std::nullopt;
         }
         case CellKind::DynSelect: {
+            const auto padding = [&](std::uint32_t width) {
+                return c.usesZeroReadPadding() ? SigSpec::constant(0, width) : SigSpec::allX(width);
+            };
+            if (c.readPadding() && hasLiteralNonBinary(c.inputs.at(1)))
+                return padding(c.width);
             auto idx = constUint(c.inputs.at(1));
             if (!idx)
                 return std::nullopt;
-            const std::int64_t index = c.isSigned ? signExtend(*idx, c.inputs[1].width()) : static_cast<std::int64_t>(*idx);
-            auto off = elementOffset(index, c.rangeLeft, c.rangeRight);
-            const auto& A = c.inputs.at(0);
-            if (!off || (*off + 1) * c.elemWidth > A.width() || c.width > A.width() - *off * c.elemWidth)
-                return SigSpec::allX(c.width);
-            return A.extract(*off * c.elemWidth, c.width);
+            const auto read = indexedReadSpan(c, *idx);
+            SigSpec result = padding(read.outputOffset);
+            result.append(c.inputs[0].extract(read.inputOffset, read.width));
+            result.append(padding(c.width - read.outputOffset - read.width));
+            if (c.indexedReadFill == IndexedReadFill::CastToTwoState)
+                return foldTwoState(result);
+            return result;
         }
         case CellKind::DynInsert: {
+            const auto& A = c.inputs.at(0);
+            if (c.ignoreNonBinaryWriteIndex && hasLiteralNonBinary(c.inputs.at(1)))
+                return A;
             auto idx = constUint(c.inputs.at(1));
             if (!idx)
                 return std::nullopt;
-            const std::int64_t index = c.isSigned ? signExtend(*idx, c.inputs[1].width()) : static_cast<std::int64_t>(*idx);
-            auto off = elementOffset(index, c.rangeLeft, c.rangeRight);
-            const auto& A = c.inputs.at(0);
-            const auto& D = c.inputs.at(2);
-            if (!off || *off * c.elemWidth + D.width() > A.width())
-                return A; // out-of-range write has no effect
-            return A.replaced(*off * c.elemWidth, D);
+            const auto write = indexedWriteSpan(c, *idx);
+            return write.width == 0 ? A : A.replaced(write.outputOffset, c.inputs.at(2).extract(write.inputOffset, write.width));
         }
         case CellKind::Resolve:
         case CellKind::Opaque: return std::nullopt;

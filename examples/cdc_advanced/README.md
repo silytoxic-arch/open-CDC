@@ -7,7 +7,7 @@ A multi-module Verilog-2001 design for the stage-5 analysis. It has three indepe
 | 1 | Reset synchronizers for `clk_a` and `clk_b` (`rst_sync`, `{r[1], r[0]} <= {r[0], 1'b1}`) | `u_rst_a`, `u_rst_b` | `reset-sync`, necessary conditions verified, safe |
 | 2 | **Bug**: `clk_c` registers use the reset synchronized for `clk_a` | `rst_c_n = rst_a_n` | **CDC-006** Violation (6 registers grouped into one path) |
 | 3 | Asynchronous FIFO with Gray pointers and registered read | `u_fifo` | memory read: `async-fifo`; both pointers: `gray`, verified (increment ≤ 1 proven); safe |
-| 4 | Toggle pulse synchronizer with edge detection | `u_pulse` | `toggle`, verified, safe |
+| 4 | Toggle pulse synchronizer with edge detection | `u_pulse` | `toggle`, protocol unverified, needs review for event spacing |
 | 5 | Four-phase request/acknowledge transfer `clk_a → clk_c` | `u_hs` | data: `handshake` (request + acknowledge paths in one structure), protocol unverified, safe |
 | 6 | **Bug**: two flags synchronized separately, then ANDed | `b_go <= start_s & mode_s` | **CDC-005** on both paths (potential risk) |
 | 7 | **Bug**: one-cycle pulse into a level synchronizer, 10 ns source vs 8 ns destination | `a_kick` | **CDC-007** (10 ns < 1.5 × 8 ns = 12 ns) |

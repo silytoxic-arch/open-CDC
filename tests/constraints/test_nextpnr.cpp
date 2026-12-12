@@ -3,6 +3,7 @@
 #include "core/Progress.h"
 #include "engine/AnalysisSession.h"
 #include "engine/ProjectConfig.h"
+#include "engine/SdcSuggest.h"
 
 #include "../TestUtil.h"
 
@@ -52,25 +53,29 @@ TEST_CASE("nextpnr files: the readers recognize .pcf and .py", "[constraints][ne
 TEST_CASE("nextpnr files: set_frequency and ctx.addClock become clocks", "[constraints][nextpnr]") {
     using namespace constraints;
     CollectingDiagnosticSink sink;
-    const auto pcf = pcfToSdc("set_io clk 35 # board clock\nset_frequency clk 12\nset_frequency u_pll.clk_o 48.5\n"
-                              "set_frequency bad\n",
-                              "b.pcf", sink);
-    CHECK(pcf.find("create_clock -opencdc_physical_net -name {clk} -period 83.3333333333 [get_nets {clk}]") !=
-          std::string::npos);
-    CHECK(pcf.find("[get_nets {u_pll/clk_o}]") != std::string::npos); // Yosys' '.' between levels
-    CHECK(pcf.find("set_io") == std::string::npos);
-    // one SDC line per constraint line: diagnostics keep their line numbers
-    CHECK(std::ranges::count(pcf, '\n') == 5);
+    const auto pcf = pcfClocks("set_io clk 35 # board clock\nset_frequency clk 12\nset_frequency u_pll.clk_o 48.5\n"
+                               "set_frequency bad\n",
+                               "b.pcf", sink);
+    REQUIRE(pcf.size() == 2);
+    CHECK(pcf[0].net == "clk");
+    CHECK(pcf[0].periodNs == 1000.0 / 12);
+    CHECK(pcf[0].line == 2);
+    CHECK(pcf[1].net == "u_pll.clk_o");
+    CHECK(pcf[1].periodNs == 1000.0 / 48.5);
+    CHECK(pcf[1].line == 3);
     auto d = sink.take();
     REQUIRE(d.size() == 1); // negative: set_frequency without a frequency
     CHECK(d[0].code == "CON-NEXTPNR-PARSE");
     CHECK(d[0].location.line == 4);
 
-    const auto py = nextpnrScriptToSdc("ctx.addClock(\"csi_rx_i.dphy_clk\", 96)\nctx.addClock('video_clk', 24)  # px\n"
-                                       "# a comment\nctx.addClock(name, 12)\nprint(ctx)\n",
-                                       "c.py", sink);
-    CHECK(py.find("-name {csi_rx_i.dphy_clk} -period 10.4166666667 [get_nets {csi_rx_i/dphy_clk}]") != std::string::npos);
-    CHECK(py.find("-name {video_clk} -period 41.6666666667") != std::string::npos);
+    const auto py = nextpnrScriptClocks("ctx.addClock(\"csi_rx_i.dphy_clk\", 96)\nctx.addClock('video_clk', 24)  # px\n"
+                                        "# a comment\nctx.addClock(name, 12)\nprint(ctx)\n",
+                                        "c.py", sink);
+    REQUIRE(py.size() == 2);
+    CHECK(py[0].net == "csi_rx_i.dphy_clk");
+    CHECK(py[0].periodNs == 1000.0 / 96);
+    CHECK(py[1].net == "video_clk");
+    CHECK(py[1].periodNs == 1000.0 / 24);
     d = sink.take();
     // negative: a call with a variable is reported, other statements are counted
     REQUIRE(d.size() == 2);
@@ -120,29 +125,138 @@ TEST_CASE("nextpnr files: clocks on the physical nets", "[constraints][nextpnr]"
     bad.constraints = {dir.write("b.py", "ctx.addClock(\"no_such_net\", 50)\n")};
     auto b = run(bad);
     CHECK(count(*b, "CON-UNMATCHED") == 1);
+
+    cfg.constraints = {dir.write("conditional.py",
+        "ctx.addClock(\"dphy_clk\", 96)\nif False:\n    ctx.addClock(\"dphy_clk\", 3)\n")};
+    const auto conditional = run(cfg);
+    const auto* dphy = clockNamed(*conditional, "dphy_clk");
+    REQUIRE(dphy);
+    CHECK(dphy->periodNs == 1000.0 / 96);
+    CHECK(count(*conditional, "CON-DUPLICATE-CLOCK") == 0);
+    CHECK(count(*conditional, "CON-NEXTPNR-PARSE") == 1);
+    const auto suggestion = engine::suggestConstraints(*conditional);
+    CHECK(suggestion.groups == 0);
+    CHECK(suggestion.text.find("review skipped clock constraints") != std::string::npos);
+}
+
+TEST_CASE("nextpnr targets bind literal scalar nets and reject ambiguous physical matches", "[constraints][nextpnr]") {
+    test::TempDir dir;
+    engine::ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.sources = {dir.write("top.v", R"(
+module child(input clk, d, output reg q);
+    always @(posedge clk) q <= d;
+endmodule
+module top(input plain, dotted, special, nearby, punctuated, input [2:3] bus_clk, input d, output [6:0] q);
+    wire \u.clk = dotted;
+    wire \clk? = special;
+    wire clkX = nearby;
+    wire \clk{local = punctuated;
+    child u(plain, d, q[0]);
+    reg qd, qs, qn, qp, qb2, qb3;
+    always @(posedge \u.clk ) qd <= d;
+    always @(posedge \clk? ) qs <= qd;
+    always @(posedge clkX) qn <= qs;
+    always @(posedge \clk{local ) qp <= qn;
+    always @(posedge bus_clk[2]) qb2 <= qp;
+    always @(posedge bus_clk[3]) qb3 <= qb2;
+    assign q[6:1] = {qb3, qb2, qp, qn, qs, qd};
+endmodule
+)")};
+    cfg.sourceLibraries = {""};
+    cfg.constraints = {
+        dir.write("board.pcf", "set_frequency clk? 25\nset_frequency bus_clk[2] 50\n"),
+        dir.write("clocks.py", "ctx.addClock(\"clk{local\", 20)\nctx.addClock(\"u.clk\", 33)\n"
+                              "ctx.addClock(\"bus_clk\", 40)\nctx.addClock(\"cl?X\", 3)\n")
+    };
+    const auto result = run(cfg);
+    REQUIRE(result->clocks);
+    const auto* literal = clockNamed(*result, "clk?");
+    REQUIRE(literal);
+    CHECK(literal->sourceName == "top.special");
+    CHECK(literal->periodNs == 40.0);
+    const auto* indexed = clockNamed(*result, "bus_clk[2]");
+    REQUIRE(indexed);
+    CHECK(indexed->sourceName == "top.bus_clk[2]");
+    CHECK(indexed->periodNs == 20.0);
+    REQUIRE(clockNamed(*result, "bus_clk[3]"));
+    CHECK_FALSE(clockNamed(*result, "bus_clk[3]")->periodNs);
+    REQUIRE(clockNamed(*result, "nearby"));
+    CHECK_FALSE(clockNamed(*result, "nearby")->periodNs);
+    const auto* punctuated = clockNamed(*result, "clk{local");
+    REQUIRE(punctuated);
+    CHECK(punctuated->sourceName == "top.punctuated");
+    CHECK(punctuated->periodNs == 50.0);
+    CHECK(clockNamed(*result, "u.clk") == nullptr);
+    CHECK(clockNamed(*result, "bus_clk") == nullptr);
+    CHECK(count(*result, "CON-NEXTPNR-TARGET") == 2);
+    CHECK(count(*result, "CON-UNMATCHED") == 1);
+    CHECK(count(*result, "CON-PARSE") == 0);
+    CHECK(engine::suggestConstraints(*result).groups == 0);
+}
+
+TEST_CASE("nextpnr scripts import standalone clock statements and preserve physical line numbers", "[constraints][nextpnr]") {
+    using namespace constraints;
+    const std::string script = R"py("""Description of the board.
+ctx.addClock("doc", 5)
+"""
+# ctx.addClock("comment", 5)
+ctx.addClock(
+    "actual", # physical net
+    48,
+)
+if False:
+    ctx.addClock("disabled", 2)
+if False: \
+    ctx.addClock("inline", 2)
+unverified = [
+    ctx.addClock("nested", 2),
+]
+ctx.addClock("\\escaped", 12)
+ctx.addClock("last", 24)
+)py";
+    CollectingDiagnosticSink sink;
+    const auto clocks = nextpnrScriptClocks(script, "clocks.py", sink);
+    REQUIRE(clocks.size() == 3);
+    CHECK(clocks[0].net == "actual");
+    CHECK(clocks[0].line == 5);
+    CHECK(clocks[1].net == "\\escaped");
+    CHECK(clocks[2].net == "last");
+    CHECK(clocks[2].periodNs == 1000.0 / 24);
+    const auto diagnostics = sink.take();
+    REQUIRE(diagnostics.size() == 4);
+    CHECK(diagnostics[0].code == "CON-NEXTPNR-PARSE");
+    CHECK(diagnostics[0].location.line == 10);
+    CHECK(diagnostics[1].code == "CON-NEXTPNR-PARSE");
+    CHECK(diagnostics[1].location.line == 11);
+    CHECK(diagnostics[2].code == "CON-NEXTPNR-PARSE");
+    CHECK(diagnostics[2].location.line == 13);
+    CHECK(diagnostics[3].code == "CON-NEXTPNR-IGNORED");
 }
 
 TEST_CASE("nextpnr files: frequency tokens must be finite positive decimal numbers", "[constraints][nextpnr]") {
     using namespace constraints;
     CollectingDiagnosticSink sink;
-    const auto valid = pcfToSdc("set_frequency clk 2.5e1\nset_frequency fast .5E+3\n", "valid.pcf", sink);
-    CHECK(valid.find("-name {clk} -period 40 ") != std::string::npos);
-    CHECK(valid.find("-name {fast} -period 2 ") != std::string::npos);
+    const auto valid = pcfClocks("set_frequency clk 2.5e1\nset_frequency fast .5E+3\n", "valid.pcf", sink);
+    REQUIRE(valid.size() == 2);
+    CHECK(valid[0].periodNs == 40.0);
+    CHECK(valid[1].periodNs == 2.0);
     CHECK(sink.take().empty());
 
     for (const auto* token : {"nan", "inf", "-inf", "1e9999", "1e-9999", "25MHz", "1,5", "0", "-2", "+25", "1e"}) {
         INFO(token);
-        const auto invalid = pcfToSdc(std::string("set_frequency clk ") + token + "\n", "bad.pcf", sink);
-        CHECK(invalid.find("create_clock") == std::string::npos);
+        const auto invalid = pcfClocks(std::string("set_frequency clk ") + token + "\n", "bad.pcf", sink);
+        CHECK(invalid.empty());
         const auto diagnostics = sink.take();
         REQUIRE(diagnostics.size() == 1);
         CHECK(diagnostics[0].code == "CON-NEXTPNR-PARSE");
         CHECK(diagnostics[0].location.line == 1);
     }
     // The Python reader uses the same parser for numeric literals.
-    const auto py = nextpnrScriptToSdc("ctx.addClock('clk', 2.5e1)\nctx.addClock('bad', 1e9999)\n", "c.py", sink);
-    CHECK(py.find("-name {clk} -period 40 ") != std::string::npos);
-    CHECK(py.find("-name {bad}") == std::string::npos);
+    const auto py = nextpnrScriptClocks("ctx.addClock('clk', 2.5e1)\nctx.addClock('bad', 1e9999)\n", "c.py", sink);
+    REQUIRE(py.size() == 1);
+    CHECK(py[0].net == "clk");
+    CHECK(py[0].periodNs == 40.0);
     const auto diagnostics = sink.take();
     REQUIRE(diagnostics.size() == 1);
     CHECK(diagnostics[0].location.line == 2);
@@ -157,12 +271,13 @@ TEST_CASE("nextpnr files: decimal clocks are independent of the process locale",
         ~RestoreLocale() { std::locale::global(previous); }
     };
     CollectingDiagnosticSink sink;
-    std::string sdc;
+    std::vector<constraints::NextpnrClock> clocks;
     {
         RestoreLocale restore;
         std::locale::global(std::locale(std::locale::classic(), new CommaDecimal));
-        sdc = constraints::pcfToSdc("set_frequency clk 12.8\n", "clock.pcf", sink);
+        clocks = constraints::pcfClocks("set_frequency clk 12.8\n", "clock.pcf", sink);
     }
-    CHECK(sdc.find("-period 78.125 ") != std::string::npos);
+    REQUIRE(clocks.size() == 1);
+    CHECK(clocks[0].periodNs == 78.125);
     CHECK(sink.take().empty());
 }

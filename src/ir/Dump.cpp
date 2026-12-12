@@ -92,6 +92,8 @@ std::string dumpBody(const ModuleBody& b) {
             os << ".s";
         if (c.kind == CellKind::DynSelect || c.kind == CellKind::DynInsert)
             os << "<" << c.elemWidth << "@" << c.rangeLeft << ":" << c.rangeRight << ">";
+        if (c.indexAdjustment != 0)
+            os << " index_adjust=" << c.indexAdjustment;
         os << "(";
         for (std::size_t i = 0; i < c.inputs.size(); ++i) {
             if (i)

@@ -22,13 +22,15 @@ embedded in slang.
 
 `third_party/patches/<dependency>-NNNN-*.patch` are OpenCDC's fixes to a
 dependency, applied by `cmake/ApplyPatches.cmake` right after the sources are
-fetched (and to an offline mirror given with `FETCHCONTENT_SOURCE_DIR_<NAME>`).
-Applying is idempotent; a patch that no longer applies stops the configuration,
-so a version update cannot silently drop a fix.
+fetched or located through `FETCHCONTENT_SOURCE_DIR_<NAME>`. Patch paths are
+relative to the dependency directory, including when an extracted archive sits
+inside another Git checkout. Applying is idempotent. A patch that no longer
+applies stops configuration.
 
 | Patch | Fixes |
 |---|---|
 | `slang-0001-implicit-parameter-type-from-defparam.patch` | An implicitly typed parameter without a default value whose value is set by a `defparam` (`parameter [9:0] P;`, `parameter P;`, `parameter signed P;`) got the error type, so every reference to it evaluated as invalid without a diagnostic (registers that depend on it were lost). It now takes the declared range and signing, or else the type of the value (IEEE 1800-2017 6.20.2). Found in MiSTer-devel/NES_MiSTer. |
+| `slang-0002-preserve-packed-array-types.patch` | Backports the upstream type changes that preserve declared bounds on signed packed element selects, resolve signedness through typedefs, and distinguish signed arrays from arrays of signed elements. [Bounds](https://github.com/MikePopoloski/slang/commit/a8449ecd31a74e3ea0aed09a11136a44f54abb1f) · [Typedef selects](https://github.com/MikePopoloski/slang/commit/dd27c56b63becc9ca52fc94722915c8a763b29c2) · [Array signedness](https://github.com/MikePopoloski/slang/commit/6e096aa65e5b00f1943822f3b8cfd308e6b9457e) · [Type matching](https://github.com/MikePopoloski/slang/commit/4222e8f30cad030ae67d8f9070e9765510ab0192) |
 
 ## Licensing notes
 
@@ -48,7 +50,9 @@ so a version update cannot silently drop a fix.
 
 ## Building offline
 
-Clone each repository at the pinned tag and pass, for example:
+Use a checkout of the pinned revision or extract the corresponding source
+archive. Set each `FETCHCONTENT_SOURCE_DIR_<NAME>` to the directory containing
+that dependency's source. For example:
 
 ```
 cmake --preset windows-msvc -DFETCHCONTENT_SOURCE_DIR_SLANG=D:/mirror/slang ^

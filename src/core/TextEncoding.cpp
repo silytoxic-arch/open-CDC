@@ -3,7 +3,6 @@
 #include <array>
 #include <cstdint>
 #include <fstream>
-#include <sstream>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -182,13 +181,36 @@ DecodedText decodeSourceText(std::string_view bytes) {
     return {fromWindows1252(bytes), "Windows-1252"};
 }
 
-std::optional<DecodedText> readSourceText(const std::filesystem::path& file) {
+void recordSourceFileRead(const std::filesystem::path& file, SourceFileReads* reads) {
+    if (!reads)
+        return;
+    std::error_code error;
+    auto path = std::filesystem::canonical(file, error);
+    reads->insert(error ? file : std::move(path));
+}
+
+std::optional<std::string> readSourceBytes(const std::filesystem::path& file, SourceFileReads* reads) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec))
+        return std::nullopt;
     std::ifstream in(file, std::ios::binary);
     if (!in)
         return std::nullopt;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return decodeSourceText(ss.str());
+    std::string bytes;
+    std::array<char, 8192> chunk;
+    while (in.read(chunk.data(), static_cast<std::streamsize>(chunk.size())))
+        bytes.append(chunk.data(), chunk.size());
+    if (in.bad() || !in.eof())
+        return std::nullopt;
+    bytes.append(chunk.data(), static_cast<std::size_t>(in.gcount()));
+    recordSourceFileRead(file, reads);
+    return bytes;
+}
+
+std::optional<DecodedText> readSourceText(const std::filesystem::path& file, SourceFileReads* reads) {
+    if (auto bytes = readSourceBytes(file, reads))
+        return decodeSourceText(*bytes);
+    return std::nullopt;
 }
 
 } // namespace opencdc

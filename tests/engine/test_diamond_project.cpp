@@ -5,6 +5,7 @@
 #include "engine/AnalysisSession.h"
 #include "engine/DiamondProject.h"
 #include "engine/ProjectConfig.h"
+#include "engine/SdcSuggest.h"
 
 #include "../TestUtil.h"
 
@@ -81,8 +82,8 @@ TEST_CASE("Diamond project: the default implementation, IP modules, preferences"
     const auto& cfg = r.value();
     CHECK(cfg.name == "demo");
     CHECK(cfg.top == "top"); // the implementation's top before its default top
-    CHECK(names(cfg.sources) == std::vector<std::string>{"top.v", "pkg.vhd", "core.vhd", "rom.v"});
-    REQUIRE(cfg.sourceLibraries.size() == 4);
+    CHECK(names(cfg.sources) == std::vector<std::string>{"top.v", "pkg.vhd", "core.vhd", "missing.v", "rom.v"});
+    REQUIRE(cfg.sourceLibraries.size() == 5);
     CHECK(cfg.sourceLibraries[1] == "mylib");
     CHECK(cfg.sourceLibraries[2].empty());
     CHECK(names(cfg.constraints) == std::vector<std::string>{"top.lpf", "syn.sdc"});
@@ -121,11 +122,142 @@ TEST_CASE("Diamond project negative: malformed projects and IP modules", "[engin
     REQUIRE(ip);
     CHECK(hasNote(ip.value(), "PRJ-LDF-IPX", "generated file not found: ip1.v"));
     CHECK(hasNote(ip.value(), "PRJ-LDF-IPX", "ip2.ipx could not be read"));
-    CHECK(ip.value().sources.size() == 1);
+    CHECK(names(ip.value().sources) == std::vector<std::string>{"a.v", "ip1.v"});
     CHECK(ip.value().top.empty());
     auto missing = projectFromLdfFile(dir.path() / "nope.ldf");
     REQUIRE_FALSE(missing);
     CHECK(missing.error().code == "PRJ-OPEN");
+}
+
+TEST_CASE("Diamond project selects one distinct enabled LPF in its implementation", "[engine][diamond][lpf]") {
+    test::TempDir dir;
+    dir.write("top.v", "module top; endmodule\n");
+    dir.write("timing/board.lpf", "");
+    dir.write("alternate.lpf", "");
+    dir.write("synth.sdc", "");
+    const auto ldf = dir.path() / "top.ldf";
+    const std::string board = R"(<Source name="timing/board.lpf" type_short="LPF"/>)";
+    const std::string alternate = R"(<Source name="alternate.lpf" type_short="LPF"/>)";
+    const auto load = [&](const std::string& entries) {
+        return projectFromLdfText(
+            R"(<BaliProject default_implementation="board"><Implementation title="backup">)"
+            R"(<Source name="backup.lpf" type_short="LPF"/></Implementation><Implementation title="board">)"
+            R"(<Source name="top.v" type_short="Verilog"/><Source name="synth.sdc" type_short="SDC"/>)" +
+                entries + "</Implementation></BaliProject>",
+            ldf);
+    };
+    const auto selected = load(board +
+        R"(<Source name="timing\..\timing\board.lpf" type_short="LPF"/>)"
+        R"(<Source name="unused.lpf" type_short="LPF" excluded="TRUE"/>)");
+    REQUIRE(selected);
+    CHECK(names(selected.value().constraints) == std::vector<std::string>{"synth.sdc", "board.lpf"});
+    CHECK(hasNote(selected.value(), "PRJ-LDF-SKIPPED", "1 file(s) are excluded"));
+    CHECK_FALSE(hasNote(selected.value(), "PRJ-LDF-MISSING"));
+
+    for (const auto& entries : {board + alternate, alternate + board}) {
+        const auto ambiguous = load(entries);
+        REQUIRE_FALSE(ambiguous);
+        CHECK(ambiguous.error().code == "PRJ-LDF-LPF");
+        CHECK(ambiguous.error().severity == Severity::Error);
+        CHECK(ambiguous.error().message.find("'board'") != std::string::npos);
+        REQUIRE(ambiguous.error().notes.size() == 2);
+        CHECK(std::ranges::any_of(ambiguous.error().notes, [](const std::string& path) {
+            return path.ends_with("board.lpf");
+        }));
+        CHECK(std::ranges::any_of(ambiguous.error().notes, [](const std::string& path) {
+            return path.ends_with("alternate.lpf");
+        }));
+    }
+    const auto missing = load(R"(<Source name="absent.lpf" type_short="LPF"/>)"
+                              R"(<Source name="alternate.lpf" type_short="LPF" excluded="TRUE"/>)");
+    REQUIRE(missing);
+    CHECK(names(missing.value().constraints) == std::vector<std::string>{"synth.sdc", "absent.lpf"});
+    CHECK(hasNote(missing.value(), "PRJ-LDF-MISSING", "absent.lpf"));
+}
+
+TEST_CASE("Diamond project selects LSE constraints before the implementation preferences", "[engine][diamond][ldc]") {
+    test::TempDir dir;
+    dir.write("top.v", "module top; endmodule\n");
+    dir.write("board.lpf", "");
+    dir.write("timing.LDC", "");
+    dir.write("other.ldc", "");
+    const auto project = [&](std::string_view synthesis, const std::string& additional) {
+        return projectFromLdfText(
+            "<BaliProject><Implementation title=\"board\" synthesis=\"" + std::string(synthesis) + "\">"
+            R"(<Source name="top.v" type_short="Verilog"/><Source name="board.lpf" type_short="LPF"/>)"
+            R"(<Source name="timing.LDC" type_short="LDC"/>)" + additional + "</Implementation></BaliProject>",
+            dir.path() / "board.ldf");
+    };
+    const auto lse = project("lse", R"(<Source name="./timing.LDC" type_short="LDC"/>)"
+                                    R"(<Source name="unused.ldc" type_short="LDC" excluded="TRUE"/>)");
+    REQUIRE(lse);
+    CHECK(names(lse.value().constraints) == std::vector<std::string>{"timing.LDC", "board.lpf"});
+    CHECK_FALSE(hasNote(lse.value(), "PRJ-LDF-MISSING"));
+    CHECK(hasNote(lse.value(), "PRJ-LDF-SKIPPED", "1 file(s) are excluded"));
+
+    const auto ambiguous = project("lse", R"(<Source name="other.ldc" type_short="LDC"/>)");
+    REQUIRE_FALSE(ambiguous);
+    CHECK(ambiguous.error().code == "PRJ-LDF-LDC");
+    REQUIRE(ambiguous.error().notes.size() == 2);
+    CHECK(ambiguous.error().notes[0].ends_with("timing.LDC"));
+    CHECK(ambiguous.error().notes[1].ends_with("other.ldc"));
+
+    const auto synplify = project("synplify", "");
+    REQUIRE(synplify);
+    CHECK(names(synplify.value().constraints) == std::vector<std::string>{"board.lpf"});
+    CHECK(hasNote(synplify.value(), "PRJ-LDF-SKIPPED", "LDC requires Lattice Synthesis Engine"));
+}
+
+TEST_CASE("An identical LPF clock retains timing evidence captured in the LDC", "[engine][diamond][ldc][lpf]") {
+    test::TempDir dir;
+    dir.write("top.v", R"(
+module top(input a, b, d, output reg q);
+    reg launch;
+    always @(posedge a) launch <= d;
+    always @(posedge b) q <= launch;
+endmodule
+)");
+    dir.write("synthesis.LDC", R"(
+create_clock -name a -period 10 -waveform {0 5} [get_ports a]
+create_clock -name b -period 20 [get_ports b]
+set clk_a [get_clocks a]
+set_false_path -from $clk_a -to [get_clocks b]
+)");
+    const auto ldf = dir.write("top.ldf", R"(
+<BaliProject><Implementation title="board" synthesis="lse">
+  <Options top="top"/>
+  <Source name="top.v" type_short="Verilog"/>
+  <Source name="board.lpf" type_short="LPF"/>
+  <Source name="synthesis.LDC" type_short="LDC"/>
+</Implementation></BaliProject>
+)");
+    for (const auto period : {10, 12}) {
+        CAPTURE(period);
+        dir.write("board.lpf", "PERIOD PORT a " + std::to_string(period) + " NS;\n");
+        const auto config = loadProjectFile(ldf);
+        REQUIRE(config);
+        AnalysisSession session;
+        NullProgressSink progress;
+        CancellationToken cancel;
+        const auto result = session.run(config.value(), progress, cancel);
+        REQUIRE(result->clocks);
+        const auto a = result->clocks->find("a");
+        REQUIRE(a);
+        CHECK(result->clocks->clock(*a).periodNs == period);
+        CHECK(result->clocks->clock(*a).definedAt.file.ends_with("board.lpf"));
+        CHECK(std::ranges::any_of(result->diagnostics, [](const Diagnostic& d) {
+            return d.code == "CON-DUPLICATE-CLOCK";
+        }) == (period == 12));
+        const auto b = result->clocks->find("b");
+        REQUIRE(b);
+        REQUIRE(result->cdc);
+        REQUIRE(result->cdc->paths.size() == 1);
+        CHECK(result->clocks->relation(*b, *a) == clock::ClockRelation::Unknown);
+        if (period == 10)
+            CHECK(result->clocks->reason(*a, *b).find("set_false_path -from a -to b") != std::string::npos);
+        CHECK(result->cdc->paths[0].relation ==
+              (period == 10 ? clock::ClockRelation::Asynchronous : clock::ClockRelation::Unknown));
+    }
 }
 
 TEST_CASE("Diamond project: the analysis with the preference file's clocks", "[engine][diamond]") {
@@ -162,4 +294,61 @@ TEST_CASE("Diamond project: the analysis with the preference file's clocks", "[e
     // the blocked pair is checked as a crossing, synchronized by the two flops
     CHECK(r->cdc->stats.synchronized == 1);
     CHECK(r->cdc->stats.unsynchronized == 0);
+}
+
+TEST_CASE("Malformed LPF preferences preserve clocks and cannot change crossing relations", "[engine][diamond][lpf]") {
+    test::TempDir dir;
+    ProjectConfig cfg;
+    cfg.top = "top";
+    cfg.sources = {dir.write("top.v", R"(
+module top(input a, b, c, d, output reg qa, qb);
+    reg a_data, b_data;
+    always @(posedge a) a_data <= d;
+    always @(posedge b) b_data <= d;
+    always @(posedge c) begin
+        qa <= a_data;
+        qb <= b_data;
+    end
+endmodule
+)")};
+    cfg.sourceLibraries = {""};
+    const std::string clocks = "FREQUENCY PORT \"a\" 100 MHz;\n"
+                               "FREQUENCY PORT \"b\" 80 MHz;\n"
+                               "FREQUENCY PORT \"c\" 50 MHz;\n";
+    struct Test {
+        const char* tail;
+        double capturePeriod;
+        clock::ClockRelation relation;
+        bool malformed;
+    };
+    using clock::ClockRelation;
+    for (const auto& [tail, capturePeriod, relation, malformed] : std::vector<Test>{
+             {"FREQUENCY PORT \"a\" 2 MHZ\nFREQUENCY PORT \"c\" 20MHZ;\n", 50, ClockRelation::Unknown, true},
+             {"BLOCK PATH FROM CLKNET \"a\" FROM CLKNET \"b\" TO CLKNET \"c\";\n", 20, ClockRelation::Unknown, true},
+             {"BLOCK PATH FROM CELL \"b_data_reg\" TO CELL \"qb_reg/\";\n", 20, ClockRelation::Asynchronous, false},
+         }) {
+        CAPTURE(tail);
+        cfg.constraints = {dir.write("top.lpf", clocks + tail)};
+        AnalysisSession session;
+        NullProgressSink progress;
+        CancellationToken cancel;
+        const auto result = session.run(cfg, progress, cancel);
+        REQUIRE(result);
+        REQUIRE(result->clocks);
+        const auto a = result->clocks->find("a");
+        const auto c = result->clocks->find("c");
+        REQUIRE(a);
+        REQUIRE(c);
+        CHECK(result->clocks->clock(*a).periodNs == 10.0);
+        CHECK(result->clocks->clock(*c).periodNs == capturePeriod);
+        REQUIRE(result->cdc);
+        REQUIRE(result->cdc->paths.size() == 2);
+        for (const auto& path : result->cdc->paths)
+            CHECK(path.relation == (path.dstName == "top.qb" ? relation : ClockRelation::Unknown));
+        CHECK(std::ranges::any_of(result->diagnostics, [](const Diagnostic& d) {
+            return d.code == "CON-LPF-PARSE";
+        }) == malformed);
+        if (malformed)
+            CHECK(suggestConstraints(*result).groups == 0);
+    }
 }

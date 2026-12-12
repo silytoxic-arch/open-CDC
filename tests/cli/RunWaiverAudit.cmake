@@ -50,3 +50,54 @@ if(NOT n EQUAL 3 OR NOT s1 STREQUAL "unused" OR NOT inv EQUAL 1)
 endif()
 run(2 --fail-on bogus) # negative: unknown state
 message("opencdc waivers: ok")
+
+file(READ "${WORK}/p.ocdc.json" audit_project_text)
+file(WRITE "${WORK}/w-reviewed.json" [==[
+{"format":"opencdc-waivers","version":1,"waivers":[
+  {"id":"W-OK","rule":"CDC-007","source":"cdc_advanced.a_kick","reason":"reviewed level"}
+]}
+]==])
+string(JSON complete SET "${audit_project_text}" waivers [==[["w-reviewed.json"]]==])
+file(WRITE "${WORK}/p-complete.ocdc.json" "${complete}")
+set(project "${WORK}/p-complete.ocdc.json")
+run(0 --fail-on unused,invalid --json "${WORK}/complete-audit.json")
+if(NOT out MATCHES "W-OK \\[active\\] uses=1" OR NOT out MATCHES "Audit   : passed")
+    message(FATAL_ERROR "A complete audit must report uses without requiring a clean CDC verdict")
+endif()
+
+file(SHA256 "${WORK}/w-reviewed.json" waiver_hash)
+run(2 --json "${WORK}/w-reviewed.json")
+file(SHA256 "${WORK}/w-reviewed.json" waiver_after)
+if(NOT out MATCHES "would overwrite project input" OR out MATCHES "Audit   :" OR
+   NOT waiver_hash STREQUAL waiver_after)
+    message(FATAL_ERROR "An audit export must preserve its waiver file and suppress the audit verdict")
+endif()
+
+string(JSON partial SET "${complete}" constraints "[\"${EXAMPLE_DIR}/constraints/cdc_advanced.sdc\",\"missing.sdc\"]")
+file(WRITE "${WORK}/p-partial.ocdc.json" "${partial}")
+set(project "${WORK}/p-partial.ocdc.json")
+file(REMOVE "${WORK}/partial-audit.json")
+run(1 --fail-on unused,invalid --json "${WORK}/partial-audit.json")
+if(NOT out MATCHES "missing.sdc[^\\n]*error\\[CON-OPEN\\]" OR NOT out MATCHES "could not verify waiver uses" OR
+   out MATCHES "Audit   :|uses=|Waivers :" OR EXISTS "${WORK}/partial-audit.json")
+    message(FATAL_ERROR "A partial result must surface the constraint error and suppress the audit verdict and counts")
+endif()
+
+string(JSON partial_invalid SET "${partial}" waivers [==[["w.json"]]==])
+file(WRITE "${WORK}/p-partial-invalid.ocdc.json" "${partial_invalid}")
+set(project "${WORK}/p-partial-invalid.ocdc.json")
+run(1 --fail-on invalid)
+if(NOT out MATCHES "CON-OPEN" OR NOT out MATCHES "WAIVER-INVALID" OR out MATCHES "Audit   :")
+    message(FATAL_ERROR "Analysis errors must take precedence even when a waiver error also matches --fail-on invalid")
+endif()
+
+file(WRITE "${WORK}/broken.v" "module cdc_advanced(\n")
+string(JSON broken SET "${complete}" sources [==[["broken.v"]]==])
+file(WRITE "${WORK}/p-broken.ocdc.json" "${broken}")
+set(project "${WORK}/p-broken.ocdc.json")
+file(REMOVE "${WORK}/broken-audit.json")
+run(1 --json "${WORK}/broken-audit.json")
+if(NOT out MATCHES "error\\[FE-" OR NOT out MATCHES "could not verify waiver uses" OR
+   out MATCHES "Audit   :|Waivers :" OR EXISTS "${WORK}/broken-audit.json")
+    message(FATAL_ERROR "A failed frontend must report the HDL diagnostics and suppress the audit")
+endif()

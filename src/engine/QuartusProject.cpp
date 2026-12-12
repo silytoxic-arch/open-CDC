@@ -324,6 +324,8 @@ public:
     Result<ProjectConfig> run(std::string_view text) {
         cfg_.name = toUtf8(qsf_.stem());
         cfg_.importedFrom = qsf_;
+        cfg_.recordConfigurationInput(qsf_);
+        cfg_.constraintDialect = ConstraintDialect::Quartus;
         setupInterp();
         scripts_.push_back(qsf_);
         interp_.vars["quartus(qip_path)"] = generic(dir_) + "/";
@@ -395,9 +397,9 @@ private:
         return inProject;
     }
 
-    bool exists(const std::filesystem::path& p, const std::string& what) {
+    bool checkFile(const std::filesystem::path& p, const std::string& what) {
         std::error_code ec;
-        if (std::filesystem::exists(p, ec))
+        if (std::filesystem::is_regular_file(p, ec))
             return true;
         if (missing_.insert(p).second)
             note("PRJ-QSF-MISSING", Severity::Warning, what + " not found: " + toUtf8(p.lexically_relative(dir_)),
@@ -411,6 +413,7 @@ private:
         const auto text = readText(file);
         if (!text)
             return;
+        cfg_.recordConfigurationInput(file);
         const auto saved = interp_.vars["quartus(qip_path)"];
         if (qip) {
             ++qips_;
@@ -467,8 +470,7 @@ private:
     void addSource(const std::filesystem::path& p, const std::string& library) {
         if (!seen_.insert(p).second)
             return;
-        if (!exists(p, "design file"))
-            return;
+        checkFile(p, "design file");
         cfg_.sources.push_back(p);
         const auto e = extensionOf(p);
         cfg_.sourceLibraries.push_back(e == ".vhd" || e == ".vhdl" ? library : std::string());
@@ -481,7 +483,7 @@ private:
 
     /// The .qip Quartus generates for a Platform Designer system or IP variation.
     void addGenerated(const std::filesystem::path& spec, const std::string& kind) {
-        if (!exists(spec, kind))
+        if (!checkFile(spec, kind))
             return;
         const auto stem = toUtf8(spec.stem());
         const auto d = spec.parent_path();
@@ -512,7 +514,7 @@ private:
         }
         else if (n == "QIP_FILE") {
             const auto p = resolve(v);
-            if (exists(p, "IP file list"))
+            if (checkFile(p, "IP file list"))
                 runScript(p, true);
         }
         else if (n == "QSYS_FILE")
@@ -521,7 +523,8 @@ private:
             addGenerated(resolve(v), "IP variation");
         else if (n == "SDC_FILE" || n == "SDC_ENTITY_FILE") {
             const auto p = resolve(v);
-            if (seen_.insert(p).second && exists(p, "constraint file")) {
+            if (seen_.insert(p).second) {
+                checkFile(p, "constraint file");
                 cfg_.constraints.push_back(p);
                 cfg_.constraintScopes.emplace_back();
             }
@@ -532,7 +535,7 @@ private:
         }
         else if (n == "VERILOG_INCLUDE_FILE" || n == "SYSTEMVERILOG_INCLUDE_FILE") {
             const auto p = resolve(v);
-            if (exists(p, "include file"))
+            if (checkFile(p, "include file"))
                 addIncludeDir(p.parent_path());
         }
         else if (n == "VERILOG_MACRO") {
@@ -640,7 +643,7 @@ private:
         c["source"] = [this](const std::vector<std::string>& w) {
             if (w.size() >= 2) {
                 const auto p = resolve(w.back());
-                if (exists(p, "script"))
+                if (checkFile(p, "script"))
                     runScript(p, extensionOf(p) == ".qip");
             }
             return std::string();
@@ -839,6 +842,8 @@ Result<ProjectConfig> projectFromQuartusFile(const std::filesystem::path& file, 
     if (!version.empty())
         imp.quartusVersion = "Version " + version;
     auto r = imp.run(*text);
+    if (r && file != qsf)
+        r.value().recordConfigurationInput(file);
     if (r && !otherRevisions.empty()) {
         std::string list;
         for (const auto& o : otherRevisions)

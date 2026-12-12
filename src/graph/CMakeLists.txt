@@ -1,4 +1,6 @@
 add_library(opencdc_graph STATIC
+    ConstantEvaluator.cpp
+    ConstantEvaluator.h
     DesignView.cpp
     DesignView.h)
 

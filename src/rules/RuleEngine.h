@@ -61,12 +61,13 @@ private:
 };
 
 /// Runs all rules over all paths and sets each path's hits and overall
-/// status. Paths between clocks with an unknown relation (policy "report")
-/// are downgraded from Violation to NeedsReview and get a CDC-010 hit.
+/// status. Paths with a clock relation that requires review get a CDC-010 hit.
+/// Their other violations are downgraded to NeedsReview.
 void applyRules(const RuleRegistry& registry, cdc::CdcResult& result, const clock::ClockModel& clocks,
-                const cdc::CdcOptions& options);
+                const cdc::CdcOptions& options, const CancellationToken& cancel = {});
 
 /// Rule hit counts per rule id (all statuses).
-[[nodiscard]] std::vector<std::pair<std::string, std::size_t>> countHits(const cdc::CdcResult& result);
+[[nodiscard]] std::vector<std::pair<std::string, std::size_t>> countHits(const cdc::CdcResult& result,
+                                                                       const CancellationToken& cancel = {});
 
 } // namespace opencdc::rules

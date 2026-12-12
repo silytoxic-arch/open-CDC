@@ -32,6 +32,8 @@ public:
     /// Models of Gowin cells with generic names (gowin.v: CLKDIV, OSER10, ...),
     /// used only when FrontendInput::gowinPrimitives is set.
     [[nodiscard]] bool gowinOnly(const std::string& name) const;
+    /// A typed primitive boundary whose internal behavior is opaque.
+    [[nodiscard]] bool isInterfaceOnly(const std::string& name) const;
     /// Module names (as written) of the modelled primitives.
     [[nodiscard]] const std::vector<std::string>& names() const noexcept { return names_; }
     /// VHDL component packages: (library, file name, text).
@@ -49,6 +51,7 @@ private:
         std::string text;
         std::vector<std::string> deps;
         bool gowin = false; ///< from gowin.v
+        bool interfaceOnly = false;
     };
     std::vector<Model> models_;
     std::vector<std::string> names_;

@@ -19,9 +19,11 @@
 // the JSON (Vivado 2020.2 and later) formats are read.
 
 #include "core/Result.h"
+#include "core/TextEncoding.h"
 
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -45,10 +47,10 @@ struct XciModel {
     bool interfaceOnly = false;
 };
 
-/// Strictly supported Gowin FIFO 3.0 IPC configurations (independent clocks,
-/// equal widths, standard read, no optional status ports). Unsupported options
-/// return an error so the original encrypted HDL remains visibly unresolved.
-[[nodiscard]] Result<XciModel> modelFromGowinFifoText(std::string_view text);
+/// CDC model for an independent-clock, equal-width Gowin FIFO 3.0 with
+/// standard read, optional B-SRAM output register, occupancy counts and a
+/// constant Almost_Empty threshold. Requires the matching plaintext wrapper.
+[[nodiscard]] Result<XciModel> modelFromGowinFifo(std::string_view text, const std::string& stem, const std::string& hdl);
 
 /// CDC interface model for the supported Gowin DVI TX IPC and public wrapper.
 [[nodiscard]] Result<XciModel> modelFromGowinDviTx(std::string_view text, const std::string& stem, const std::string& hdl);
@@ -67,13 +69,22 @@ struct XciComponent {
     std::string where; ///< "file:line" of the declaration
 };
 
+struct XciRepositoryIndex;
+
 /// Where IP that OpenCDC does not model is looked up: IP repositories
 /// (directories searched for the IP's component.xml, as Vivado's
 /// ip_repo_paths). VHDL component declarations of the design give the ports
 /// of an XML .xci that has no component file next to it.
+/// Create a fresh context for each analysis to pick up repository changes.
 struct XciContext {
     std::vector<std::filesystem::path> ipRepositories;
     std::map<std::string, XciComponent> vhdlComponents; ///< lower-case component name -> ports
+    SourceFileReads* ipInputs = nullptr;
+
+    [[nodiscard]] const XciRepositoryIndex& repositoryIndex() const;
+
+private:
+    mutable std::shared_ptr<const XciRepositoryIndex> repositoryIndex_;
 };
 
 /// Component declarations in a VHDL design file whose port widths are

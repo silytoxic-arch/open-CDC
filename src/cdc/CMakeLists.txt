@@ -5,6 +5,7 @@ add_library(opencdc_cdc STATIC
     CdcAnalyzer.h
     CdcModel.cpp
     CdcModel.h
+    ConsumerBitIndex.h
     SeqGraph.cpp
     SeqGraph.h)
 

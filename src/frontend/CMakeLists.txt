@@ -16,6 +16,9 @@ set(_prim_files
     ${_prim_dir}/lpm_components.vhd
     ${_prim_dir}/lattice_components.vhd
     ${_prim_dir}/gowin_components.vhd)
+if(APPLE)
+    list(APPEND _prim_files ${_prim_dir}/xilinx_phy_interfaces.v)
+endif()
 set(_prim_cpp ${CMAKE_CURRENT_BINARY_DIR}/PrimitiveSources.cpp)
 add_custom_command(
     OUTPUT ${_prim_cpp}
@@ -34,6 +37,7 @@ add_library(opencdc_frontend STATIC
     ${_prim_cpp}
     slang_adapter/IrBuilder.cpp
     slang_adapter/IrBuilder.h
+    slang_adapter/MemoryInit.cpp
     slang_adapter/ProcessLowering.cpp
     slang_adapter/SlangFrontend.cpp
     XciModels.cpp

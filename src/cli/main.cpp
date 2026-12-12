@@ -6,10 +6,11 @@
 //                   [--vivado-clocks <report_clocks.txt>]... [--require-clean] [--quiet]
 //   opencdc analyze <project.xpr> ...            (a Vivado project, imported)
 //   opencdc analyze <project.qpf|.qsf> ...       (a Quartus project, imported)
-//   opencdc analyze <project.gprj> ...           (a Gowin project, imported)
+//   opencdc analyze <project.gprj> [--gowin-netlist <file.vo>] ...  (a Gowin project, imported)
 //   opencdc analyze <project.ldf> ...            (a Lattice Diamond project, imported)
 //   opencdc analyze <name.core> [--target <t>] ...  (a FuseSoC core, imported)
 //   opencdc import <project.xpr|.qpf|.qsf|.gprj|.ldf|.core> [-o <project.ocdc.json>] [--force]
+//   opencdc recover-csv <directory>   (macOS)
 //
 // Exit codes: 0 = ran, no errors and no error-severity CDC violations;
 //             1 = ran, errors reported (HDL/constraint errors);
@@ -17,6 +18,8 @@
 //             3 = ran, error-severity CDC rule violations found;
 //             5 = the opt-in strict CDC check found blockers.
 
+#include "cli/ReportFile.h"
+#include "engine/ReportPaths.h"
 #include "core/Diagnostic.h"
 #include "core/PathUtil.h"
 #include "core/Progress.h"
@@ -40,9 +43,9 @@
 #include <CLI/CLI.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <map>
 #include <optional>
@@ -71,6 +74,32 @@ void printTree(const frontend::InstanceInfo& inst, const std::string& indent, st
         printTree(child, indent + "  ", os);
 }
 
+void printClockRelations(const clock::ClockModel& clocks, bool quiet, std::ostream& os) {
+    const auto count = clocks.clocks.size();
+    if (count < 2)
+        return;
+    if (quiet) {
+        const auto pairs = static_cast<std::uint64_t>(count) * (count - 1) / 2;
+        os << "Clock relations: " << pairs << " clock pair(s); see --json for details\n";
+        return;
+    }
+
+    os << "Clock relations:\n";
+    for (std::size_t i = 0; i < count; ++i) {
+        for (std::size_t j = i + 1; j < count; ++j) {
+            const clock::ClockId a{static_cast<std::uint32_t>(i)};
+            const clock::ClockId b{static_cast<std::uint32_t>(j)};
+            const bool symmetric = clocks.relation(a, b) == clocks.relation(b, a) &&
+                                   clocks.reason(a, b) == clocks.reason(b, a);
+            os << "  " << clocks.clocks[i].name << (symmetric ? " <-> " : " -> ") << clocks.clocks[j].name
+               << " : " << clock::toString(clocks.relation(a, b)) << "  (" << clocks.reason(a, b) << ")\n";
+            if (!symmetric)
+                os << "  " << clocks.clocks[j].name << " -> " << clocks.clocks[i].name << " : "
+                   << clock::toString(clocks.relation(b, a)) << "  (" << clocks.reason(b, a) << ")\n";
+        }
+    }
+}
+
 struct Outputs {
     std::string json;
     std::string ir;
@@ -79,22 +108,45 @@ struct Outputs {
     std::string csvDir;
     std::string suggestSdc;
     std::vector<std::string> vivadoClocks; ///< extra Vivado report_clocks outputs to compare with
+    std::vector<std::string> gowinNetlists;
     bool requireClean = false;
     bool blackBoxUnknown = false;          ///< --blackbox-unknown
     std::string coreTarget;                ///< --target (FuseSoC core)
 };
 
-bool writeText(const std::filesystem::path& file, const std::string& text) {
+void addGowinNetlistOption(CLI::App& command, std::vector<std::string>& netlists) {
+    command.add_option("--gowin-netlist", netlists,
+                       "Use a Gowin .vo in place of its enabled sibling .v or .sv (project-relative, repeatable)")
+        ->expected(1)->allow_extra_args(false)->take_all();
+}
+
+Result<engine::ProjectConfig> loadProject(const std::filesystem::path& file, const std::string& target,
+                                          const std::vector<std::string>& netlists) {
+    std::vector<std::filesystem::path> paths;
+    paths.reserve(netlists.size());
+    for (const auto& netlist : netlists)
+        paths.push_back(fromUtf8(netlist));
+    return engine::loadProjectFile(file, target, paths);
+}
+
+bool ensureReportDirectory(const std::filesystem::path& dir) {
+    if (dir.empty())
+        return true;
     std::error_code ec;
-    if (file.has_parent_path())
-        std::filesystem::create_directories(file.parent_path(), ec);
-    std::ofstream out(file, std::ios::binary);
-    if (!out) {
-        std::cerr << "error: cannot write '" << toUtf8(file) << "'\n";
-        return false;
-    }
-    out << text;
-    return static_cast<bool>(out);
+    std::filesystem::create_directories(dir, ec);
+    if (ec)
+        std::cerr << "error: cannot create report directory '" << toUtf8(dir) << "': " << ec.message() << '\n';
+    return !ec;
+}
+
+using cli::writeReport;
+
+bool writeReportText(const std::filesystem::path& file, const std::string& text) {
+    return writeReport(file, [&](std::ostream& out) { out << text; });
+}
+
+std::filesystem::path schematicFile(const std::filesystem::path& dir, std::size_t id) {
+    return dir / ("path-" + std::to_string(id) + ".svg");
 }
 
 int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) {
@@ -105,7 +157,7 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
         std::cerr << "error: --target is for FuseSoC cores (*.core)\n";
         return kExitUsage;
     }
-    auto project = engine::loadProjectFile(fromUtf8(projectPath), outs.coreTarget);
+    auto project = loadProject(fromUtf8(projectPath), outs.coreTarget, outs.gowinNetlists);
     if (!project) {
         std::cerr << format(project.error()) << '\n';
         return kExitUsage;
@@ -120,6 +172,31 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
     CancellationToken cancel;
     engine::AnalysisSession session;
     auto result = session.run(project.value(), progress, cancel);
+
+    std::vector<std::filesystem::path> reportFiles;
+    std::vector<std::filesystem::path> reportDirectories;
+    for (const auto* output : {&jsonOut, &outs.html})
+        if (!output->empty())
+            reportFiles.push_back(fromUtf8(*output));
+    if (!irOut.empty() && result->design)
+        reportFiles.push_back(fromUtf8(irOut));
+    if (!outs.suggestSdc.empty() && result->clocks)
+        reportFiles.push_back(fromUtf8(outs.suggestSdc));
+    if (!outs.csvDir.empty()) {
+        const auto dir = fromUtf8(outs.csvDir);
+        for (const auto& report : engine::kCsvReports)
+            reportFiles.push_back(dir / report.name);
+    }
+    if (!schematicDir.empty() && result->cdc) {
+        const auto dir = fromUtf8(schematicDir);
+        reportDirectories.push_back(dir);
+        for (const auto& path : result->cdc->paths)
+            reportFiles.push_back(schematicFile(dir, path.id));
+    }
+    if (const auto error = engine::reportPathError(*result, {fromUtf8(projectPath)}, reportFiles, reportDirectories)) {
+        std::cerr << "error: " << *error << '\n';
+        return kExitUsage;
+    }
 
     std::ostream& os = std::cout;
     os << "OpenCDC Analyzer " << kVersionString << "\n";
@@ -178,19 +255,27 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
                 os << " gated=" << c.gatedRegisters;
             os << "\n";
         }
-        bool header = false;
-        for (std::size_t i = 0; i < cm.clocks.size(); ++i) {
-            for (std::size_t j = i + 1; j < cm.clocks.size(); ++j) {
-                const clock::ClockId a{static_cast<std::uint32_t>(i)};
-                const clock::ClockId b{static_cast<std::uint32_t>(j)};
-                if (!header) {
-                    os << "Clock relations:\n";
-                    header = true;
-                }
-                os << "  " << cm.clocks[i].name << " <-> " << cm.clocks[j].name << " : "
-                   << clock::toString(cm.relation(a, b)) << "  (" << cm.reason(a, b) << ")\n";
-            }
+        const auto delaySummary = [&](std::string_view title, const auto& limits) {
+            if (limits.empty())
+                return;
+            const auto resolved = std::ranges::count_if(limits, [](const auto& limit) {
+                return limit.value.has_value();
+            });
+            os << title << ": " << resolved << " resolved, "
+               << std::ssize(limits) - resolved << " unresolved";
+            const auto clockInclusive = std::ranges::count_if(limits, &clock::DelayAssessment::clockInclusive);
+            if (clockInclusive)
+                os << " (" << clockInclusive << " clock-inclusive)";
+            os << "\n";
+        };
+        delaySummary("Max-delay limits", cm.maxDelayLimits);
+        delaySummary("Min-delay limits", cm.minDelayLimits);
+        if (!cm.multicyclePaths.empty()) {
+            const auto matched = std::ranges::count_if(cm.multicyclePaths, &clock::MulticycleAssessment::matched);
+            os << "Multicycle paths: " << matched << " with matched selectors, "
+               << std::ssize(cm.multicyclePaths) - matched << " unresolved\n";
         }
+        printClockRelations(cm, quiet, os);
     }
 
     os << "Stages:\n";
@@ -202,8 +287,16 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
 
     if (!result->diagnostics.empty()) {
         os << "Diagnostics:\n";
-        for (const auto& d : result->diagnostics)
-            os << "  " << format(d) << "\n";
+        std::size_t unknownClockPairs = 0;
+        for (const auto& d : result->diagnostics) {
+            if (quiet && d.severity == Severity::Info && d.code == "CLK-RELATION-UNKNOWN")
+                ++unknownClockPairs;
+            else
+                os << "  " << format(d) << "\n";
+        }
+        if (unknownClockPairs != 0)
+            os << "  info[CLK-RELATION-UNKNOWN]: " << unknownClockPairs
+               << " clock pair(s) with unknown relations; see --json for details\n";
     }
     os << "Summary : " << (result->count(Severity::Error) + result->count(Severity::Fatal)) << " error(s), "
        << result->count(Severity::Warning) << " warning(s)\n";
@@ -212,10 +305,16 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
         const auto& st = c.stats;
         os << "CDC     : " << st.paths << " crossing path(s), " << st.synchronized << " synchronized, "
            << st.unsynchronized << " unsynchronized, " << c.structures.size() << " synchronizer structure(s)\n";
+        if (!c.uncheckedModuleConnections.empty()) {
+            const auto coverage = engine::summarizeUnknownModules(c.uncheckedModuleConnections);
+            os << "Black boxes: " << coverage.instances << " instance(s) of " << coverage.instancesByModule.size()
+               << " unknown module type(s), " << coverage.connectedPorts << " port(s) connected to design signals"
+               << " (internal paths and crossings through these instances unchecked)\n";
+        }
         os << "Rules   : " << result->violations(Severity::Error) << " error violation(s), "
            << result->violations(Severity::Warning) << " warning violation(s), "
-           << result->pathsWithStatus(cdc::AnalysisStatus::PotentialRisk) << " path(s) at potential risk, "
-           << result->pathsWithStatus(cdc::AnalysisStatus::NeedsReview) << " path(s) need review";
+           << result->pathsWithReviewStatus(cdc::AnalysisStatus::PotentialRisk) << " path(s) at potential risk, "
+           << result->pathsWithReviewStatus(cdc::AnalysisStatus::NeedsReview) << " path(s) need review";
         if (!c.waivers.empty())
             os << ", " << result->waivedHits() << " hit(s) waived";
         os << "\n";
@@ -227,8 +326,8 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
         if (excepted > 0)
             os << "          " << excepted << " unsynchronized path(s) covered by a timing exception of the "
                << "constraints (set_false_path / set_max_delay: declared quasi-static by the designer)\n";
-        // where the crossings are: one line per clock pair (the busiest first)
-        const auto pairs = engine::summarizeClockPairs(*result);
+        // where the crossings are: separate path relations for each clock pair
+        const auto pairs = engine::summarizeClockPairsForReview(*result);
         for (std::size_t k = 0; k < pairs.size() && k < 12; ++k) {
             const auto& cp = pairs[k];
             os << "  " << cp.srcClock << " -> " << cp.dstClock << " (" << cp.relation << "): " << cp.paths
@@ -242,15 +341,15 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
             os << "\n";
         }
         if (pairs.size() > 12)
-            os << "  ... " << pairs.size() - 12 << " more clock pair(s)\n";
+            os << "  ... " << pairs.size() - 12 << " more clock-pair group(s)\n";
         if (std::ranges::any_of(pairs, [](const engine::ClockPairSummary& cp) {
                 return cp.relation == "unknown" && cp.needsReview > 0;
             }))
-            os << "  (paths need review because clock relations are unknown: --suggest-sdc proposes the missing "
+            os << "  (paths need review because clock relations are unknown: see --suggest-sdc for proposed "
                   "constraints)\n";
         if (!quiet) {
             for (const auto& p : c.paths) {
-                os << "  #" << p.id << " [" << cdc::toString(p.status) << "] " << p.srcName << " (" << p.srcClockName
+                os << "  #" << p.id << " [" << cdc::toString(p.reviewStatus()) << "] " << p.srcName << " (" << p.srcClockName
                    << ") -> " << p.dstName << " (" << p.dstClockName << ")";
                 if (p.pin != cdc::Pin::Data)
                     os << " via " << cdc::toString(p.pin);
@@ -261,6 +360,11 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
                 if (!p.hits.empty() && !p.fingerprint.empty())
                     os << " fingerprint=" << p.fingerprint; // for waivers (opencdc waive --fingerprint)
                 os << "\n";
+                const auto reasons = engine::pathReviewReasons(c, p);
+                for (const auto& reason : reasons)
+                    os << "      Review: " << reason << "\n";
+                if (!reasons.empty())
+                    os << "      Rule checks: " << engine::ruleCheckSummary(p) << "\n";
                 for (const auto& h : p.hits) {
                     os << "      " << h.ruleId << " " << toString(h.severity) << " (" << cdc::toString(h.status)
                        << "): " << h.message;
@@ -296,18 +400,11 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
     }
 
     if (!jsonOut.empty()) {
-        std::ofstream out(fromUtf8(jsonOut), std::ios::binary);
-        if (!out) {
-            std::cerr << "error: cannot write JSON output '" << jsonOut << "'\n";
+        if (!writeReport(fromUtf8(jsonOut), [&](std::ostream& out) {
+                engine::writeJson(*result, out, 2, acceptance ? &*acceptance : nullptr);
+                out << '\n';
+            }))
             return kExitUsage;
-        }
-        engine::writeJson(*result, out, 2, acceptance ? &*acceptance : nullptr);
-        out << '\n';
-        out.close();
-        if (!out) {
-            std::cerr << "error: cannot finish writing JSON output '" << jsonOut << "'\n";
-            return kExitUsage;
-        }
         os << "JSON    : " << jsonOut << "\n";
     }
 
@@ -316,12 +413,8 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
             std::cerr << "error: no Design IR available (see diagnostics)\n";
             return kExitAnalysisErrors;
         }
-        std::ofstream out(fromUtf8(irOut), std::ios::binary);
-        if (!out) {
-            std::cerr << "error: cannot write IR dump '" << irOut << "'\n";
+        if (!writeReport(fromUtf8(irOut), [&](std::ostream& out) { out << ir::dumpDesign(*result->design); }))
             return kExitUsage;
-        }
-        out << ir::dumpDesign(*result->design);
         os << "IR dump : " << irOut << "\n";
     }
 
@@ -331,38 +424,47 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
             return kExitAnalysisErrors;
         }
         const auto dir = fromUtf8(schematicDir);
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
+        if (!ensureReportDirectory(dir))
+            return kExitUsage;
         const schematic::SchematicFactory factory(*result->cdc);
+        const schematic::SvgRenderer renderer(*result->cdc);
         for (const auto& p : result->cdc->paths) {
             auto s = factory.build(p.id);
             schematic::layout(s);
-            const auto file = dir / ("path-" + std::to_string(p.id) + ".svg");
-            std::ofstream out(file, std::ios::binary);
-            if (!out) {
-                std::cerr << "error: cannot write schematic '" << toUtf8(file) << "'\n";
+            const auto file = schematicFile(dir, p.id);
+            if (!writeReport(file, [&](std::ostream& out) { out << renderer.render(s); }))
                 return kExitUsage;
-            }
-            out << schematic::toSvg(s, *result->cdc);
         }
         os << "Schematics: " << result->cdc->paths.size() << " SVG file(s) in " << schematicDir << "\n";
     }
 
     if (!outs.html.empty()) {
-        if (!writeText(fromUtf8(outs.html), engine::toHtmlReport(*result)))
+        const auto file = fromUtf8(outs.html);
+        if (!ensureReportDirectory(file.parent_path()) ||
+            !writeReport(file, [&](std::ostream& out) {
+                engine::writeHtmlReport(*result, out, {}, acceptance ? &*acceptance : nullptr);
+            }))
             return kExitUsage;
         os << "HTML    : " << outs.html << "\n";
     }
     if (!outs.csvDir.empty()) {
         const auto dir = fromUtf8(outs.csvDir);
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        if (!writeText(dir / "paths.csv", engine::pathsCsv(*result)) ||
-            !writeText(dir / "violations.csv", engine::violationsCsv(*result)) ||
-            !writeText(dir / "waivers.csv", engine::waiversCsv(*result)) ||
-            !writeText(dir / "outputs.csv", engine::outputsCsv(*result)))
+        if (!ensureReportDirectory(dir))
             return kExitUsage;
-        os << "CSV     : " << outs.csvDir << " (paths.csv, violations.csv, waivers.csv, outputs.csv)\n";
+#if defined(__APPLE__)
+        if (const auto error = engine::writeCsvReports(*result, dir)) {
+            std::cerr << "error: " << *error << '\n';
+            return kExitUsage;
+        }
+#else
+        for (const auto& report : engine::kCsvReports)
+            if (!writeReportText(dir / report.name, report.render(*result)))
+                return kExitUsage;
+#endif
+        os << "CSV     : " << outs.csvDir << " (";
+        for (std::size_t i = 0; i < engine::kCsvReports.size(); ++i)
+            os << (i == 0 ? "" : ", ") << engine::kCsvReports[i].name;
+        os << ")\n";
     }
 
     if (!outs.suggestSdc.empty()) {
@@ -371,11 +473,12 @@ int runAnalyze(const std::string& projectPath, const Outputs& outs, bool quiet) 
         }
         else {
             const auto sug = engine::suggestConstraints(*result);
-            if (!writeText(fromUtf8(outs.suggestSdc), sug.text))
+            const auto file = fromUtf8(outs.suggestSdc);
+            if (!ensureReportDirectory(file.parent_path()) || !writeReportText(file, sug.text))
                 return kExitUsage;
             os << "Suggested SDC: " << outs.suggestSdc << " (" << sug.clocks << " clock(s), " << sug.groups
-               << " clock group(s), " << sug.todos << " TODO period(s); resolves " << sug.unknownPairs.size()
-               << " unknown clock relation(s))\n";
+               << " clock group(s), " << sug.todos << " TODO period(s); covers " << sug.coveredPairs << " of "
+               << sug.unknownPairCount << " clock pair(s) with unresolved timing relations)\n";
         }
     }
 
@@ -409,39 +512,42 @@ int runWaive(WaiveArgs args) {
         return kExitUsage;
     }
     if (!args.remove.empty()) {
-        for (const auto& f : cfg.waivers) {
-            std::vector<cdc::WaiverRecord> records;
-            CollectingDiagnosticSink ignored;
-            engine::readWaiverFile(f, records, ignored);
-            if (std::ranges::none_of(records, [&](const cdc::WaiverRecord& r) { return r.id == args.remove; }))
-                continue;
-            if (const auto err = engine::removeWaiver(f, args.remove); !err.empty()) {
-                std::cerr << "error: " << err << '\n';
-                return kExitUsage;
-            }
-            std::cout << "waiver '" << args.remove << "' removed from " << toUtf8(f) << '\n';
-            return kExitOk;
+        auto definitions = engine::projectWaiverDefinitions(cfg.waivers);
+        std::erase_if(definitions, [&](const auto& definition) { return definition.id != args.remove; });
+        if (definitions.empty()) {
+            std::cerr << "error: no waiver '" << args.remove << "' in the project's waiver files\n";
+            return kExitUsage;
         }
-        std::cerr << "error: no waiver '" << args.remove << "' in the project's waiver files\n";
-        return kExitUsage;
+        if (definitions.size() > 1) {
+            std::cerr << "error: multiple waivers with id '" << args.remove << "' in the project's waiver files\n";
+            for (const auto& definition : definitions)
+                std::cerr << "  " << toString(definition.loc) << '\n';
+            return kExitUsage;
+        }
+        const auto& file = definitions.front().loc.file;
+        if (const auto err = engine::removeWaiver(fromUtf8(file), args.remove); !err.empty()) {
+            std::cerr << "error: " << err << '\n';
+            return kExitUsage;
+        }
+        std::cout << "waiver '" << args.remove << "' removed from " << file << '\n';
+        return kExitOk;
     }
     if (args.w.reason.empty()) {
         std::cerr << "error: --reason is required\n";
         return kExitUsage;
     }
-    const auto added = engine::addProjectWaiver(cfg, args.w, args.file.empty() ? std::filesystem::path() : fromUtf8(args.file));
+    const auto added = engine::addAndSaveProjectWaiver(cfg, args.w, fromUtf8(args.file));
     if (!added.error.empty()) {
         std::cerr << "error: " << added.error << '\n';
         return kExitUsage;
     }
-    std::cout << "waiver '" << added.id << "' added to " << toUtf8(added.file) << '\n';
-    if (added.projectChanged) {
-        if (auto err = engine::saveProjectFile(cfg, cfg.projectFile)) {
-            std::cerr << format(*err) << '\n';
-            return kExitAnalysisErrors;
-        }
-        std::cout << "waiver file added to project " << toUtf8(cfg.projectFile) << '\n';
+    if (added.projectError) {
+        std::cerr << format(*added.projectError) << '\n';
+        return kExitAnalysisErrors;
     }
+    std::cout << "waiver '" << added.id << "' added to " << toUtf8(added.file) << '\n';
+    if (added.projectChanged)
+        std::cout << "waiver file added to project " << toUtf8(cfg.projectFile) << '\n';
     return kExitOk;
 }
 
@@ -449,6 +555,7 @@ struct ImportArgs {
     std::string project;
     std::string output;
     std::string coreTarget;
+    std::vector<std::string> gowinNetlists;
     bool force = false;
 };
 
@@ -463,7 +570,7 @@ int runImport(const ImportArgs& args) {
         std::cerr << "error: --target is for FuseSoC cores (*.core)\n";
         return kExitUsage;
     }
-    auto project = engine::loadProjectFile(in, args.coreTarget);
+    auto project = loadProject(in, args.coreTarget, args.gowinNetlists);
     if (!project) {
         std::cerr << format(project.error()) << '\n';
         return kExitUsage;
@@ -477,7 +584,7 @@ int runImport(const ImportArgs& args) {
     std::filesystem::path out = args.output.empty() ? cfg.importedFrom.parent_path() / (cfg.name + ".ocdc.json")
                                                     : std::filesystem::absolute(fromUtf8(args.output));
     std::error_code ec;
-    if (std::filesystem::exists(out, ec) && !args.force) {
+    if (!args.force && std::filesystem::exists(std::filesystem::symlink_status(out, ec))) {
         std::cerr << "error: " << toUtf8(out) << " exists (--force replaces it)\n";
         return kExitUsage;
     }
@@ -485,7 +592,8 @@ int runImport(const ImportArgs& args) {
         std::cerr << "error: the output must be an OpenCDC project (.ocdc.json), not " << toUtf8(out) << '\n';
         return kExitUsage;
     }
-    if (auto err = engine::saveProjectFile(cfg, out)) {
+    const auto mode = args.force ? engine::ProjectSaveMode::Replace : engine::ProjectSaveMode::Create;
+    if (auto err = engine::saveProjectFile(cfg, out, mode)) {
         std::cerr << format(*err) << '\n';
         return kExitAnalysisErrors;
     }
@@ -518,16 +626,27 @@ int runWaiverAudit(const AuditArgs& args) {
     auto result = engine::AnalysisSession().run(project.value(), progress, cancel);
     std::cout << "OpenCDC Analyzer " << kVersionString << " - waiver audit\nProject : " << project.value().name
               << "\n";
-    // waiver file problems (unreadable files, invalid entries) and expiry warnings
     std::size_t invalid = 0;
-    for (const auto& d : result->diagnostics)
+    bool analysisFailed = !result->cdc;
+    for (const auto& d : result->diagnostics) {
         if (d.code.starts_with("WAIVER-")) {
             std::cout << "  " << format(d) << '\n';
             invalid += d.severity == Severity::Error ? 1U : 0U; // WAIVER-OPEN/-SCHEMA/-INVALID errors
         }
-    if (!result->cdc) {
-        std::cerr << "error: the CDC analysis did not run (see 'opencdc analyze'): waiver uses are unknown\n";
+        else if (d.severity == Severity::Error) {
+            std::cerr << "  " << format(d) << '\n';
+            analysisFailed = true;
+        }
+    }
+    if (analysisFailed) {
+        std::cerr << "error: CDC analysis could not verify waiver uses\n";
         return kExitAnalysisErrors;
+    }
+    if (!args.json.empty()) {
+        if (const auto error = engine::reportPathError(*result, {fromUtf8(args.project)}, {fromUtf8(args.json)})) {
+            std::cerr << "error: " << *error << '\n';
+            return kExitUsage;
+        }
     }
     const auto& ws = result->cdc->waivers;
     std::map<std::string, std::size_t> counts;
@@ -576,11 +695,8 @@ int runWaiverAudit(const AuditArgs& args) {
                                     {"file", w.loc.file},
                                     {"line", w.loc.line}});
         j["invalid"] = invalid;
-        std::ofstream out(fromUtf8(args.json), std::ios::binary);
-        if (!(out << j.dump(2) << '\n')) {
-            std::cerr << "error: cannot write " << args.json << '\n';
+        if (!writeReport(fromUtf8(args.json), [&](std::ostream& out) { out << j.dump(2) << '\n'; }))
             return kExitUsage;
-        }
         std::cout << "JSON    : " << args.json << '\n';
     }
     std::vector<std::string> failed;
@@ -597,6 +713,28 @@ int runWaiverAudit(const AuditArgs& args) {
     std::cout << "Audit   : passed\n";
     return kExitOk;
 }
+
+#if defined(__APPLE__)
+int runRecoverCsv(const std::string& directory) {
+    const auto recovery = engine::recoverCsvReports(fromUtf8(directory));
+    if (!recovery) {
+        std::cerr << format(recovery.error()) << '\n';
+        return kExitUsage;
+    }
+    switch (recovery.value()) {
+        case ReportRecovery::NoPendingExport:
+            std::cout << "No interrupted CSV export in '" << directory << "'.\n";
+            break;
+        case ReportRecovery::RestoredPrevious:
+            std::cout << "Restored the previous CSV reports in '" << directory << "'.\n";
+            break;
+        case ReportRecovery::KeptPublished:
+            std::cout << "Kept the published CSV reports and removed temporary files in '" << directory << "'.\n";
+            break;
+    }
+    return kExitOk;
+}
+#endif
 
 } // namespace
 
@@ -615,11 +753,12 @@ int main(int argc, char** argv) {
     analyze->add_option("project", projectPath, "Project file")->required();
     analyze->add_option("--target", outs.coreTarget,
                         "Target of a FuseSoC core (default: synth if the core has it, else default)");
+    addGowinNetlistOption(*analyze, outs.gowinNetlists);
     analyze->add_option("--json", outs.json, "Write the result as JSON to this file");
     analyze->add_option("--dump-ir", outs.ir, "Write a text dump of the extracted Design IR to this file");
     analyze->add_option("--html", outs.html, "Write a self-contained HTML report (with schematics) to this file");
     analyze->add_option("--csv", outs.csvDir,
-                        "Write paths.csv, violations.csv, waivers.csv and outputs.csv into this directory");
+                        "Write the CSV report set into this directory");
     analyze->add_option("--suggest-sdc", outs.suggestSdc,
                         "Write suggested constraints (missing clocks, clock groups for unknown relations) to this file");
     analyze->add_flag("--blackbox-unknown", outs.blackBoxUnknown,
@@ -631,7 +770,7 @@ int main(int argc, char** argv) {
                         "Write the CDC schematic of every path as path-<id>.svg into this directory");
     analyze->add_flag("--require-clean", outs.requireClean,
                       "Fail the strict CDC check on findings, analysis warnings, or known coverage gaps");
-    analyze->add_flag("-q,--quiet", quiet, "Print only the summary");
+    analyze->add_flag("-q,--quiet", quiet, "Summarize hierarchy, clock relations and CDC paths; keep diagnostics");
 
     AuditArgs audit;
     auto* auditCmd = app.add_subcommand(
@@ -671,9 +810,16 @@ int main(int argc, char** argv) {
         ->required();
     importCmd->add_option("--target", importArgs.coreTarget,
                           "Target of a FuseSoC core (default: synth if the core has it, else default)");
+    addGowinNetlistOption(*importCmd, importArgs.gowinNetlists);
     importCmd->add_option("-o,--output", importArgs.output,
                           "OpenCDC project to write (default: <name>.ocdc.json next to the vendor project)");
     importCmd->add_flag("--force", importArgs.force, "Replace the output file when it exists");
+
+#if defined(__APPLE__)
+    std::string csvRecoveryDirectory;
+    auto* recoverCsv = app.add_subcommand("recover-csv", "Recover an interrupted CSV export in an existing directory");
+    recoverCsv->add_option("directory", csvRecoveryDirectory, "CSV output directory")->required();
+#endif
 
     try {
         app.parse(argc, argv);
@@ -691,5 +837,9 @@ int main(int argc, char** argv) {
         return runWaiverAudit(audit);
     if (importCmd->parsed())
         return runImport(importArgs);
+#if defined(__APPLE__)
+    if (recoverCsv->parsed())
+        return runRecoverCsv(csvRecoveryDirectory);
+#endif
     return kExitUsage;
 }

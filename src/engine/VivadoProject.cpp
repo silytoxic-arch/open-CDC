@@ -110,6 +110,7 @@ public:
         ProjectConfig cfg;
         cfg.name = name_;
         cfg.importedFrom = xpr_;
+        cfg.recordConfigurationInput(xpr_);
 
         // sources, then the IP of their own file sets
         const auto srcFiles = filesOf(src);
@@ -231,9 +232,9 @@ private:
         return out;
     }
 
-    bool exists(const XprFile& f) {
+    bool checkFile(const XprFile& f) {
         std::error_code ec;
-        if (std::filesystem::exists(f.path, ec))
+        if (std::filesystem::is_regular_file(f.path, ec))
             return true;
         note("PRJ-XPR-MISSING", Severity::Warning, "file of the project not found: " + f.pathText,
              {"resolved to " + toUtf8(f.path)});
@@ -289,7 +290,7 @@ private:
             const bool globalInclude = f.one("IsGlobalInclude") == "1";
             if (headers.contains(ext) || globalInclude) {
                 sv_ = sv_ || ext == ".svh";
-                if (exists(f))
+                if (checkFile(f))
                     addIncludeDir(cfg, f.path.parent_path());
                 seen.insert(f.path);
                 return;
@@ -304,8 +305,7 @@ private:
                 return;
             }
             seen.insert(f.path);
-            if (!exists(f))
-                return;
+            checkFile(f);
             cfg.sources.push_back(f.path);
             std::string lib;
             if (ext == ".vhd" || ext == ".vhdl") {
@@ -342,8 +342,7 @@ private:
                      {"OpenCDC scopes constraints to modules (SCOPED_TO_REF)"});
                 continue;
             }
-            if (!exists(f))
-                continue;
+            checkFile(f);
             cfg.constraints.push_back(f.path);
             cfg.constraintScopes.push_back(ref);
         }

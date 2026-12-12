@@ -37,24 +37,12 @@ std::optional<double> number(std::string_view s) {
     return v;
 }
 
-std::string text(double v) {
-    std::ostringstream o;
-    o.imbue(std::locale::classic());
-    o.precision(12);
-    o << v;
-    return o.str();
-}
-
-/// create_clock for a net of Yosys' naming ("u_pll.clk_out": '.' between levels), on the
-/// line of its constraint. The clock takes the net's name, as nextpnr reports it.
-std::string createClock(const std::string& net, double mhz) {
-    std::string path = net;
-    if (!path.empty() && path.front() == '\\')
-        path.erase(0, 1); // a Yosys escaped name
-    std::ranges::replace(path, '.', '/');
-    const std::string period = text(1000.0 / mhz);
-    // (a top-level port is a net of the top too; a net that only passes a port on is the port)
-    return "create_clock -opencdc_physical_net -name {" + net + "} -period " + period + " [get_nets {" + path + "}]";
+std::optional<double> periodNs(std::string_view frequency) {
+    const auto mhz = number(frequency);
+    if (!mhz || *mhz <= 0)
+        return std::nullopt;
+    const double period = 1000.0 / *mhz;
+    return std::isfinite(period) && period > 0 ? std::optional(period) : std::nullopt;
 }
 
 std::vector<std::string> lines(std::string_view t) {
@@ -72,6 +60,81 @@ std::vector<std::string> lines(std::string_view t) {
     return out;
 }
 
+/// One logical Python statement. Strip comments and mask string literals in
+/// the code used to detect calls, without evaluating the script.
+struct PythonStatement {
+    std::uint32_t line = 0;
+    bool indented = false;
+    bool malformed = false;
+    std::string source;
+    std::string code;
+
+    bool append(std::string_view text) {
+        std::size_t end = text.size();
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            const char c = text[i];
+            if (quote) {
+                if (escaped) {
+                    escaped = false;
+                }
+                else if (c == '\\') {
+                    escaped = true;
+                }
+                else if (c == quote && (!triple || isTriple(text, i, quote))) {
+                    if (triple)
+                        i += 2;
+                    quote = 0;
+                }
+                continue;
+            }
+            if (c == '#') {
+                end = i;
+                break;
+            }
+            if (c == '"' || c == '\'') {
+                code += ' ';
+                quote = c;
+                triple = isTriple(text, i, c);
+                if (triple)
+                    i += 2;
+                continue;
+            }
+            if (c == '(' || c == '[' || c == '{')
+                closings.push_back(c == '(' ? ')' : c == '[' ? ']' : '}');
+            else if (c == ')' || c == ']' || c == '}') {
+                if (closings.empty() || closings.back() != c)
+                    malformed = true;
+                else
+                    closings.pop_back();
+            }
+            code += c;
+        }
+
+        const bool joinsNextLine = !quote && end == text.size() && text.ends_with('\\');
+        if (joinsNextLine) {
+            --end;
+            code.pop_back();
+        }
+        source.append(text.substr(0, end));
+        source += '\n';
+        code += '\n';
+        if (quote && !triple && !escaped)
+            malformed = true;
+        escaped = false;
+        return malformed || (!quote && closings.empty() && !joinsNextLine);
+    }
+
+private:
+    static bool isTriple(std::string_view text, std::size_t i, char c) {
+        return i + 2 < text.size() && text[i + 1] == c && text[i + 2] == c;
+    }
+
+    std::vector<char> closings;
+    char quote = 0;
+    bool triple = false;
+    bool escaped = false;
+};
+
 } // namespace
 
 bool isPcfFile(std::string_view fileName) {
@@ -82,62 +145,84 @@ bool isNextpnrScript(std::string_view fileName) {
     return endsWith(fileName, ".py");
 }
 
-std::string pcfToSdc(std::string_view input, const std::string& fileName, DiagnosticSink& sink) {
-    std::string out;
+std::vector<NextpnrClock> pcfClocks(std::string_view input, const std::string& fileName, DiagnosticSink& sink) {
+    std::vector<NextpnrClock> clocks;
     std::uint32_t n = 0;
     for (const auto& l : lines(input)) {
         ++n;
-        std::string cmd;
         std::istringstream ws(l.substr(0, l.find('#')));
         std::vector<std::string> words;
         for (std::string w; ws >> w;)
             words.push_back(w);
         if (!words.empty() && words[0] == "set_frequency") {
-            const auto mhz = words.size() == 3 ? number(words[2]) : std::nullopt;
-            if (!mhz || *mhz <= 0)
+            const auto period = words.size() == 3 ? periodNs(words[2]) : std::nullopt;
+            if (!period)
                 sink.report({"CON-NEXTPNR-PARSE", Severity::Warning,
                              "set_frequency: expected set_frequency <net> <MHz>", {fileName, n, 0}, {}});
             else
-                cmd = createClock(words[1], *mhz);
+                clocks.push_back({std::move(words[1]), *period, n});
         }
-        out += cmd + "\n";
     }
-    return out;
+    return clocks;
 }
 
-std::string nextpnrScriptToSdc(std::string_view input, const std::string& fileName, DiagnosticSink& sink) {
-    static const std::regex call(R"(^\s*ctx\.addClock\(\s*(["'])([^"']+)\1\s*,\s*([0-9.eE+-]+)\s*\)\s*(#.*)?$)");
-    std::string out;
-    std::uint32_t n = 0;
+std::vector<NextpnrClock> nextpnrScriptClocks(std::string_view input, const std::string& fileName, DiagnosticSink& sink) {
+    static const std::regex call(
+        R"clock(^ctx\s*\.\s*addClock\s*\(\s*(?:"((?:[^"\\\r\n]|\\[\\"'])+)"|'((?:[^'\\\r\n]|\\[\\"'])+)')\s*,\s*([0-9.eE+-]+)\s*,?\s*\)\s*;?\s*$)clock");
+    static const std::regex clockIdentifier(R"(\baddClock\b)");
+    const auto source = lines(input);
+    std::vector<NextpnrClock> clocks;
+    PythonStatement statement;
     std::uint32_t other = 0;
-    for (const auto& l : lines(input)) {
-        ++n;
-        std::string cmd;
+    const auto emit = [&](bool complete) {
         std::smatch m;
-        std::string_view trimmed = l;
-        while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front())) != 0)
-            trimmed.remove_prefix(1);
-        if (std::regex_match(l, m, call)) {
-            const auto mhz = number(m[3].str());
-            if (!mhz || *mhz <= 0)
-                sink.report({"CON-NEXTPNR-PARSE", Severity::Warning, "ctx.addClock: the frequency is not a number of MHz",
-                             {fileName, n, 0}, {}});
-            else
-                cmd = createClock(m[2].str(), *mhz);
-        }
-        else if (trimmed.find("addClock") != std::string_view::npos)
-            sink.report({"CON-NEXTPNR-PARSE", Severity::Warning,
-                         "ctx.addClock: expected ctx.addClock(\"<net>\", <MHz>) with a literal net and frequency",
-                         {fileName, n, 0}, {}});
-        else if (!trimmed.empty() && trimmed.front() != '#')
+        if (!std::regex_search(statement.code, clockIdentifier)) {
             ++other;
-        out += cmd + "\n";
+        }
+        else if (complete && !statement.malformed && !statement.indented &&
+                 std::regex_match(statement.source, m, call)) {
+            const auto period = periodNs(m[3].str());
+            if (!period)
+                sink.report({"CON-NEXTPNR-PARSE", Severity::Warning, "ctx.addClock: the frequency cannot define a finite positive period",
+                             {fileName, statement.line, 0}, {}});
+            else {
+                auto net = m[1].matched ? m[1].str() : m[2].str();
+                // The literal matcher accepts escaped quotes and backslashes.
+                for (auto escape = net.find('\\'); escape != std::string::npos; escape = net.find('\\', escape + 1))
+                    net.erase(escape, 1);
+                clocks.push_back({std::move(net), *period, statement.line});
+            }
+        }
+        else if (statement.indented)
+            sink.report({"CON-NEXTPNR-PARSE", Severity::Warning,
+                         "ctx.addClock is inside a Python block; its execution is unverified",
+                         {fileName, statement.line, 0}, {}});
+        else
+            sink.report({"CON-NEXTPNR-PARSE", Severity::Warning,
+                         "expected a standalone top-level ctx.addClock call with a literal net and frequency",
+                         {fileName, statement.line, 0}, {}});
+    };
+    for (std::uint32_t i = 0; i < source.size(); ++i) {
+        const auto& line = source[i];
+        if (!statement.line) {
+            const auto start = line.find_first_not_of(" \t\f");
+            if (start == std::string::npos || line[start] == '#')
+                continue;
+            statement.line = i + 1;
+            statement.indented = start != 0;
+        }
+        if (statement.append(line)) {
+            emit(true);
+            statement = {};
+        }
     }
+    if (statement.line)
+        emit(false);
     if (other > 0)
         sink.report({"CON-NEXTPNR-IGNORED", Severity::Info,
                      std::to_string(other) + " statement(s) of the nextpnr script other than ctx.addClock are not read",
                      {fileName, 0, 0}, {}});
-    return out;
+    return clocks;
 }
 
 } // namespace opencdc::constraints

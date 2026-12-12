@@ -7,6 +7,7 @@
 #
 # 需要：Xcode 命令行工具（xcode-select --install）和 Homebrew（https://brew.sh）。
 # 缺少的 cmake、ninja、qt、bash 由 Homebrew 安装。
+# 设置 OPENCDC_QT_PREFIX 可使用单独安装的 Qt SDK。
 # 日志写到 <源码目录>/build-logs/：完整日志 macos-<时间>.log，摘要 macos-summary.txt。
 
 SRC=$(cd "$(dirname "$0")/../.." && pwd)
@@ -58,14 +59,18 @@ if [ -z "$BREW" ]; then
     fail "没有 Homebrew。请按 https://brew.sh 的说明安装，然后重新运行本脚本"
 fi
 eval "$("$BREW" shellenv)"
-for pkg in cmake ninja qt bash; do
+packages=(cmake ninja bash)
+[ -n "${OPENCDC_QT_PREFIX:-}" ] || packages+=(qt)
+for pkg in "${packages[@]}"; do
     if ! brew list --versions "$pkg" >/dev/null 2>&1; then
         echo "安装 $pkg ..."
         brew install "$pkg" || fail "brew install $pkg"
     fi
 done
-QT_PREFIX=$(brew --prefix qt)
-note "cmake $(cmake --version | head -1 | awk '{print $3}'), ninja $(ninja --version), Qt $(brew list --versions qt | awk '{print $2}') ($QT_PREFIX)"
+QT_PREFIX=${OPENCDC_QT_PREFIX:-$(brew --prefix qt)}
+QT_PREFIX=$(cd "$QT_PREFIX" && pwd -P) || fail "Qt SDK 路径无效"
+QT_VERSION=$("$QT_PREFIX/bin/qmake" -query QT_VERSION) || fail "无法启动 Qt SDK 的 qmake（$QT_PREFIX）"
+note "cmake $(cmake --version | head -1 | awk '{print $3}'), ninja $(ninja --version), Qt $QT_VERSION ($QT_PREFIX)"
 
 BUILD="$SRC/build/macos"
 # 编译器或最低系统版本变了时，旧的配置缓存不能再用
@@ -76,7 +81,13 @@ COMPILER_ID="$(clang++ --version | head -1)"
 if [ -f "$BUILD/CMakeCache.txt" ] && [ "$(cat "$BUILD/.opencdc-compiler" 2>/dev/null)" != "$COMPILER_ID" ]; then
     rm -rf "$BUILD"
 fi
-mkdir -p "$BUILD" && echo "$COMPILER_ID" > "$BUILD/.opencdc-compiler"
+QT_ID="$QT_PREFIX ($QT_VERSION)"
+if [ -f "$BUILD/CMakeCache.txt" ] && [ "$(cat "$BUILD/.opencdc-qt" 2>/dev/null)" != "$QT_ID" ]; then
+    rm -rf "$BUILD"
+fi
+mkdir -p "$BUILD" || fail "创建构建目录"
+printf '%s\n' "$COMPILER_ID" > "$BUILD/.opencdc-compiler"
+printf '%s\n' "$QT_ID" > "$BUILD/.opencdc-qt"
 step "配置"
 cmake --preset macos -DCMAKE_PREFIX_PATH="$QT_PREFIX" || fail "配置（cmake --preset macos）"
 

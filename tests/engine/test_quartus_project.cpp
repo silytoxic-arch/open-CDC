@@ -118,9 +118,10 @@ TEST_CASE("Quartus project: the revision's assignments, IP file lists and system
     CHECK(cfg.projectFile.empty());
     CHECK(cfg.importedFrom.filename() == "p.qsf");
     CHECK(names(cfg.sources) ==
-          std::vector<std::string>{"pll.v", "pll_0002.v", "core.v", "pkg.vhd", "top.sv", "soc.v", "soc_mm.v"});
-    CHECK(cfg.sourceLibraries == std::vector<std::string>{"", "", "", "my_lib", "", "", ""});
+          std::vector<std::string>{"pll.v", "pll_0002.v", "core.v", "pkg.vhd", "top.sv", "gone.v", "soc.v", "soc_mm.v"});
+    CHECK(cfg.sourceLibraries == std::vector<std::string>{"", "", "", "my_lib", "", "", "", ""});
     CHECK(cfg.language == frontend::LanguageStd::SystemVerilog2017);
+    CHECK(cfg.constraintDialect == ConstraintDialect::Quartus);
     CHECK(names(cfg.includeDirs) == std::vector<std::string>{"inc"});
     REQUIRE(cfg.defines.size() == 2);
     CHECK(cfg.defines[0].name == "MISTER_FB");
@@ -128,7 +129,7 @@ TEST_CASE("Quartus project: the revision's assignments, IP file lists and system
     CHECK_FALSE(cfg.defines[1].value);
     CHECK(cfg.parameters == std::vector<std::pair<std::string, std::string>>{{"DEPTH", "32"}});
     CHECK(names(cfg.constraints) == std::vector<std::string>{"sys.sdc", "top.sdc"});
-    CHECK(hasNote(cfg, "PRJ-QSF-IMPORT", "7 source(s), 2 constraint file(s), top 'top' (revision 'p', 4 IP file"));
+    CHECK(hasNote(cfg, "PRJ-QSF-IMPORT", "8 source(s), 2 constraint file(s), top 'top' (revision 'p', 4 IP file"));
     CHECK(hasNote(cfg, "PRJ-QSF-REVISION", "p_alt"));
     CHECK(hasNote(cfg, "PRJ-QSF-PRE-FLOW", "build_id.tcl"));
     // negative: what is not read is said

@@ -59,6 +59,30 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> runs(const BitMask& m) {
     return out;
 }
 
+// Copy or skip consecutive pieces without starting over at the first chunk.
+struct SignalCursor {
+    std::vector<ir::SigChunk>::const_iterator chunk;
+    std::uint32_t offset = 0;
+
+    void advance(std::uint32_t width, SigSpec* copy = nullptr) {
+        while (width != 0) {
+            const auto count = std::min(width, chunk->width - offset);
+            if (copy) {
+                if (chunk->isConst())
+                    copy->append({{}, 0, count, chunk->constant.extract(offset, count)});
+                else
+                    copy->append({chunk->net, chunk->offset + offset, count, {}});
+            }
+            width -= count;
+            offset += count;
+            if (offset == chunk->width) {
+                ++chunk;
+                offset = 0;
+            }
+        }
+    }
+};
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -102,6 +126,121 @@ struct CondOps {
 // ---------------------------------------------------------------------------
 // Assignment
 // ---------------------------------------------------------------------------
+
+SigSpec Elaborator::assignIndexed(const Target& target, const SigSpec& base, const SigSpec& value,
+                                  BitMask& written, Loc loc) {
+    if (!body || !body->ed) {
+        error("VHDL-NOT-STATIC", "variable index in a constant context", loc);
+        return base;
+    }
+    std::uint32_t slots = 1;
+    std::uint64_t lastEnd = static_cast<std::uint64_t>(target.regionOffset) + target.subOffset + target.width;
+    for (const auto& axis : target.axes) {
+        const auto length = axis.range.length();
+        if (slots > kMaxObjectBits / length) {
+            unsupported("IR-UNSUPPORTED-TARGET", "indexed assignment exceeds the supported array width", loc);
+            return base;
+        }
+        slots *= static_cast<std::uint32_t>(length);
+        lastEnd += (length - 1) * axis.stride;
+    }
+    if (lastEnd > base.width() || slots > base.width() / target.width) {
+        unsupported("IR-UNSUPPORTED-TARGET", "indexed assignment does not match the available array bits", loc);
+        return base;
+    }
+
+    // Coalesce the innermost contiguous axes. Visit the remaining spans in
+    // physical LSB order, both for packing and for writing the result back.
+    std::uint32_t runWidth = target.width;
+    std::size_t spaced = 0;
+    for (; spaced < target.axes.size(); ++spaced) {
+        const auto& axis = target.axes[spaced];
+        const auto length = static_cast<std::uint32_t>(axis.range.length());
+        if (length > 1 && axis.stride != runWidth)
+            break;
+        runWidth *= length;
+    }
+    const auto blocks = (slots * target.width) / runWidth;
+    auto visit = [&](auto&& span) {
+        std::uint32_t previousEnd = 0;
+        for (std::uint32_t block = 0; block < blocks; ++block) {
+            checkpoint();
+            auto digits = block;
+            auto offset = target.regionOffset + target.subOffset;
+            for (std::size_t d = spaced; d < target.axes.size(); ++d) {
+                const auto& axis = target.axes[d];
+                const auto length = static_cast<std::uint32_t>(axis.range.length());
+                offset += (digits % length) * axis.stride;
+                digits /= length;
+            }
+            span(offset, offset - previousEnd);
+            previousEnd = offset + runWidth;
+        }
+        return previousEnd;
+    };
+    SigSpec packed;
+    SignalCursor packer{base.chunks().begin()};
+    visit([&](std::uint32_t, std::uint32_t gap) {
+        packer.advance(gap);
+        packer.advance(runWidth, &packed);
+    });
+
+    using ir::CellKind;
+    auto k32 = [](std::int64_t n) { return SigSpec::constant(static_cast<std::uint64_t>(n), 32); };
+    SigSpec flat;
+    SigSpec valid = one();
+    const CondOps conds{*this, loc};
+    for (auto axis = target.axes.rbegin(); axis != target.axes.rend(); ++axis) {
+        const IntRange& range = axis->range;
+        const auto bits = std::max(32U, axis->index.width());
+        const SigSpec index = axis->index.resized(bits, axis->isSigned);
+        const auto low = SigSpec::constant(static_cast<std::uint64_t>(range.low()), bits);
+        const auto high = SigSpec::constant(static_cast<std::uint64_t>(range.high()), bits);
+        const auto inRange = range.left == range.right
+                                 ? cell(CellKind::Eq, {index, low}, 1, loc)
+                                 : conds.andB(cell(CellKind::Le, {low, index}, 1, loc, axis->isSigned),
+                                              cell(CellKind::Le, {index, high}, 1, loc, axis->isSigned));
+        valid = conds.andB(valid, inRange);
+        if (range.left == range.right)
+            continue;
+        const auto right = k32(range.right);
+        const auto ix = index.resized(32, false);
+        auto position = cell(CellKind::Sub,
+                             range.ascending ? std::vector<SigSpec>{right, ix} : std::vector<SigSpec>{ix, right},
+                             32, loc);
+        if (flat.empty())
+            flat = std::move(position);
+        else
+            flat = cell(CellKind::Add,
+                        {cell(CellKind::Mul, {flat, k32(static_cast<std::int64_t>(range.length()))}, 32, loc), position},
+                        32, loc);
+    }
+
+    // Reject an out-of-range index on any axis before the flattened write.
+    // In particular, the inner index may not carry into the neighboring row.
+    ir::Cell insert;
+    insert.kind = CellKind::DynInsert;
+    insert.width = packed.width();
+    insert.elemWidth = target.width;
+    insert.isSigned = true;
+    insert.rangeLeft = static_cast<std::int32_t>(slots - 1);
+    insert.rangeRight = 0;
+    insert.origin = srcLoc(loc);
+    insert.inputs = {std::move(packed), mux(valid, k32(-1), flat.empty() ? k32(0) : flat, loc), value};
+    const auto inserted = body->ed->emit(std::move(insert));
+
+    SigSpec result;
+    SignalCursor oldBits{base.chunks().begin()};
+    SignalCursor newBits{inserted.chunks().begin()};
+    const auto last = visit([&](std::uint32_t offset, std::uint32_t gap) {
+        oldBits.advance(gap, &result);
+        oldBits.advance(runWidth);
+        newBits.advance(runWidth, &result);
+        markBits(written, base.width(), offset, runWidth);
+    });
+    oldBits.advance(base.width() - last, &result);
+    return result;
+}
 
 void Elaborator::assign(const std::vector<Target>& targets, const SVal& value, bool signal, Ctx& ctx, Loc l) {
     if (!ctx.st) {
@@ -148,6 +287,14 @@ void Elaborator::assign(const std::vector<Target>& targets, const SVal& value, b
     }
     if (o.isPort && o.mode == Mode::In) {
         error("VHDL-ASSIGN", "assignment to input port '" + o.name + "'", l);
+        return;
+    }
+    if (o.implicitGuard) {
+        error("VHDL-ASSIGN", "assignment to implicit signal '" + o.name + "'", l);
+        return;
+    }
+    if (o.guardedSignal) {
+        unsupported("IR-UNSUPPORTED-GUARDED", "assignment to guarded signal '" + o.name + "'", l);
         return;
     }
     SVal v = t.type ? convert(value, t.type, ctx, l) : value;
@@ -229,6 +376,15 @@ void Elaborator::assign(const std::vector<Target>& targets, const SVal& value, b
         }
         nb = base.replaced(t.offset, vb);
     }
+    else if (!t.axes.empty()) {
+        if (vb.width() != t.width || t.width == 0) {
+            error("VHDL-LENGTH", "value has " + std::to_string(vb.width()) + " bit(s), target part of '" + o.name +
+                                     "' has " + std::to_string(t.width),
+                  l);
+            return;
+        }
+        nb = assignIndexed(t, base, vb, st.any[t.object], l);
+    }
     else {
         SigSpec elem = vb.resized(t.elemWidth, false);
         if (t.sub) {
@@ -278,6 +434,10 @@ void Elaborator::assign(const std::vector<Target>& targets, const SVal& value, b
         st.nba[t.object] = nb;
     else
         st.cur[t.object] = makeBits(o.type, nb);
+    if (!t.axes.empty()) {
+        (void)st.all[t.object];
+        return;
+    }
     const std::uint32_t off = t.dynamic || t.masked ? t.regionOffset : t.offset;
     const std::uint32_t w = t.dynamic || t.masked ? t.regionWidth : t.width;
     markBits(st.any[t.object], *W, off, w);
@@ -387,7 +547,6 @@ void Elaborator::mergeStates(const ir::SigSpec& cond, ProcState& t, ProcState& f
     else {
         out.retValue = t.retValue.valid() ? t.retValue : f.retValue;
     }
-    out.hasWait = t.hasWait || f.hasWait;
     (void)dummy;
 }
 
@@ -416,6 +575,9 @@ SigSpec frameAlive(const ProcState& st, const CondOps& ops, std::size_t upto) {
 } // namespace
 
 void Elaborator::exec(const Stmt& s, Ctx& ctx) {
+    if (ctx.sawUnsupportedWait())
+        return;
+    checkpoint();
     ProcState& st = *ctx.st;
     const CondOps ops{*this, s.loc};
     auto condBit = [&](const Expr& c) -> SVal {
@@ -740,6 +902,8 @@ void Elaborator::exec(const Stmt& s, Ctx& ctx) {
                 st.alive = frameAlive(st, ops, me);
             };
             auto tooMany = [&]() {
+                if (ctx.sawUnsupportedWait())
+                    return true;
                 if (++iter > opts_.maxLoopIterations) {
                     error("VHDL-LOOP", "loop runs more than " + std::to_string(opts_.maxLoopIterations) +
                                            " iterations (or its exit condition is not static)",
@@ -867,7 +1031,9 @@ void Elaborator::exec(const Stmt& s, Ctx& ctx) {
         }
 
         case StmtKind::Wait:
-            st.hasWait = true;
+            warn("VHDL-WAIT", "unsupported nested wait statement; enclosing process is not analyzed", s.loc);
+            if (ctx.unsupportedWait)
+                *ctx.unsupportedWait = true;
             return;
 
         case StmtKind::ProcCall: {
@@ -1223,6 +1389,8 @@ void Elaborator::lowerProcess(const Stmt& p, Scope& scope) {
     Ctx ctx;
     ctx.scope = ps;
     ctx.st = &st;
+    bool unsupportedWait = false;
+    ctx.unsupportedWait = &unsupportedWait;
     elaborateDeclarativePart(*ps, p.decls, ctx);
     const Loc l = p.loc;
     const SourceLocation origin = srcLoc(l);
@@ -1238,17 +1406,19 @@ void Elaborator::lowerProcess(const Stmt& p, Scope& scope) {
     std::vector<const Stmt*> tail; // signal assignments after the clocked if that read process variables
     std::vector<const Expr*> enableExprs; // all must hold
     std::optional<std::pair<SigSpec, ir::Edge>> clock;
-    std::vector<StmtPtr> waitBody; // unused holder
-
     const auto& stmts = p.body;
+    const bool hasSensitivityList = p.sensitivityAll || !p.sensitivity.empty();
+    const Stmt* supportedWait = nullptr;
     std::size_t clockedIndex = stmts.size();
-    if (!stmts.empty() && stmts.front()->kind == StmtKind::Wait && stmts.front()->cond) {
+    if (!stmts.empty() && stmts.front()->kind == StmtKind::Wait) {
         // process ... begin wait until rising_edge(clk); ... end process;
-        std::vector<const Expr*> rest;
-        clock = clockEdge(*stmts.front()->cond, ctx, &rest);
-        if (clock) {
-            enableExprs = std::move(rest);
-            clockedIndex = 0;
+        const Stmt& first = *stmts.front();
+        if (!hasSensitivityList && first.cond && !first.value && first.sensitivity.empty()) {
+            clock = clockEdge(*first.cond, ctx, &enableExprs);
+            if (clock) {
+                supportedWait = &first;
+                clockedIndex = 0;
+            }
         }
     }
     else {
@@ -1306,7 +1476,7 @@ void Elaborator::lowerProcess(const Stmt& p, Scope& scope) {
                     asyncs.insert(asyncs.begin(), {s.branches[0].cond.get(), &s.branches[0].body});
                     continue;
                 }
-                if (s.kind == StmtKind::Null)
+                if (s.kind == StmtKind::Null || s.kind == StmtKind::Wait)
                     continue;
                 // sig <= var; after the clocked if (SURF: macMaster <= varMaster): the
                 // variable keeps the value of the last clock edge, so the signal is a
@@ -1323,6 +1493,21 @@ void Elaborator::lowerProcess(const Stmt& p, Scope& scope) {
                          "understood there)",
                      s.loc);
             }
+        }
+    }
+
+    if (!hasSensitivityList && !clock && !stmts.empty() && stmts.back()->kind == StmtKind::Wait) {
+        const Stmt& last = *stmts.back();
+        // An unconditional terminal "wait on" acts as a sensitivity list.
+        // An otherwise empty process with a bare wait never drives anything.
+        if (!last.cond && !last.value && (!last.sensitivity.empty() || stmts.size() == 1))
+            supportedWait = &last;
+    }
+    for (const auto& stmt : stmts) {
+        if (stmt->kind == StmtKind::Wait && stmt.get() != supportedWait) {
+            warn("VHDL-TESTBENCH", "process '" + label + "' uses an unsupported wait statement; process is not analyzed",
+                 stmt->loc);
+            return;
         }
     }
 
@@ -1377,22 +1562,13 @@ void Elaborator::lowerProcess(const Stmt& p, Scope& scope) {
 
     if (!clock) {
         // ---------------- combinational process ----------------
-        bool wait = std::ranges::any_of(stmts, [](const StmtPtr& s) { return s->kind == StmtKind::Wait; });
-        if (wait) {
-            // "wait on a, b;" as the last statement is a sensitivity list
-            const bool sensitivityWait = stmts.back()->kind == StmtKind::Wait && !stmts.back()->cond &&
-                                         !stmts.back()->value &&
-                                         std::count_if(stmts.begin(), stmts.end(), [](const StmtPtr& s) {
-                                             return s->kind == StmtKind::Wait;
-                                         }) == 1;
-            if (!sensitivityWait) {
-                warn("VHDL-TESTBENCH", "process '" + label + "' uses wait statements (simulation code); not analyzed", l,
-                     Severity::Info);
-                return;
-            }
+        for (const auto& stmt : stmts) {
+            if (stmt.get() == supportedWait || isZero(st.alive) || unsupportedWait)
+                break;
+            exec(*stmt, ctx);
         }
-        execList(stmts, ctx);
-        emitCombinational(st);
+        if (!unsupportedWait)
+            emitCombinational(st);
         return;
     }
 
@@ -1403,8 +1579,6 @@ void Elaborator::lowerProcess(const Stmt& p, Scope& scope) {
     }
     // statements before the clocked if (typically none)
     for (std::size_t k = 0; k < clockedIndex && k < stmts.size(); ++k) {
-        if (stmts[k]->kind == StmtKind::Wait)
-            continue;
         exec(*stmts[k], ctx);
     }
     ProcState pre = st;
@@ -1417,15 +1591,12 @@ void Elaborator::lowerProcess(const Stmt& p, Scope& scope) {
         }
         else {
             // wait-until form: the rest of the process body
-            for (std::size_t k = 1; k < stmts.size(); ++k) {
-                if (stmts[k]->kind == StmtKind::Wait) {
-                    warn("VHDL-WAIT", "only one 'wait until' per clocked process is supported", stmts[k]->loc);
-                    break;
-                }
+            for (std::size_t k = 1; k < stmts.size(); ++k)
                 exec(*stmts[k], cc);
-            }
         }
     }
+    if (unsupportedWait)
+        return;
     // "if RST_ASYNC_G and rst = '1' then" with a false generic: no asynchronous reset
     std::erase_if(asyncs, [&](const AsyncBranch& a) {
         Ctx c0 = ctx;
@@ -1446,7 +1617,8 @@ void Elaborator::lowerProcess(const Stmt& p, Scope& scope) {
             Ctx cc = ctx;
             cc.st = &comb;
             execList(*asyncs.front().body, cc);
-            emitCombinational(comb);
+            if (!unsupportedWait)
+                emitCombinational(comb);
             return;
         }
     }
@@ -1474,6 +1646,8 @@ void Elaborator::lowerProcess(const Stmt& p, Scope& scope) {
         }
         ctrls.push_back({bit, high});
         execList(*asyncs[k].body, ac);
+        if (unsupportedWait)
+            return;
     }
     SigSpec enable;
     for (const Expr* en : enableExprs) {
@@ -1492,6 +1666,8 @@ void Elaborator::lowerProcess(const Stmt& p, Scope& scope) {
         for (const Stmt* t : tail)
             exec(*t, tc);
     }
+    if (unsupportedWait)
+        return;
 
     // objects written in any part
     std::vector<int> objs;
@@ -1531,11 +1707,13 @@ void Elaborator::lowerProcess(const Stmt& p, Scope& scope) {
         for (const auto& s : asyncStates)
             orMask(s);
         std::vector<std::uint32_t> signature(W, 0);
-        for (std::size_t k = 0; k < asyncStates.size() && k < 32; ++k)
-            if (const BitMask* m = asyncStates[k].any.find(idx))
-                for (std::uint32_t i = 0; i < W && i < m->size(); ++i)
-                    if ((*m)[i])
-                        signature[i] |= 1U << k;
+        std::vector<SigSpec> resetValues(std::min<std::size_t>(asyncStates.size(), 32));
+        for (std::size_t k = 0; k < resetValues.size(); ++k) {
+            if (const BitMask* written = asyncStates[k].any.find(idx)) {
+                resetValues[k] = finalValue(asyncStates[k]).resized(W, false);
+                ir::addAsyncWriteMask(signature, 1U << k, *written, o.storage, resetValues[k]);
+            }
+        }
         SigSpec d = finalValue(clocked).resized(W, false);
         if (!enable.empty())
             d = mux(enable, o.storage, d, l);
@@ -1550,16 +1728,47 @@ void Elaborator::lowerProcess(const Stmt& p, Scope& scope) {
                     r.d = d.extract(off, w);
                     r.clock = {clock->first, clock->second};
                     r.origin = origin;
-                    for (std::size_t k = 0; k < ctrls.size(); ++k) {
-                        if (k >= 32 || !(signature[off] & (1U << k)))
+#if defined(__APPLE__)
+                    if (o.isSignal && !body->prefix.empty()) {
+                        const auto& stored = body->body.net(r.q.chunks().front().net).name;
+                        const auto scoped = body->prefix + o.name;
+                        // A generate can drive an outer signal. Its storage
+                        // keeps the declaration name and the cell can be scoped.
+                        const bool outer = stored == o.name ||
+                            (stored.ends_with("." + o.name) &&
+                             scoped.starts_with(std::string_view(stored).substr(0, stored.size() - o.name.size())));
+                        if (outer && stored != scoped) {
+                            const auto alias = scoped + "_reg";
+                            auto& names = body->body.registerAliases;
+                            const auto [it, added] = body->registerAliases.try_emplace(
+                                alias, ir::RegisterAliasId{static_cast<std::uint32_t>(names.size())});
+                            if (added)
+                                names.push_back(alias);
+                            r.constraintAlias = it->second;
+                        }
+                    }
+#endif
+                    SigSpec holdPermit;
+                    for (std::size_t k = 0; k < resetValues.size(); ++k) {
+                        const auto& [signal, activeHigh] = ctrls[k];
+                        if (!(signature[off] & (1U << k))) {
+                            const auto permit = activeHigh ? cell(ir::CellKind::Not, {signal}, 1, l) : signal;
+                            holdPermit = holdPermit.empty() ? permit
+                                : cell(ir::CellKind::And, {holdPermit, permit}, 1, l);
                             continue;
-                        SigSpec value = finalValue(asyncStates[k]).resized(W, false).extract(off, w);
+                        }
+                        SigSpec value = resetValues[k].extract(off, w);
                         if (!value.isFullyConst())
                             warn("VHDL-ASYNC-LOAD",
                                  "asynchronous branch loads a non-constant value into '" + o.name + "'", l);
-                        r.asyncResets.push_back({ctrls[k].signal, ctrls[k].activeHigh, value});
+                        SigSpec qualified;
+                        if (!holdPermit.empty()) {
+                            const auto active = activeHigh ? signal : cell(ir::CellKind::Not, {signal}, 1, l);
+                            qualified = cell(ir::CellKind::And, {holdPermit, active}, 1, l);
+                        }
+                        r.asyncResets.push_back({signal, activeHigh, std::move(value), std::nullopt, qualified});
                     }
-                    body->ed->extractControls(r, origin);
+                    body->ed->extractControls(r, origin, r.d == r.q ? SigSpec{} : holdPermit);
                     body->body.registers.push_back(std::move(r));
                 });
                 start = i;
@@ -1629,7 +1838,7 @@ void Elaborator::lowerConcurrentAssign(const Stmt& s, Scope& scope) {
     // x <= r when rst = '1' else v when rising_edge(clk); (asynchronous reset): the
     // equivalent clocked process  if c1 then x <= v1; elsif ... elsif rising_edge(clk)
     // then x <= vn; end if;  (the last condition is the clock edge)
-    if (s.form == Stmt::Form::Conditional && !s.alts.empty()) {
+    if (!s.guarded && s.form == Stmt::Form::Conditional && !s.alts.empty()) {
         std::size_t n = s.alts.size();
         if (n >= 2 && !s.alts[n - 1].cond && s.alts[n - 1].unaffected)
             --n; // else unaffected
@@ -1694,6 +1903,24 @@ void Elaborator::lowerConcurrentAssign(const Stmt& s, Scope& scope) {
     Ctx ctx;
     ctx.scope = &scope;
     ctx.st = &st;
+    if (s.guarded) {
+        const auto guards = lookup(scope, "guard");
+        if (guards.empty() || guards.front()->kind != SymKind::Signal || !guards.front()->type ||
+            guards.front()->type->baseTag() != TypeTag::Boolean) {
+            error("VHDL-GUARD", "guarded assignment requires a visible BOOLEAN signal GUARD", s.loc);
+            return;
+        }
+        Expr name;
+        name.kind = ExprKind::Simple;
+        name.ident = {"GUARD", "guard", s.loc};
+        name.loc = s.loc;
+        const SVal guard = eval(name, ctx, std_.boolean);
+        if (!guard.valid())
+            return;
+        st.alive = bitsOf(guard, s.loc);
+        if (isZero(st.alive))
+            return;
+    }
     Stmt seq;
     // reuse the sequential execution of the same assignment forms
     seq.kind = StmtKind::SignalAssign;

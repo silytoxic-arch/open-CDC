@@ -1,26 +1,42 @@
 #pragma once
 
+#include "engine/Acceptance.h"
 #include "engine/AnalysisSession.h"
+#include "engine/ClockPairs.h"
+#include "gui/ClockReview.h"
 
 #include <QWidget>
 
 #include <optional>
+#include <variant>
+#include <vector>
 
 class QComboBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QPlainTextEdit;
 class QTableView;
-class QTableWidget;
+class QSortFilterProxyModel;
 class QTextBrowser;
+class QUrl;
 
 namespace opencdc::gui {
+
+class ClockView;
 
 namespace detail {
 class PathModel;
 class PathFilter;
 class HitModel;
 class HitFilter;
+class OutputModel;
+class OutputFilter;
+class WaiverModel;
+class WaiverFilter;
+class SkippedConnectionModel;
+class SkippedConnectionFilter;
+using PathClockPair = std::variant<engine::ClockPairSummary, engine::ClockDomainPair>;
 } // namespace detail
 
 /// CDC Path Viewer: every crossing path with its clocks, registers,
@@ -37,8 +53,18 @@ public:
 
     void clear();
     void setResult(std::shared_ptr<const engine::AnalysisResult> result);
-    /// Selects the row of path `id` (if visible) and shows its details.
+    /// Selects a path and shows its details. On macOS, a hidden path opens in a temporary view.
     void showPath(std::size_t id);
+#if defined(__APPLE__)
+    /// Clears the current path without changing the path filters.
+    void clearPathSelection();
+    /// Temporarily shows all paths listed for one synchronizer structure.
+    void showStructure(std::size_t index);
+    /// Temporarily reviews CDC findings in a clock tree or direction.
+    void showClockFindings(const QString& scope, const std::vector<std::size_t>& paths,
+                           const ClockReviewScope& review);
+    [[nodiscard]] bool reviewingClockFindings() const { return focusedPaths_ && focusedPaths_->review.has_value(); }
+#endif
 
     [[nodiscard]] QTableView* table() const { return table_; }
     [[nodiscard]] QTextBrowser* details() const { return details_; }
@@ -47,8 +73,15 @@ public:
     [[nodiscard]] QComboBox* syncFilter() const { return syncFilter_; }
     [[nodiscard]] QComboBox* exceptionFilter() const { return exceptionFilter_; }
 
-    /// Sets the text filter (matches source, destination or crossing signal).
+    /// Matches source, destination, crossing signal or outputs from the earliest observed bit.
     void setTextFilter(const QString& text);
+    /// Restricts paths to crossings with an endpoint in the instance subtree.
+    void setInstanceFilter(ir::InstanceId instance);
+    void setBlockerFilter(engine::AcceptanceFinding::PathMatcher matches);
+    void setClockPairFilter(const engine::ClockPairSummary& pair);
+#if defined(__APPLE__)
+    void setClockDomainPairFilter(const engine::ClockDomainPair& pair);
+#endif
     [[nodiscard]] int visibleRows() const;
 
     /// Path whose details are shown (none before the first selection).
@@ -56,12 +89,30 @@ public:
 
 signals:
     void locationActivated(const QString& file, int line);
+#if defined(__APPLE__)
+    void instanceActivated(const QString& hierPath);
+    void clockActivated(clock::ClockId clock);
+    void clockRelationActivated(const engine::ClockDomainPair& pair);
+    void clockFlowActivated(const ClockFlowScope& flow);
+#endif
     /// The details pane now shows path `pathId` (selection or showPath()).
     void pathSelected(std::size_t pathId);
+    void pathSelectionCleared();
 
 private:
     void applyFilter();
+    void applyFilterSelecting(std::optional<std::size_t> preferred);
+    void updateFilterControls();
+    void setPathClockPair(detail::PathClockPair pair);
+    void selectVisiblePath(const QModelIndex& index);
     void showDetails(std::size_t id);
+    void renderDetails(std::size_t id);
+#if defined(__APPLE__)
+    void focusPaths(std::vector<std::size_t> ids, std::optional<std::size_t> structure = {}, QString scope = {},
+                    std::optional<ClockReviewScope> review = {});
+    void chooseDestinationInstance(const cdc::CdcPath& path);
+    void openClockEvidence(const QUrl& url);
+#endif
 
     std::optional<std::size_t> current_;
 
@@ -71,6 +122,25 @@ private:
     QComboBox* syncFilter_;
     QComboBox* exceptionFilter_;
     QLineEdit* textFilter_;
+    QPushButton* clearBlocker_;
+    QPushButton* clearInstance_;
+    QPushButton* clearClockPair_;
+    QLabel* scopeLabel_;
+#if defined(__APPLE__)
+    QPushButton* restorePathFilters_;
+    struct FocusedPaths {
+        std::vector<std::size_t> ids;
+        std::optional<std::size_t> previous;
+        std::optional<std::size_t> structure;
+        QString scope;
+        std::optional<ClockReviewScope> review;
+    };
+    std::optional<FocusedPaths> focusedPaths_;
+    std::uint64_t clockEvidenceRevision_ = 0;
+#endif
+    engine::AcceptanceFinding::PathMatcher blockerMatcher_ = nullptr;
+    ir::InstanceId instanceFilter_;
+    std::optional<detail::PathClockPair> clockPairFilter_;
     QLabel* countLabel_;
     detail::PathModel* model_;
     detail::PathFilter* filter_;
@@ -88,6 +158,11 @@ public:
 
     void clear();
     void setResult(std::shared_ptr<const engine::AnalysisResult> result);
+    void setWaiverEditingAllowed(bool allowed);
+#if defined(__APPLE__)
+    /// Temporarily reviews all hits for one rule, with a way back to the current filters.
+    void reviewReportRule(const QString& rule);
+#endif
 
     [[nodiscard]] QTableView* table() const { return table_; }
     /// Rule hits in the table (all of them, filtered or not).
@@ -106,6 +181,10 @@ public:
     [[nodiscard]] QPushButton* waiveExceptionButton() const { return waiveExceptionButton_; }
 
 signals:
+#if defined(__APPLE__)
+    /// A row or filter changed the hit currently being reviewed.
+    void hitSelectionChanged();
+#endif
     void locationActivated(const QString& file, int line);
     void pathActivated(std::size_t pathId);
     /// The user asked to waive hit `hit` of path `pathId`.
@@ -116,9 +195,15 @@ signals:
 
 private:
     void applyFilter();
+    void applyFilterSelecting(const QModelIndex& selected, bool selectFirst);
+    void updateSelection();
     void showRule(std::size_t pathId, std::size_t hit);
+#if defined(__APPLE__)
+    void updateReportRuleControls();
+#endif
 
     std::shared_ptr<const engine::AnalysisResult> result_;
+    bool waiverEditingAllowed_ = true;
     QComboBox* ruleFilter_;
     QComboBox* severityFilter_;
     QComboBox* statusFilter_;
@@ -127,6 +212,15 @@ private:
     QComboBox* exceptionFilter_;
     QPushButton* waiveButton_;
     QPushButton* waiveExceptionButton_;
+#if defined(__APPLE__)
+    struct ReportRuleReview {
+        QString rule;
+        std::optional<std::pair<std::size_t, std::size_t>> previousHit;
+    };
+    std::optional<ReportRuleReview> reportRuleReview_;
+    QLabel* reportRuleLabel_;
+    QPushButton* backToRuleFilters_;
+#endif
     QLabel* countLabel_;
     detail::HitModel* model_;
     detail::HitFilter* filter_;
@@ -146,8 +240,14 @@ public:
 
     void clear();
     void setResult(std::shared_ptr<const engine::AnalysisResult> result);
+    void setWaiverEditingAllowed(bool allowed);
+    void showUnwaived();
+#if defined(__APPLE__)
+    /// Temporarily reviews the output rows selected by a Strict CDC finding.
+    void reviewReportOutputs(engine::AcceptanceFinding::OutputMatcher matches);
+#endif
 
-    [[nodiscard]] QTableWidget* table() const { return table_; }
+    [[nodiscard]] QTableView* table() const { return table_; }
     [[nodiscard]] QComboBox* waiverFilter() const { return waiverFilter_; }
     /// Records in the table (all of them, filtered or not).
     [[nodiscard]] int rowCount() const;
@@ -162,17 +262,102 @@ signals:
     void locationActivated(const QString& file, int line);
     /// The user asked to waive output crossing `index` (CdcResult::outputs).
     void waiveRequested(std::size_t index);
+#if defined(__APPLE__)
+    void reviewTimedOutputCoverage();
+#endif
 
 private:
     void applyFilter();
-    void showDetails(int row);
+    void applyFilterSelecting(const QModelIndex& selected, bool selectFirst);
+    void showDetails();
+    void updateSelection();
+    void updateWaiverAction();
+#if defined(__APPLE__)
+    void updateReportOutputControls();
+#endif
 
     std::shared_ptr<const engine::AnalysisResult> result_;
+    bool waiverEditingAllowed_ = true;
     QComboBox* waiverFilter_;
     QPushButton* waiveButton_;
+#if defined(__APPLE__)
+    struct ReportOutputReview {
+        engine::AcceptanceFinding::OutputMatcher matches;
+        std::optional<std::size_t> previousOutput;
+    };
+    std::optional<ReportOutputReview> reportOutputReview_;
+    QLabel* reportOutputLabel_;
+    QPushButton* backToOutputFilters_;
+    QPushButton* timedOutputCoverage_ = nullptr;
+#endif
     QLabel* countLabel_;
-    QTableWidget* table_;
+    QTableView* table_;
+    detail::OutputModel* model_;
+    detail::OutputFilter* filter_;
     QTextBrowser* details_;
+};
+
+/// Clock-domain coverage for dependencies skipped by the CDC analyzer.
+class SkippedConnectionView final : public QWidget {
+    Q_OBJECT
+
+public:
+    enum class Scope { All, Source, Destination, TimedOutput, UnknownModule, BlackBoxOutput };
+
+    explicit SkippedConnectionView(QWidget* parent = nullptr);
+    void setResult(std::shared_ptr<const engine::AnalysisResult> result);
+    void setScope(Scope scope);
+#if defined(__APPLE__)
+    void setResult(std::shared_ptr<const engine::AnalysisResult> result, const ClockView& clocks);
+    void showBlackBoxClockScope(BlackBoxClockScope scope, const BlackBoxSkipRows& rows);
+    [[nodiscard]] bool selectBlackBoxSource(const clock::BlackBoxClockSource& source);
+    [[nodiscard]] bool reviewingBlackBoxOutputs() const;
+    void setClockReturnAvailable(bool available);
+#endif
+    void showIncompleteBlackBoxEvidence();
+    [[nodiscard]] std::size_t blackBoxConnectionCount() const;
+    [[nodiscard]] std::size_t incompleteBlackBoxEvidenceCount() const;
+    [[nodiscard]] QTableView* table() const { return table_; }
+
+signals:
+    void locationActivated(const QString& file, int line);
+#if defined(__APPLE__)
+    void clockActivated(clock::ClockId clock);
+    void clockReturnRequested();
+#endif
+
+private:
+#if defined(__APPLE__)
+    void locateConnectionClock(const QModelIndex& index);
+    void updateClockLocation();
+    [[nodiscard]] QModelIndex sourceIndex(const QModelIndex& index) const;
+    void clearSearch();
+    void updateSearchView(const QModelIndex& previous);
+#endif
+    void showScope(Scope scope, int driverChoice, int evidenceChoice = 0);
+    void refreshScope();
+
+    QComboBox* scope_;
+    QWidget* driverFilter_;
+    QComboBox* driver_;
+    QComboBox* driverEvidence_;
+    QWidget* familyScope_;
+    QLabel* familyLabel_;
+    QPushButton* reviewInstance_;
+#if defined(__APPLE__)
+    QPushButton* locateClock_ = nullptr;
+    QPushButton* returnClock_ = nullptr;
+    QLineEdit* search_ = nullptr;
+    detail::SkippedConnectionFilter* searchProxy_ = nullptr;
+    QString scopeCountText_;
+    QPlainTextEdit* explanation_ = nullptr;
+#endif
+    QLabel* count_;
+    QLabel* driverHint_;
+    detail::SkippedConnectionModel* model_;
+    QTableView* table_;
+    std::vector<int> boundaryDriverChoices_;
+    std::optional<BlackBoxClockScope> blackBoxClockScope_;
 };
 
 /// Waivers: every waiver of the project with its selectors, reason, use
@@ -186,8 +371,9 @@ public:
 
     void clear();
     void setResult(std::shared_ptr<const engine::AnalysisResult> result);
+    void setWaiverEditingAllowed(bool allowed);
 
-    [[nodiscard]] QTableWidget* table() const { return table_; }
+    [[nodiscard]] QTableView* table() const { return table_; }
     [[nodiscard]] QComboBox* stateFilter() const { return stateFilter_; }
     [[nodiscard]] QPushButton* editButton() const { return editButton_; }
     [[nodiscard]] QPushButton* removeButton() const { return removeButton_; }
@@ -208,13 +394,17 @@ signals:
 
 private:
     void applyFilter();
+    void applyFilterSelecting(const QModelIndex& selected, bool selectFirst);
+    void updateActions();
 
-    std::shared_ptr<const engine::AnalysisResult> result_;
+    bool waiverEditingAllowed_ = true;
     QComboBox* stateFilter_;
     QPushButton* editButton_;
     QPushButton* removeButton_;
     QLabel* countLabel_;
-    QTableWidget* table_;
+    QTableView* table_;
+    detail::WaiverModel* model_;
+    detail::WaiverFilter* filter_;
 };
 
 } // namespace opencdc::gui

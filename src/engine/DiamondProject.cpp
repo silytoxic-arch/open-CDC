@@ -46,14 +46,19 @@ public:
         for (const auto* i : impls)
             if (i->attr("title") == wanted)
                 impl = i;
+        const auto synthesis = lower(impl->attr("synthesis"));
 
         ProjectConfig cfg;
         cfg.name = project->attr("title").empty() ? toUtf8(ldf_.stem()) : project->attr("title");
         cfg.importedFrom = ldf_;
+        cfg.recordConfigurationInput(ldf_);
         std::string markedTop;
         std::vector<std::string> skipped;
+        std::vector<std::filesystem::path> enabledPreferences;
+        std::vector<std::filesystem::path> enabledLdc;
         std::size_t excluded = 0;
         bool sv = false;
+        bool hasAvailableSource = false;
         for (const auto* src : impl->all("Source")) {
             const std::string name = src->attr("name");
             const std::string type = src->attr("type");
@@ -63,35 +68,57 @@ public:
                                 type == "Verilog" || type == "VHDL" || type == "SystemVerilog";
             const bool ipx = shortType == "ipx";
             const bool lpf = shortType == "lpf";
+            const bool ldc = shortType == "ldc";
             const bool sdc = shortType == "sdc" || shortType == "fdc";
             if (lower(src->attr("excluded")) == "true") {
-                if (design || ipx || lpf || sdc)
+                if (design || ipx || lpf || ldc || sdc)
                     ++excluded;
                 continue;
             }
-            if (!design && !ipx && !lpf && !sdc) {
+            if (ldc && !synthesis.empty() && synthesis != "lse") {
+                skipped.push_back(name + " (LDC requires Lattice Synthesis Engine, implementation uses " + synthesis + ")");
+                continue;
+            }
+            if (!design && !ipx && !lpf && !ldc && !sdc) {
                 skipped.push_back(name + " (" + (type.empty() ? shortType : type) + ")");
                 continue;
             }
             const auto p = resolve(dir_, name);
-            if (!exists(p)) {
+            if (lpf || ldc) {
+                auto& enabled = lpf ? enabledPreferences : enabledLdc;
+                if (std::ranges::find(enabled, p) != enabled.end())
+                    continue;
+                enabled.push_back(p);
+            }
+            const bool available = isFile(p);
+            if (!available) {
                 note("PRJ-LDF-MISSING", Severity::Warning, "file of the project not found: " + name,
                      {"resolved to " + toUtf8(p)});
+            }
+            if (ldc && !enabledPreferences.empty()) {
+                // Synthesis constraints precede implementation preferences.
+                cfg.constraints.insert(std::ranges::find(cfg.constraints, enabledPreferences.front()), p);
                 continue;
             }
-            if (lpf || sdc) {
+            if (lpf || ldc || sdc) {
                 cfg.constraints.push_back(p);
                 continue;
             }
             if (ipx) {
-                addIpx(cfg, p, name, sv);
+                if (available && addIpx(cfg, p, name, sv))
+                    hasAvailableSource = true;
                 continue;
             }
             if (opts && !opts->attr("top_module").empty())
                 markedTop = opts->attr("top_module");
             addSource(cfg, p, opts ? opts->attr("lib") : std::string(), sv);
+            hasAvailableSource = hasAvailableSource || available;
         }
-        if (cfg.sources.empty())
+        if (enabledPreferences.size() > 1)
+            return ambiguousConstraint(*impl, "LPF", enabledPreferences);
+        if (enabledLdc.size() > 1)
+            return ambiguousConstraint(*impl, "LDC", enabledLdc);
+        if (!hasAvailableSource)
             return fail("implementation '" + impl->attr("title") + "' has no design files that exist");
         if (const auto* o = impl->first("Options")) {
             cfg.top = o->attr("top");
@@ -132,6 +159,17 @@ public:
     }
 
 private:
+    Diagnostic ambiguousConstraint(const XmlNode& impl, const std::string& kind,
+                                   const std::vector<std::filesystem::path>& paths) const {
+        std::vector<std::string> choices;
+        for (const auto& path : paths)
+            choices.push_back(toUtf8(path));
+        return {"PRJ-LDF-" + kind, Severity::Error,
+                "implementation '" + impl.attr("title") + "' has multiple enabled " + kind +
+                    " files. Set one as active in Diamond or mark the other " + kind + " files as excluded in the project.",
+                {toUtf8(ldf_)}, std::move(choices)};
+    }
+
     static std::filesystem::path resolve(const std::filesystem::path& base, const std::string& name) {
         std::string n = name;
         std::ranges::replace(n, '\\', '/');
@@ -141,7 +179,7 @@ private:
         return p.lexically_normal();
     }
 
-    static bool exists(const std::filesystem::path& p) {
+    static bool isFile(const std::filesystem::path& p) {
         std::error_code ec;
         return std::filesystem::is_regular_file(p, ec);
     }
@@ -157,34 +195,37 @@ private:
     }
 
     /// An IPexpress module: the HDL it generated (<File type="top_level_verilog"/"top_level_vhdl">).
-    void addIpx(ProjectConfig& cfg, const std::filesystem::path& ipx, const std::string& name, bool& sv) {
+    bool addIpx(ProjectConfig& cfg, const std::filesystem::path& ipx, const std::string& name, bool& sv) {
         const auto text = readFile(ipx);
+        if (text)
+            cfg.recordConfigurationInput(ipx);
         const auto doc = text ? parseXml(*text) : nullptr;
         const XmlNode* mod = doc ? doc->first("DiamondModule") : nullptr;
         const XmlNode* pkg = mod ? mod->first("Package") : nullptr;
         if (!pkg) {
             note("PRJ-LDF-IPX", Severity::Warning, "IP module " + name + " could not be read (no <DiamondModule>)",
                  {"add the HDL that IPexpress generated for it to the sources"});
-            return;
+            return false;
         }
-        bool any = false, missing = false;
+        bool listed = false, available = false;
         for (const auto* f : pkg->all("File")) {
             const std::string type = f->attr("type");
             if (type != "top_level_verilog" && type != "top_level_vhdl")
                 continue;
             const auto p = resolve(ipx.parent_path(), f->attr("name"));
-            if (!exists(p)) {
+            listed = true;
+            if (!isFile(p)) {
                 note("PRJ-LDF-IPX", Severity::Warning,
                      "IP module " + name + ": generated file not found: " + f->attr("name"),
                      {"generate the IP in Diamond (IPexpress) before the analysis"});
-                missing = true;
-                continue;
             }
+            else
+                available = true;
             addSource(cfg, p, std::string(), sv);
-            any = true;
         }
-        if (!any && !missing)
+        if (!listed)
             note("PRJ-LDF-IPX", Severity::Warning, "IP module " + name + " lists no generated HDL", {});
+        return available;
     }
 
     Diagnostic fail(std::string message) const {

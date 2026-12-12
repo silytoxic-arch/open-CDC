@@ -3,6 +3,7 @@
 
 #include "frontend/Frontend.h"
 #include "frontend/MixedSupport.h"
+#include "frontend/SourceFileDiagnostic.h"
 
 #include "core/PathUtil.h"
 #include "frontend/slang_adapter/IrBuilder.h"
@@ -23,6 +24,7 @@
 #include <slang/diagnostics/LookupDiags.h>
 #include <slang/diagnostics/ParserDiags.h>
 #include <slang/diagnostics/PreprocessorDiags.h>
+#include <slang/driver/SourceLoader.h>
 #include <slang/parsing/Lexer.h>
 #include <slang/parsing/LexerFacts.h>
 #include <slang/parsing/Preprocessor.h>
@@ -36,12 +38,15 @@
 #include <slang/util/LanguageVersion.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <cctype>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <system_error>
 #include <utility>
 
@@ -357,7 +362,7 @@ bool reportSlangDiagnostics(const slang::Diagnostics& diags, const slang::Source
 /// from Chinese Windows editors, Latin-1, UTF-16) are decoded and handed to
 /// slang as UTF-8 under the path slang caches files by, so slang reads the
 /// decoded text instead of warning about every comment.
-void preloadNonUtf8(const std::vector<std::string>& paths, const std::vector<std::filesystem::path>& includeDirs,
+void preloadNonUtf8(const FrontendInput& input, const std::vector<std::string>& paths,
                     slang::SourceManager& sm, DiagnosticSink& sink,
                     std::map<std::string, std::string>* includedBy = nullptr,
                     const std::map<std::string, std::string>* overrides = nullptr) {
@@ -374,7 +379,7 @@ void preloadNonUtf8(const std::vector<std::string>& paths, const std::vector<std
         const std::string key = slang::getU8Str(ec ? file : canonical);
         if (!visited.insert(key).second)
             continue;
-        auto text = readSourceText(file);
+        auto text = readSourceText(file, input.frontendInputs);
         if (!text)
             continue;
         if (overrides) {
@@ -396,7 +401,7 @@ void preloadNonUtf8(const std::vector<std::string>& paths, const std::vector<std
         for (std::sregex_iterator it(text->utf8.begin(), text->utf8.end(), includeRe), end; it != end; ++it) {
             const std::filesystem::path inc = fromUtf8((*it)[1].str());
             std::vector<std::filesystem::path> candidates{file.parent_path() / inc};
-            for (const auto& d : includeDirs)
+            for (const auto& d : input.includeDirs)
                 candidates.push_back(d / inc);
             for (const auto& c : candidates)
                 if (std::filesystem::is_regular_file(c, ec)) {
@@ -408,6 +413,45 @@ void preloadNonUtf8(const std::vector<std::string>& paths, const std::vector<std
                     break;
                 }
         }
+    }
+}
+
+void mapSystemVerilogKeywords(slang::parsing::PreprocessorOptions& options, const FrontendInput& input,
+                              const std::vector<std::string>& patterns,
+                              const std::map<std::string, std::string>& includedBy) {
+    using KeywordVersion = slang::parsing::KeywordVersion;
+    std::map<std::string, KeywordVersion> versions;
+    for (const auto& pattern : patterns)
+        versions[pattern] = (pattern.ends_with(".v") || pattern.ends_with(".V")) && !input.verilogFilesSystemVerilog
+                                ? KeywordVersion::v1364_2005
+                                : KeywordVersion::v1800_2017;
+    // Includes take the keywords of the file that first includes them.
+    const auto versionOf = [&](const auto& self, const std::string& file, int depth) -> KeywordVersion {
+        if (const auto it = versions.find(file); it != versions.end())
+            return it->second;
+        const auto parent = includedBy.find(file);
+        if (parent == includedBy.end() || depth > 64)
+            return KeywordVersion::v1800_2017;
+        return versions[file] = self(self, parent->second, depth + 1);
+    };
+    for (const auto& [file, parent] : includedBy)
+        (void)versionOf(versionOf, file, 0);
+    for (const auto& [file, version] : versions)
+        options.keywordMapping.emplace_back(file, version);
+}
+
+std::optional<std::string> keywordPattern(const std::filesystem::path& canonical, DiagnosticSink& sink) {
+    // Slang uses native-format canonical paths for keyword mappings. On Windows
+    // a path outside the ANSI code page may not be convertible to this format.
+    try {
+        return canonical.string();
+    }
+    catch (const std::exception&) {
+        sink.report({"FE-KEYWORD-MAPPING", Severity::Warning,
+                     "cannot apply Verilog keyword restrictions to '" + toUtf8(canonical) +
+                         "' (path not representable in the system code page)",
+                     {}, {}});
+        return std::nullopt;
     }
 }
 
@@ -639,7 +683,8 @@ std::optional<SourceEdit> variableRangeEdit(const slang::SourceManager& sm, slan
                       convertLocation(sm, slang::SourceLocation(loc.buffer(), nameBegin))};
 }
 
-std::vector<SourceEdit> quartusCompatEdits(const slang::Diagnostics& diags, const slang::syntax::SyntaxTree& tree,
+std::vector<SourceEdit> quartusCompatEdits(const slang::Diagnostics& diags,
+                                           std::span<const std::shared_ptr<slang::syntax::SyntaxTree>> trees,
                                            const slang::SourceManager& sm, const sast::RootSymbol& root) {
     using namespace slang::syntax;
     std::vector<SourceEdit> edits;
@@ -791,7 +836,8 @@ std::vector<SourceEdit> quartusCompatEdits(const slang::Diagnostics& diags, cons
                 if (const auto* c = node.childNode(i))
                     walk(*c);
         };
-        walk(tree.root());
+        for (const auto& tree : trees)
+            walk(tree->root());
         std::set<std::pair<std::uint32_t, std::size_t>> done;
         for (const auto& [buffer, list] : netUses)
             for (const auto& [offset, name] : list) {
@@ -901,7 +947,8 @@ std::vector<SourceEdit> quartusCompatEdits(const slang::Diagnostics& diags, cons
                 if (const auto* c = node.childNode(i))
                     walkModules(*c);
         };
-        walkModules(tree.root());
+        for (const auto& tree : trees)
+            walkModules(tree->root());
     }
     // ---- $size of an instance array (taxi: .PORTS($size(xfcp_sw_us)) with taxi_axis_if xfcp_sw_us[2]()):
     // Vivado evaluates it, slang does not take an instance array as a value. The call is replaced by the
@@ -1039,7 +1086,8 @@ std::vector<SourceEdit> quartusCompatEdits(const slang::Diagnostics& diags, cons
                 if (const auto* c = node.childNode(i))
                     walkPorts(*c);
         };
-        walkPorts(tree.root());
+        for (const auto& tree : trees)
+            walkPorts(tree->root());
     }
     // ---- names of generate blocks used in the enclosing module: their declarations are moved out ----
     if (!undeclared.empty()) {
@@ -1137,11 +1185,12 @@ std::vector<SourceEdit> quartusCompatEdits(const slang::Diagnostics& diags, cons
 
 class InstanceCollector {
 public:
-    explicit InstanceCollector(const slang::SourceManager& sm) : sm_(sm) {}
+    InstanceCollector(const slang::SourceManager& sm, const FrontendInput& input) : sm_(sm), input_(input) {}
 
     std::size_t count() const noexcept { return count_; }
 
     InstanceInfo makeInstance(const sast::InstanceSymbol& inst, std::string_view parentPath) {
+        input_.checkpoint();
         InstanceInfo info;
         info.hierPath = inst.getHierarchicalPath();
         // Display name relative to the parent instance, so generate scopes
@@ -1169,6 +1218,7 @@ private:
 
     void collectSymbol(const sast::Symbol& sym, std::string_view parentPath,
                        std::vector<InstanceInfo>& out) {
+        input_.checkpoint();
         switch (sym.kind) {
             case sast::SymbolKind::Instance:
                 out.push_back(makeInstance(sym.as<sast::InstanceSymbol>(), parentPath));
@@ -1193,6 +1243,7 @@ private:
     }
 
     const slang::SourceManager& sm_;
+    const FrontendInput& input_;
     std::size_t count_ = 0;
 };
 
@@ -1204,36 +1255,32 @@ Result<FrontendOutput> SlangFrontend::elaborate(const FrontendInput& input, Diag
 
 Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, DiagnosticSink& sink,
                                                 const VerilogMixedOptions* mixed) {
-    if (input.sourceFiles.empty()) {
+    input.checkpoint();
+    const auto& search = input.verilogLibrarySearch;
+    if (input.sourceFiles.empty() && input.verilogLibraryFiles.empty() &&
+        (search.directories.empty() || input.top.empty())) {
         return Diagnostic{"FE-NO-SOURCES", Severity::Error, "no HDL source files were given", {}, {}};
     }
 
     // Check files up front so a missing file gets a precise diagnostic.
     std::vector<std::string> paths;
     std::vector<std::string> keywordPatterns;
-    for (const auto& file : input.sourceFiles) {
+    auto sourcePaths = input.sourceFiles;
+    sourcePaths.insert(sourcePaths.end(), input.verilogLibraryFiles.begin(), input.verilogLibraryFiles.end());
+    for (const auto& file : sourcePaths) {
+        input.checkpoint();
+        if (auto error = checkSourceFile(file))
+            return std::move(*error);
         std::error_code ec;
-        if (!std::filesystem::is_regular_file(file, ec)) {
-            return Diagnostic{"FE-FILE-NOT-FOUND", Severity::Error,
-                              "source file not found: " + toUtf8(file), {}, {}};
-        }
-        auto canonical = std::filesystem::weakly_canonical(std::filesystem::absolute(file, ec), ec);
+        const auto absolute = std::filesystem::absolute(file, ec);
+        if (ec)
+            return sourceFileReadError(file, ec.message());
+        const auto canonical = std::filesystem::weakly_canonical(absolute, ec);
+        if (ec)
+            return sourceFileReadError(file, ec.message());
         paths.push_back(toUtf8(canonical));
-        // slang matches keyword mappings against its own weakly-canonical,
-        // native-format path of each buffer, so use the same form here.
-        // On Windows, path::string() uses the ANSI code page (as slang does
-        // when it converts the pattern back) and throws if a character is
-        // not representable; fall back to the default keyword set then.
-        try {
-            keywordPatterns.push_back(canonical.string());
-        }
-        catch (const std::exception&) {
-            sink.report({"FE-KEYWORD-MAPPING", Severity::Warning,
-                         "cannot apply Verilog keyword restrictions to '" + toUtf8(canonical) +
-                             "' (path not representable in the system code page); "
-                             "1364-2005 keywords are used for this file",
-                         {}, {}});
-        }
+        if (auto pattern = keywordPattern(canonical, sink))
+            keywordPatterns.push_back(std::move(*pattern));
     }
     for (const auto& dir : input.includeDirs) {
         std::error_code ec;
@@ -1242,6 +1289,20 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
                          "include directory not found: " + toUtf8(dir), {}, {}});
         }
     }
+
+    std::vector<std::filesystem::path> searchDirectories;
+    for (const auto& dir : search.directories) {
+        input.checkpoint();
+        std::error_code ec;
+        if (std::filesystem::is_directory(dir, ec))
+            searchDirectories.push_back(dir);
+        else
+            sink.report({"FE-LIBDIR-NOT-FOUND", Severity::Warning,
+                         "cannot search Verilog library directory: " + toUtf8(dir), {toUtf8(dir)}, {}});
+    }
+    const std::array<std::string, 2> defaultExtensions{".v", ".sv"};
+    const std::span<const std::string> extensions = search.extensions.empty()
+        ? std::span<const std::string>(defaultExtensions) : std::span<const std::string>(search.extensions);
 
     slang::parsing::PreprocessorOptions ppOptions;
     slang::ast::CompilationOptions compOptions;
@@ -1312,35 +1373,18 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
     const auto basePpOptions = ppOptions;
     std::unique_ptr<slang::SourceManager> sourceManagerOwner;
     std::unique_ptr<sast::Compilation> compilationOwner;
+    std::vector<std::filesystem::path> searchedFiles;
     for (int pass = 0;; ++pass) {
+        input.checkpoint();
     ppOptions = basePpOptions;
     sourceManagerOwner = std::make_unique<slang::SourceManager>();
     auto& sourceManager = *sourceManagerOwner;
     CollectingDiagnosticSink silent;
     std::map<std::string, std::string> includedBy;
-    preloadNonUtf8(paths, input.includeDirs, sourceManager, pass ? silent : sink,
+    preloadNonUtf8(input, paths, sourceManager, pass ? silent : sink,
                    svKeywordMapping ? &includedBy : nullptr, &overrides);
-    if (svKeywordMapping) {
-        std::map<std::string, slang::parsing::KeywordVersion> version;
-        for (const auto& p : keywordPatterns)
-            version[p] = (p.ends_with(".v") || p.ends_with(".V")) && !input.verilogFilesSystemVerilog
-                             ? slang::parsing::KeywordVersion::v1364_2005
-                             : slang::parsing::KeywordVersion::v1800_2017;
-        // an include takes the keywords of the file that first includes it
-        std::function<slang::parsing::KeywordVersion(const std::string&, int)> of =
-            [&](const std::string& f, int depth) -> slang::parsing::KeywordVersion {
-            if (auto it = version.find(f); it != version.end())
-                return it->second;
-            auto by = includedBy.find(f);
-            if (by == includedBy.end() || depth > 64)
-                return slang::parsing::KeywordVersion::v1800_2017;
-            return version[f] = of(by->second, depth + 1);
-        };
-        for (const auto& [inc, by] : includedBy)
-            (void)of(inc, 0);
-        for (const auto& [f, v] : version)
-            ppOptions.keywordMapping.emplace_back(f, v);
-    }
+    if (svKeywordMapping)
+        mapSystemVerilogKeywords(ppOptions, input, keywordPatterns, includedBy);
 
     slang::Bag options;
     options.set(ppOptions);
@@ -1357,21 +1401,194 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
     lexOptions.commentHandlers["rtl_synthesis"]["off"] = {slang::parsing::CommentHandler::TranslateOff, "on"};
     options.set(lexOptions);
     options.set(compOptions);
-    std::vector<std::string_view> pathViews(paths.begin(), paths.end());
-    // All files form one compilation unit (macros flow from earlier files to
-    // later ones), matching the behaviour of FPGA vendor tools.
-    auto treeOrError = slang::syntax::SyntaxTree::fromFiles(pathViews, sourceManager, options);
-    if (!treeOrError) {
-        const auto& [ec, path] = treeOrError.error();
-        return Diagnostic{"FE-FILE-READ", Severity::Error,
-                          "cannot read '" + std::string(path) + "': " + ec.message(), {}, {}};
+    const std::vector<std::string_view> pathViews(paths.begin(), paths.end());
+    const std::span<const std::string_view> allPaths(pathViews);
+    const auto directPaths = allPaths.first(input.sourceFiles.size());
+    const auto libraryPaths = allPaths.subspan(input.sourceFiles.size());
+    // Slang also resolves includes that the encoding pre-scan cannot see,
+    // such as names supplied by macros. Keep their paths across retries.
+    const auto recordInputs = [&] {
+        if (input.frontendInputs) {
+            for (const auto buffer : sourceManager.getAllBuffers()) {
+                const auto& path = sourceManager.getFullPath(buffer);
+                if (path.is_absolute())
+                    input.frontendInputs->insert(path);
+            }
+        }
+    };
+    slang::driver::SourceLoader::SyntaxTreeList trees;
+    const auto addTree = [&](slang::syntax::SyntaxTree::TreeOrError tree, bool library) -> std::optional<Diagnostic> {
+        if (!tree) {
+            recordInputs();
+            const auto& [error, path] = tree.error();
+            return sourceFileReadError(fromUtf8(path), error.message());
+        }
+        (*tree)->isLibraryUnit = library;
+        trees.push_back(std::move(*tree));
+        return std::nullopt;
+    };
+    // Direct sources share preprocessor state. Each -v input has its own compilation unit.
+    if (!directPaths.empty())
+        if (auto error = addTree(slang::syntax::SyntaxTree::fromFiles(directPaths, sourceManager, options), false))
+            return std::move(*error);
+    if (!libraryPaths.empty()) {
+        std::set<std::string_view> loaded(directPaths.begin(), directPaths.end());
+        for (const auto path : libraryPaths) {
+            input.checkpoint();
+            if (loaded.insert(path).second)
+                if (auto error = addTree(slang::syntax::SyntaxTree::fromFile(path, sourceManager, options), true))
+                    return std::move(*error);
+        }
     }
-
+    searchedFiles.clear();
+    if (!searchDirectories.empty()) {
+        std::set<std::filesystem::path> units(sourcePaths.begin(), sourcePaths.end());
+        for (const auto& path : paths)
+            units.insert(fromUtf8(path));
+        auto searchOptions = options;
+        auto& searchPp = searchOptions.insertOrGet<slang::parsing::PreprocessorOptions>();
+        std::optional<Diagnostic> searchError;
+        // Basic VHDL identifiers are case insensitive, even on a case-sensitive
+        // volume. Index names lazily and only open files selected for elaboration.
+        const auto folded = [](std::string value) {
+            for (auto& c : value)
+                if (c >= 'A' && c <= 'Z')
+                    c = static_cast<char>(c - 'A' + 'a');
+            return value;
+        };
+        using DirectoryIndex = std::multimap<std::string, std::filesystem::path>;
+        std::map<std::filesystem::path, DirectoryIndex> indexes;
+        const auto lookupVhdl = [&](const std::filesystem::path& dir, const std::string& filename)
+            -> std::filesystem::path {
+            auto [index, inserted] = indexes.try_emplace(dir);
+            if (inserted) {
+                std::error_code ec;
+                for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+                    input.checkpoint();
+                    index->second.emplace(folded(toUtf8(it->path().filename())), it->path());
+                }
+                if (ec) {
+                    searchError = detail::sourceFileReadError(dir, ec.message());
+                    return {};
+                }
+            }
+            const auto [first, last] = index->second.equal_range(folded(filename));
+            if (first == last)
+                return {};
+            if (std::next(first) != last) {
+                searchError = Diagnostic{"FE-LIBRARY-AMBIGUOUS", Severity::Error,
+                    "multiple files match VHDL library lookup '" + filename + "' ignoring case in " + toUtf8(dir),
+                    {toUtf8(dir)}, {}};
+                return {};
+            }
+            return first->second;
+        };
+        // Slang invokes this callback serially. Each buffer is parsed with the
+        // mapping for its own compilation unit immediately after the callback.
+        const auto findLibrary = [&](std::string_view name, bool vhdl) -> slang::SourceBuffer {
+            input.checkpoint();
+            if (searchError || name.empty() || name == "." || name == ".." ||
+                name.find_first_of("/\\:") != std::string_view::npos)
+                return {};
+            for (const auto& dir : searchDirectories) {
+                for (const auto& ext : extensions) {
+                    const auto filename = std::string(name) + ext;
+                    const auto candidate = vhdl ? lookupVhdl(dir, filename) : dir / fromUtf8(filename);
+                    if (searchError)
+                        return {};
+                    if (candidate.empty())
+                        continue;
+                    std::error_code ec;
+                    const auto status = std::filesystem::status(candidate, ec);
+                    if (status.type() == std::filesystem::file_type::not_found ||
+                        ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory)
+                        continue;
+                    if (ec || !std::filesystem::is_regular_file(status)) {
+                        searchError = detail::sourceFileReadError(candidate, ec ? ec.message() : "expected a regular HDL file");
+                        return {};
+                    }
+                    const auto canonical = std::filesystem::canonical(candidate, ec);
+                    if (ec) {
+                        searchError = detail::sourceFileReadError(candidate, ec.message());
+                        return {};
+                    }
+                    if (!units.insert(canonical).second)
+                        return {};
+                    if (input.frontendInputs)
+                        input.frontendInputs->insert(candidate);
+                    std::map<std::string, std::string> libraryIncludes;
+                    preloadNonUtf8(input, {toUtf8(canonical)}, sourceManager, pass ? silent : sink,
+                                   svKeywordMapping ? &libraryIncludes : nullptr, &overrides);
+                    std::vector<std::string> patterns;
+                    if (auto pattern = keywordPattern(canonical, pass ? silent : sink))
+                        patterns.push_back(std::move(*pattern));
+                    searchPp.keywordMapping.clear();
+                    if (svKeywordMapping)
+                        mapSystemVerilogKeywords(searchPp, input, patterns, libraryIncludes);
+                    else if (!patterns.empty())
+                        searchPp.keywordMapping.emplace_back(patterns.front(),
+                            input.language == LanguageStd::Verilog2001
+                                ? slang::parsing::KeywordVersion::v1364_2001
+                                : slang::parsing::KeywordVersion::v1364_2005);
+                    if (auto buffer = sourceManager.readSource(canonical)) {
+                        searchedFiles.push_back(canonical);
+                        return *buffer;
+                    }
+                    else {
+                        searchError = detail::sourceFileReadError(candidate, buffer.error().message());
+                        return {};
+                    }
+                }
+            }
+            return {};
+        };
+        const bool searchTop = !input.top.empty() &&
+            (!mixed || std::ranges::find(mixed->tops, input.top) != mixed->tops.end());
+        const bool searchVhdl = mixed && !mixed->libraryLookups.empty();
+        if (searchTop || searchVhdl) {
+            std::set<std::string> declared;
+            bool topDeclared = false;
+            const auto recordDeclaration = [&](std::string_view name) {
+                topDeclared |= name == input.top;
+                if (searchVhdl)
+                    declared.insert(folded(std::string(name)));
+            };
+            for (const auto& tree : trees)
+                tree->getMetadata().visitDeclaredSymbols(recordDeclaration);
+            const auto seed = [&](const std::string& name, bool vhdl) {
+                if (auto buffer = findLibrary(name, vhdl)) {
+                    auto tree = slang::syntax::SyntaxTree::fromBuffer(buffer, sourceManager, searchOptions);
+                    tree->isLibraryUnit = true;
+                    tree->getMetadata().visitDeclaredSymbols(recordDeclaration);
+                    trees.push_back(std::move(tree));
+                }
+            };
+            if (searchTop && !topDeclared)
+                seed(input.top, false);
+            if (searchVhdl)
+                for (const auto& name : mixed->libraryLookups)
+                    if (!declared.contains(folded(name)))
+                        seed(name, true);
+        }
+        slang::driver::SourceLoader::loadTrees(trees, [&](std::string_view name) {
+            return findLibrary(name, false);
+        }, sourceManager, searchOptions);
+        if (searchError) {
+            recordInputs();
+            return std::move(*searchError);
+        }
+    }
     compilationOwner = std::make_unique<sast::Compilation>(options);
-    compilationOwner->addSyntaxTree(*treeOrError);
+    for (const auto& tree : trees)
+        compilationOwner->addSyntaxTree(tree);
+    recordInputs();
+    input.checkpoint();
     (void)compilationOwner->getRoot();
+    input.checkpoint();
     if (pass < 3) {
-        auto edits = quartusCompatEdits(compilationOwner->getAllDiagnostics(), **treeOrError, sourceManager,
+        const auto& diagnostics = compilationOwner->getAllDiagnostics();
+        input.checkpoint();
+        auto edits = quartusCompatEdits(diagnostics, compilationOwner->getSyntaxTrees(), sourceManager,
                                         compilationOwner->getRoot());
         // per file, from the end: earlier offsets stay valid
         std::ranges::sort(edits, [](const SourceEdit& x, const SourceEdit& y) {
@@ -1409,6 +1626,7 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
                          e.note.empty() ? std::vector<std::string>{} : std::vector<std::string>{e.note}});
 
     const auto& slangDiags = compilation.getAllDiagnostics();
+    input.checkpoint();
     std::vector<UnusedRange> unused;
     for (const auto* def : compilation.getUnreferencedDefinitions()) {
         const auto* syn = def->getSyntax();
@@ -1436,10 +1654,13 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
     std::set<std::string> files;
     for (auto buffer : sourceManager.getAllBuffers()) {
         const auto& full = sourceManager.getFullPath(buffer);
-        if (!full.empty())
+        // Match recordInputs: disk files and decoded file overrides have
+        // absolute paths. Command-line macro buffers have synthetic names.
+        if (full.is_absolute())
             files.insert(toUtf8(full));
     }
     summary.parsedFiles.assign(files.begin(), files.end());
+    summary.searchedVerilogLibraryFiles = std::move(searchedFiles);
 
     for (const auto* sym : compilation.getDefinitions()) {
         if (sym->kind != sast::SymbolKind::Definition)
@@ -1450,13 +1671,13 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
         if (mixed && mixed->moduleParams) {
             auto& names = (*mixed->moduleParams)[std::string(def.name)];
             for (const auto& p : def.parameters)
-                if (!p.isLocalParam && !p.isTypeParam)
+                if (!p.isLocalParam)
                     names.emplace_back(p.name);
         }
     }
     std::ranges::sort(summary.definitions, {}, &DefinitionInfo::name);
 
-    InstanceCollector collector(sourceManager);
+    InstanceCollector collector(sourceManager, input);
     for (const auto* top : root.topInstances)
         summary.topInstances.push_back(collector.makeInstance(*top, {}));
     summary.instanceCount = collector.count();
@@ -1466,13 +1687,16 @@ Result<FrontendOutput> detail::elaborateVerilog(const FrontendInput& input, Diag
                      "RTL extraction skipped because the HDL sources contain errors", {}, {}});
     }
     else {
-        detail::IrBuilder builder(sourceManager, sink);
+        detail::IrBuilder builder(sourceManager, sink, input);
+        if (mixed)
+            builder.setVendorModels(mixed->lenientModules);
         if (mixed) {
-            builder.setForeignDefinitions(mixed->foreignModules, true);
+            builder.setForeignDefinitions(mixed->foreignModules, mixed->vhdlPorts, mixed->vhdlInputWidths);
             builder.setBlackBoxUnknown(mixed->blackBoxUnknown);
         }
         output.design = builder.build(root);
     }
+    input.checkpoint();
     return output;
 }
 

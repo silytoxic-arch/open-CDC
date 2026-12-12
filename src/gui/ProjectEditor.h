@@ -64,9 +64,11 @@ private:
 
     engine::ProjectConfig original_;
     QString baseDir_;
+    QString sourceRoot_;
     QLineEdit* name_;
     QLineEdit* top_;
     QComboBox* language_;
+    QComboBox* constraintDialect_;
     QTableWidget* sources_;
     QListWidget* includeDirs_;
     QTableWidget* defines_;
@@ -76,6 +78,7 @@ private:
     QListWidget* vivadoReports_;
     QListWidget* tclSourceDirs_;
     QListWidget* ipRepos_ = nullptr;
+    QListWidget* vivadoIpClocks_ = nullptr;
     QComboBox* unknownClock_;
     QSpinBox* minStages_;
     QSpinBox* reconvDepth_;

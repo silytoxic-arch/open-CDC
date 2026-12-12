@@ -133,9 +133,25 @@ TEST_CASE("Unknown module instantiation is an error", "[frontend][diag]") {
 
 TEST_CASE("Missing source file yields a frontend error", "[frontend][diag]") {
     test::TempDir dir;
-    auto run = elaborate(singleFile(dir.path() / "nope.v"));
+    const auto file = dir.path() / "nope.v";
+    auto run = elaborate(singleFile(file));
     REQUIRE_FALSE(run.summary.ok());
     CHECK(run.summary.error().code == "FE-FILE-NOT-FOUND");
+    CHECK(run.summary.error().location.file == toUtf8(file));
+}
+
+TEST_CASE("HDL frontends identify non-file inputs with the source path", "[frontend][diag][vhdl]") {
+    test::TempDir dir;
+    for (const auto* name : {"input.sv", "input.vhd"}) {
+        const auto input = dir.path() / name;
+        REQUIRE(fs::create_directory(input));
+        CollectingDiagnosticSink sink;
+        const auto result = makeDefaultFrontend()->elaborate(singleFile(input), sink);
+        REQUIRE_FALSE(result.ok());
+        CHECK(result.error().code == "FE-FILE-READ");
+        CHECK(result.error().message.find("expected a regular HDL file") != std::string::npos);
+        CHECK(result.error().location.file == toUtf8(input));
+    }
 }
 
 TEST_CASE("No sources yields a frontend error", "[frontend][diag]") {
@@ -366,4 +382,22 @@ TEST_CASE("Instance arrays are expanded", "[frontend][hierarchy]") {
     const auto& top = run.summary.value().summary.topInstances.at(0);
     CHECK(top.children.size() == 3);
     CHECK(run.summary.value().summary.instanceCount == 4);
+}
+
+TEST_CASE("Parsed file inventory excludes macro buffers and retains real special filenames", "[frontend][preprocessor]") {
+    test::TempDir dir;
+    const auto header = dir.write("<unnamed_buffer0>", "`define FROM_HEADER 1\n");
+    const auto file = dir.write("top.v", "`include \"<unnamed_buffer0>\"\n"
+        "`ifdef ENABLED\nmodule top(output q); assign q=`FROM_HEADER; endmodule\n`endif\n");
+    auto input = singleFile(file);
+    input.defines = {{"ENABLED", std::nullopt}};
+    SECTION("absolute source") {}
+    SECTION("relative source") { input.sourceFiles = {fs::relative(file, fs::current_path())}; }
+    const auto run = elaborate(input);
+    REQUIRE(run.summary);
+    REQUIRE_FALSE(run.hasErrors());
+    auto expected = std::vector{fs::canonical(header), fs::canonical(file)};
+    std::ranges::sort(expected);
+    CHECK(run.summary.value().summary.parsedFiles == expected);
+    CHECK(run.definitionNames() == std::vector<std::string>{"top"});
 }

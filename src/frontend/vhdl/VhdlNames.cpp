@@ -8,7 +8,9 @@
 #include <cmath>
 #include <functional>
 #include <numeric>
+#include <span>
 #include <unordered_set>
+#include <utility>
 
 namespace opencdc::vhdl {
 
@@ -24,6 +26,48 @@ std::uint64_t arrayLength(const Type& t) {
 bool isRangeChoice(const Expr& e) {
     return e.kind == ExprKind::Range || e.kind == ExprKind::Subtype ||
            (e.kind == ExprKind::Attribute && (e.ident.key == "range" || e.ident.key == "reverse_range"));
+}
+
+std::optional<IntRange> integerBounds(const SVal& value) {
+    if (!value.type || !value.type->isIntegerLike())
+        return std::nullopt;
+    if (value.known() && value.value->kind == Value::Kind::Int)
+        return IntRange{value.value->i, value.value->i, true};
+    const auto& type = *value.type;
+    if (type.kind != TypeKind::Integer || !type.constrained || type.range.isNull() || value.bits.empty() ||
+        std::ranges::any_of(value.bits.chunks(), [](const auto& chunk) {
+            return chunk.isConst() && !chunk.constant.isFullyDefined();
+        }))
+        return std::nullopt;
+    return type.range;
+}
+
+std::optional<bool> compareIntegerBounds(Op op, const SVal& lhs, const SVal& rhs) {
+    if (lhs.known() && rhs.known())
+        return std::nullopt; // Ordinary constant evaluation handles this case.
+    const auto a = integerBounds(lhs);
+    const auto b = integerBounds(rhs);
+    if (!a || !b)
+        return std::nullopt;
+    const auto decided = [](bool alwaysTrue, bool alwaysFalse) -> std::optional<bool> {
+        if (alwaysTrue == alwaysFalse)
+            return std::nullopt;
+        return alwaysTrue;
+    };
+    const auto amin = a->low(), amax = a->high(), bmin = b->low(), bmax = b->high();
+    switch (op) {
+        case Op::Lt: return decided(amax < bmin, amin >= bmax);
+        case Op::Le: return decided(amax <= bmin, amin > bmax);
+        case Op::Gt: return decided(amin > bmax, amax <= bmin);
+        case Op::Ge: return decided(amin >= bmax, amax < bmin);
+        case Op::Eq:
+        case Op::Ne: {
+            const bool equal = amin == amax && amin == bmin && bmin == bmax;
+            const bool disjoint = amax < bmin || bmax < amin;
+            return op == Op::Eq ? decided(equal, disjoint) : decided(disjoint, equal);
+        }
+        default: return std::nullopt;
+    }
 }
 
 } // namespace
@@ -50,6 +94,21 @@ std::optional<std::int64_t> Elaborator::constInt(const Expr& e, Ctx& ctx, const 
     if (!v.known() || v.value->kind != Value::Kind::Int)
         return std::nullopt;
     return v.value->i;
+}
+
+std::optional<std::size_t> Elaborator::arrayAttributeDimension(const Expr& e, const Type& type, Ctx& ctx) {
+    std::int64_t dimension = 1;
+    if (!e.args.empty()) {
+        const SVal value = eval(*e.args.front().actual, ctx, std_.integer);
+        dimension = value.known() && value.type->isIntegerLike() && value.value->kind == Value::Kind::Int
+                        ? value.value->i : 0;
+    }
+    if (dimension < 1 || static_cast<std::uint64_t>(dimension) > type.indexRanges.size()) {
+        error("VHDL-ATTRIBUTE", "'" + e.ident.text + " requires a static integer dimension in 1 to " +
+                                    std::to_string(type.indexRanges.size()), e.loc);
+        return std::nullopt;
+    }
+    return static_cast<std::size_t>(dimension - 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -91,7 +150,9 @@ SVal Elaborator::indexValue(const SVal& arr, const std::vector<SVal>& idx, Loc l
         const auto off = static_cast<std::uint32_t>((n - 1 - flat) * *ew);
         return makeBits(et, bitsOf(arr, l).extract(off, *ew));
     }
-    if (idx.size() != 1 || !T.indexRanges[0] || !ew) {
+    if (idx.size() > 1)
+        return indexMultidimensional(arr, idx, l);
+    if (idx.empty() || !T.indexRanges[0] || !ew) {
         std::vector<ir::SigSpec> ins{bitsOf(arr, l)};
         for (const auto& i : idx)
             ins.push_back(bitsOf(i, l));
@@ -112,6 +173,134 @@ SVal Elaborator::indexValue(const SVal& arr, const std::vector<SVal>& idx, Loc l
         return SVal{et, std::nullopt, ir::SigSpec::allX(*ew)};
     }
     return makeBits(et, body->ed->emit(std::move(c)));
+}
+
+SVal Elaborator::indexMultidimensional(const SVal& array, const std::vector<SVal>& indices, Loc loc) {
+    const Type& type = *array.type;
+    const Type* element = type.element;
+    const auto elementWidth = bitWidth(*element);
+    auto unsupportedRead = [&](const std::string& reason) {
+        unsupported("IR-UNSUPPORTED-INDEX", reason, loc);
+        std::vector<ir::SigSpec> inputs{bitsOf(array, loc)};
+        for (const auto& index : indices) {
+            if (index.valid())
+                inputs.push_back(bitsOf(index, loc));
+        }
+        return opaque(element, std::move(inputs), reason, loc);
+    };
+    if (!elementWidth || *elementWidth == 0)
+        return unsupportedRead("multidimensional read has no fixed element layout");
+    if (!body || !body->ed) {
+        error("VHDL-NOT-STATIC", "index is not static", loc);
+        return SVal{element, std::nullopt, ir::SigSpec::allX(*elementWidth)};
+    }
+
+    struct DynamicDimension {
+        IntRange bounds;
+        std::uint32_t length;
+        std::uint32_t stride;
+        ir::SigSpec selector;
+        bool isSigned;
+    };
+    std::vector<DynamicDimension> dynamic;
+    std::uint32_t width = *elementWidth;
+    std::uint32_t fixedOffset = 0;
+    std::uint32_t blockWidth = 0;
+    std::size_t innerDynamicCount = 0;
+    for (std::size_t d = indices.size(); d-- > 0;) {
+        const auto& bounds = type.indexRanges[d];
+        const auto& index = indices[d];
+        if (!index.valid())
+            return {};
+        if (!bounds || bounds->isNull()) {
+            error("VHDL-INDEX", "cannot index an unconstrained or empty dimension " + std::to_string(d + 1) +
+                                    " of '" + type.name + "'", loc);
+            return SVal{element, std::nullopt, ir::SigSpec::allX(*elementWidth)};
+        }
+        const auto span = static_cast<std::uint64_t>(bounds->high()) - static_cast<std::uint64_t>(bounds->low());
+        if (span >= kMaxObjectBits || width > kMaxObjectBits / (span + 1))
+            return unsupportedRead("multidimensional read exceeds the supported array width");
+        const auto length = static_cast<std::uint32_t>(span + 1);
+        if (index.known()) {
+            const auto value = index.value->i;
+            if (!bounds->contains(value)) {
+                error("VHDL-INDEX", "index " + std::to_string(value) + " is outside dimension " +
+                                        std::to_string(d + 1) + " of '" + type.name + "'", loc);
+                return SVal{element, std::nullopt, ir::SigSpec::allX(*elementWidth)};
+            }
+            fixedOffset += static_cast<std::uint32_t>(length - 1 - bounds->positionOf(value)) * width;
+            if (blockWidth == 0) {
+                blockWidth = width;
+                innerDynamicCount = dynamic.size();
+            }
+        }
+        else {
+            if (!std::in_range<std::int32_t>(bounds->left) || !std::in_range<std::int32_t>(bounds->right) ||
+                index.type->baseTag() == TypeTag::StdUlogic)
+                return unsupportedRead("multidimensional read cannot represent the selector of dimension " +
+                                       std::to_string(d + 1));
+            auto selector = bitsOf(index, loc);
+            if (selector.empty())
+                return unsupportedRead("multidimensional read has no selector bits for dimension " +
+                                       std::to_string(d + 1));
+            dynamic.push_back({*bounds, length, width, std::move(selector), isSignedInteger(*index.type)});
+        }
+        width *= length;
+    }
+    auto data = bitsOf(array, loc);
+    if (data.width() != width)
+        return unsupportedRead("multidimensional read does not match the available array bits");
+
+    if (blockWidth != 0) {
+        // Restrict fixed axes before emitting dynamic selects. The innermost
+        // fixed axis defines contiguous blocks, visited from LSB to MSB.
+        ir::SigSpec selected;
+        auto chunk = data.chunks().begin();
+        std::uint32_t chunkStart = 0;
+        std::uint32_t blocks = 1;
+        for (std::size_t d = innerDynamicCount; d < dynamic.size(); ++d)
+            blocks *= dynamic[d].length;
+        for (std::uint32_t block = 0; block < blocks; ++block) {
+            checkpoint();
+            auto remaining = block;
+            auto start = fixedOffset;
+            for (std::size_t d = innerDynamicCount; d < dynamic.size(); ++d) {
+                start += (remaining % dynamic[d].length) * dynamic[d].stride;
+                remaining /= dynamic[d].length;
+            }
+            const auto end = start + blockWidth;
+            while (start < end) {
+                const auto chunkEnd = chunkStart + chunk->width;
+                if (start < chunkEnd) {
+                    const auto offset = start - chunkStart;
+                    const auto count = std::min(end, chunkEnd) - start;
+                    if (chunk->isConst())
+                        selected.append({{}, 0, count, chunk->constant.extract(offset, count)});
+                    else
+                        selected.append({chunk->net, chunk->offset + offset, count, {}});
+                    start += count;
+                }
+                if (start >= chunkEnd) {
+                    chunkStart = chunkEnd;
+                    ++chunk;
+                }
+            }
+        }
+        data = std::move(selected);
+    }
+    for (auto dimension = dynamic.rbegin(); dimension != dynamic.rend(); ++dimension) {
+        ir::Cell select;
+        select.kind = ir::CellKind::DynSelect;
+        select.width = data.width() / dimension->length;
+        select.elemWidth = select.width;
+        select.inputs = {std::move(data), std::move(dimension->selector)};
+        select.isSigned = dimension->isSigned;
+        select.rangeLeft = static_cast<std::int32_t>(dimension->bounds.left);
+        select.rangeRight = static_cast<std::int32_t>(dimension->bounds.right);
+        select.origin = srcLoc(loc);
+        data = body->ed->emit(std::move(select));
+    }
+    return makeBits(element, data);
 }
 
 SVal Elaborator::sliceValue(const SVal& arr, const IntRange& r, Loc l) {
@@ -300,37 +489,93 @@ SVal Elaborator::evalAggregate(const Expr& e, Ctx& ctx, const Type* expected) {
         return SVal{};
     }
     const Type& T = *expected;
+    std::span<const ElementAssoc> elements = e.elements;
+    const Expr* othersValue = nullptr;
+    const Expr* othersChoice = nullptr;
+    for (const auto& association : elements)
+        for (const auto& choice : association.choices) {
+            if (choice->kind != ExprKind::Others)
+                continue;
+            if (&association != &elements.back() || association.choices.size() != 1) {
+                error("VHDL-AGGREGATE", "'others' must be the only choice of the final aggregate association",
+                      choice->loc);
+                return {};
+            }
+            othersValue = association.value.get();
+            othersChoice = choice.get();
+        }
+    if (othersChoice)
+        elements = elements.first(elements.size() - 1);
+
     if (T.kind == TypeKind::Record) {
         std::vector<SVal> vals(T.fields.size());
+        std::vector<std::optional<Loc>> assigned(T.fields.size());
+        auto assignField = [&](std::size_t field, const Expr& value, Loc location) {
+            if (assigned[field]) {
+                error("VHDL-AGGREGATE", "record field '" + T.fields[field].display +
+                                           "' is associated more than once", location,
+                      {"first association at " + toString(srcLoc(*assigned[field]))});
+                return false;
+            }
+            assigned[field] = location;
+            vals[field] = eval(value, ctx, T.fields[field].type);
+            return true;
+        };
         std::size_t pos = 0;
-        for (const auto& el : e.elements) {
+        bool named = false;
+        for (const auto& el : elements) {
             if (el.choices.empty()) {
+                if (named) {
+                    error("VHDL-AGGREGATE", "a positional record aggregate association follows a named association",
+                          el.loc);
+                    return {};
+                }
                 if (pos >= T.fields.size()) {
                     error("VHDL-AGGREGATE", "too many elements for record '" + T.name + "'", el.loc);
-                    break;
+                    return {};
                 }
-                vals[pos] = eval(*el.value, ctx, T.fields[pos].type);
-                ++pos;
+                if (!assignField(pos++, *el.value, el.loc))
+                    return {};
                 continue;
             }
+            named = true;
+            const Type* fieldType = nullptr;
             for (const auto& ch : el.choices) {
-                if (ch->kind == ExprKind::Others) {
-                    for (std::size_t k = 0; k < T.fields.size(); ++k)
-                        if (!vals[k].valid())
-                            vals[k] = eval(*el.value, ctx, T.fields[k].type);
-                    continue;
-                }
                 if (ch->kind != ExprKind::Simple) {
                     error("VHDL-AGGREGATE", "record aggregate choices must be field names", ch->loc);
-                    continue;
+                    return {};
                 }
                 auto it = std::ranges::find(T.fields, ch->ident.key, &FieldInfo::key);
                 if (it == T.fields.end()) {
                     error("VHDL-AGGREGATE", "'" + T.name + "' has no field '" + ch->ident.text + "'", ch->loc);
-                    continue;
+                    return {};
                 }
-                const auto k = static_cast<std::size_t>(it - T.fields.begin());
-                vals[k] = eval(*el.value, ctx, T.fields[k].type);
+                if (fieldType && fieldType != &it->type->baseType()) {
+                    error("VHDL-AGGREGATE", "fields in one record aggregate association must have the same type",
+                          ch->loc);
+                    return {};
+                }
+                fieldType = &it->type->baseType();
+                if (!assignField(static_cast<std::size_t>(it - T.fields.begin()), *el.value, ch->loc))
+                    return {};
+            }
+        }
+        if (othersChoice) {
+            const Type* fieldType = nullptr;
+            for (std::size_t k = 0; k < T.fields.size(); ++k) {
+                if (assigned[k])
+                    continue;
+                const auto* type = &T.fields[k].type->baseType();
+                if (fieldType && fieldType != type) {
+                    error("VHDL-AGGREGATE", "fields selected by 'others' must have the same type", othersChoice->loc);
+                    return {};
+                }
+                fieldType = type;
+                assignField(k, *othersValue, othersChoice->loc);
+            }
+            if (!fieldType) {
+                error("VHDL-AGGREGATE", "'others' must select at least one record field", othersChoice->loc);
+                return {};
             }
         }
         bool known = true;
@@ -368,22 +613,28 @@ SVal Elaborator::evalAggregate(const Expr& e, Ctx& ctx, const Type* expected) {
         elemT = types.make(std::move(sub));
     }
     const Type* indexType = T.indexTypes[0];
-    struct Piece {
-        std::int64_t index = 0;
-        SVal value;
+    struct ArrayChoice {
+        IntRange range;
+        const Expr* expression;
+        Loc location;
+        bool isRange;
     };
-    std::vector<std::pair<std::int64_t, SVal>> named;
+    std::vector<ArrayChoice> named;
     std::vector<SVal> positional;
-    const Expr* othersValue = nullptr;
     bool anyNamed = false;
-    for (const auto& el : e.elements) {
+    const bool soleChoice = e.elements.size() == 1 && e.elements.front().choices.size() == 1;
+    for (const auto& el : elements) {
         if (el.choices.empty()) {
             // VHDL-2008: an element may be an array of the aggregate's type
             TypeSet ts = typesOf(*el.value, ctx);
-            if (!ts.accepts(*elemT) && ts.accepts(T) && !ts.anyAggregate) {
-                SVal piece = eval(*el.value, ctx, nullptr);
-                if (piece.valid() && piece.type->isArray()) {
+            if (dims == 1 && !ts.accepts(*elemT) && ts.accepts(T) && !ts.anyAggregate) {
+                SVal piece = eval(*el.value, ctx, &T.baseType());
+                if (piece.valid() && piece.type->isArray() && piece.type->indexRanges[0]) {
                     const auto n = arrayLength(*piece.type);
+                    if (n > kMaxObjectBits || positional.size() > kMaxObjectBits - n) {
+                        error("VHDL-TOO-WIDE", "aggregate exceeds the supported element count", el.loc);
+                        return {};
+                    }
                     for (std::uint64_t k = 0; k < n; ++k) {
                         SVal ix = makeConst(piece.type->indexTypes[0],
                                             Value::integer(piece.type->indexRanges[0]->indexAt(k)));
@@ -392,61 +643,42 @@ SVal Elaborator::evalAggregate(const Expr& e, Ctx& ctx, const Type* expected) {
                 }
                 continue;
             }
+            if (positional.size() == kMaxObjectBits) {
+                error("VHDL-TOO-WIDE", "aggregate exceeds the supported element count", el.loc);
+                return {};
+            }
             positional.push_back(eval(*el.value, ctx, elemT));
             continue;
         }
         for (const auto& ch : el.choices) {
-            if (ch->kind == ExprKind::Others) {
-                othersValue = el.value.get();
-                continue;
-            }
             anyNamed = true;
+            std::optional<IntRange> range;
             if (isRangeChoice(*ch)) {
-                auto r = discreteRange(*ch, ctx);
-                if (!r)
+                range = discreteRange(*ch, ctx);
+                if (!range)
                     continue;
-                // VHDL-2008: with a range choice the value may be an array of
-                // the aggregate's type, giving one element per index of the range
-                TypeSet ts = typesOf(*el.value, ctx);
-                if (dims == 1 && !ts.accepts(*elemT) && ts.accepts(T) && !ts.anyAggregate) {
-                    SVal piece = eval(*el.value, ctx, nullptr);
-                    if (!piece.valid() || !piece.type->isArray() || !piece.type->indexRanges[0])
-                        continue;
-                    if (arrayLength(*piece.type) != r->length()) {
-                        error("VHDL-LENGTH", "aggregate element has " + std::to_string(arrayLength(*piece.type)) +
-                                                 " element(s), its choice " + std::to_string(r->length()),
-                              el.loc);
-                        continue;
-                    }
-                    for (std::uint64_t k = 0; k < r->length(); ++k) {
-                        SVal ix = makeConst(piece.type->indexTypes[0],
-                                            Value::integer(piece.type->indexRanges[0]->indexAt(k)));
-                        named.emplace_back(r->indexAt(k), indexValue(piece, {ix}, el.loc));
-                    }
-                    continue;
-                }
-                SVal v = eval(*el.value, ctx, elemT);
-                for (std::uint64_t k = 0; k < r->length(); ++k)
-                    named.emplace_back(r->indexAt(k), v);
-                continue;
             }
-            // a discrete subtype name used as a choice
-            if (ch->kind == ExprKind::Simple || ch->kind == ExprKind::Selected) {
+            else if (ch->kind == ExprKind::Simple || ch->kind == ExprKind::Selected) {
+                // A discrete subtype name is also a range choice.
                 auto syms = resolveName(*ch, ctx, true);
-                if (!syms.empty() && syms.front()->kind == SymKind::Type && syms.front()->type->isDiscrete()) {
-                    const IntRange r = syms.front()->type->range;
-                    SVal v = eval(*el.value, ctx, elemT);
-                    for (std::uint64_t k = 0; k < r.length(); ++k)
-                        named.emplace_back(r.indexAt(k), v);
+                if (!syms.empty() && syms.front()->kind == SymKind::Type && syms.front()->type->isDiscrete())
+                    range = syms.front()->type->range;
+            }
+            if (range) {
+                if (range->isNull() && !soleChoice) {
+                    error("VHDL-AGGREGATE", "a null range must be the sole choice in an array aggregate", ch->loc);
+                    return {};
+                }
+                named.push_back({*range, el.value.get(), ch->loc, true});
+            }
+            else {
+                auto i = constInt(*ch, ctx, indexType);
+                if (!i) {
+                    error("VHDL-AGGREGATE", "aggregate choice is not static", ch->loc);
                     continue;
                 }
+                named.push_back({IntRange{*i, *i, true}, el.value.get(), ch->loc, false});
             }
-            auto i = constInt(*ch, ctx, indexType);
-            if (!i) {
-                error("VHDL-AGGREGATE", "aggregate choice is not static", ch->loc);
-                continue;
-            }
-            named.emplace_back(*i, eval(*el.value, ctx, elemT));
         }
     }
     if (anyNamed && !positional.empty()) {
@@ -455,8 +687,13 @@ SVal Elaborator::evalAggregate(const Expr& e, Ctx& ctx, const Type* expected) {
     }
     // bounds
     IntRange r;
+    const bool nullChoice = named.size() == 1 && named.front().range.isNull();
     if (T.indexRanges[0]) {
         r = *T.indexRanges[0];
+        if (nullChoice && !r.isNull()) {
+            error("VHDL-LENGTH", "null aggregate cannot fill a nonempty array", named.front().location);
+            return {};
+        }
     }
     else if (othersValue) {
         error("VHDL-AGGREGATE", "'others' in an aggregate of unconstrained type '" + T.name + "' needs a constrained context",
@@ -469,24 +706,35 @@ SVal Elaborator::evalAggregate(const Expr& e, Ctx& ctx, const Type* expected) {
         const auto n = static_cast<std::int64_t>(positional.size());
         r = asc ? IntRange{left, left + n - 1, true} : IntRange{left, left - n + 1, false};
     }
+    else if (named.empty()) {
+        error("VHDL-AGGREGATE", "cannot determine the bounds of an unconstrained aggregate with no resolved indices",
+              e.loc);
+        return SVal{};
+    }
+    else if (nullChoice) {
+        r = named.front().range;
+    }
     else {
-        std::int64_t lo = named.front().first;
-        std::int64_t hi = lo;
-        for (const auto& [i, v] : named) {
-            lo = std::min(lo, i);
-            hi = std::max(hi, i);
+        std::int64_t lo = named.front().range.low();
+        std::int64_t hi = named.front().range.high();
+        for (const auto& choice : named) {
+            lo = std::min(lo, choice.range.low());
+            hi = std::max(hi, choice.range.high());
         }
         const bool asc = indexType->constrained ? indexType->range.ascending : true;
         r = asc ? IntRange{lo, hi, true} : IntRange{hi, lo, false};
     }
-    const std::uint64_t n = r.length();
-    if (n > kMaxObjectBits) {
-        error("VHDL-TOO-WIDE", "aggregate of " + std::to_string(n) + " elements (more than " +
-                                   std::to_string(kMaxObjectBits) + ")",
+    // Subtract in unsigned arithmetic so extreme, individually valid bounds
+    // cannot overflow before the size limit is checked.
+    if (!r.isNull() && static_cast<std::uint64_t>(r.high()) - static_cast<std::uint64_t>(r.low()) >= kMaxObjectBits) {
+        error("VHDL-TOO-WIDE", "aggregate of more than " + std::to_string(kMaxObjectBits) + " elements",
               e.loc);
         return SVal{};
     }
+    const std::uint64_t n = r.length();
     std::vector<SVal> slots(n);
+    std::vector<Loc> rowLocations(dims > 1 ? n : 0, e.loc);
+    std::vector<const Loc*> assigned(anyNamed ? n : 0, nullptr);
     if (!anyNamed) {
         if (positional.size() > n || (positional.size() < n && !othersValue)) {
             error("VHDL-LENGTH", "aggregate has " + std::to_string(positional.size()) + " element(s), '" + T.name +
@@ -494,30 +742,78 @@ SVal Elaborator::evalAggregate(const Expr& e, Ctx& ctx, const Type* expected) {
                   e.loc);
             return SVal{};
         }
-        for (std::size_t k = 0; k < positional.size(); ++k)
+        for (std::size_t k = 0; k < positional.size(); ++k) {
             slots[k] = std::move(positional[k]);
+            if (dims > 1)
+                rowLocations[k] = elements[k].loc;
+        }
     }
     else {
-        for (auto& [i, v] : named) {
-            if (!r.contains(i)) {
-                error("VHDL-AGGREGATE", "aggregate index " + std::to_string(i) + " is outside the range of '" +
-                                            T.name + "'",
-                      e.loc);
+        for (const auto& choice : named) {
+            if (choice.range.isNull())
                 continue;
+            for (const auto bound : {choice.range.left, choice.range.right})
+                if (!r.contains(bound)) {
+                    error("VHDL-AGGREGATE", "aggregate index " + std::to_string(bound) + " is outside the range of '" +
+                                                T.name + "'", choice.location);
+                    return {};
+                }
+            const auto count = choice.range.length();
+            // With a range choice, a value of the aggregate's type supplies
+            // its elements in range order instead of broadcasting one value.
+            TypeSet ts;
+            if (dims == 1 && choice.isRange)
+                ts = typesOf(*choice.expression, ctx);
+            const bool spread = dims == 1 && choice.isRange && !ts.accepts(*elemT) &&
+                                ts.accepts(T) && !ts.anyAggregate;
+            const auto* valueType = spread ? types.constrainedArray(&T, {choice.range}) : elemT;
+            auto value = eval(*choice.expression, ctx, valueType);
+            if (spread) {
+                if (!value.valid() || !value.type->isArray() || !value.type->indexRanges[0])
+                    return {};
+                if (arrayLength(*value.type) != count) {
+                    error("VHDL-LENGTH", "aggregate element has " + std::to_string(arrayLength(*value.type)) +
+                                             " element(s), its choice " + std::to_string(count), choice.location);
+                    return {};
+                }
             }
-            slots[r.positionOf(i)] = std::move(v);
+            for (std::uint64_t k = 0; k < count; ++k) {
+                const auto index = choice.range.indexAt(k);
+                const auto slot = r.positionOf(index);
+                if (assigned[slot]) {
+                    error("VHDL-AGGREGATE", "array index " + std::to_string(index) + " is associated more than once",
+                          choice.location, {"first association at " + toString(srcLoc(*assigned[slot]))});
+                    return {};
+                }
+                assigned[slot] = &choice.location;
+                if (dims > 1)
+                    rowLocations[slot] = choice.location;
+                if (spread) {
+                    const auto ix = makeConst(value.type->indexTypes[0],
+                                              Value::integer(value.type->indexRanges[0]->indexAt(k)));
+                    slots[slot] = indexValue(value, {ix}, choice.location);
+                }
+                else {
+                    slots[slot] = value;
+                }
+            }
         }
     }
     if (othersValue) {
         SVal ov;
-        for (auto& s : slots) {
-            if (s.valid())
+        for (std::size_t k = 0; k < slots.size(); ++k) {
+            if (anyNamed ? assigned[k] != nullptr : k < positional.size())
                 continue;
             if (!ov.valid())
                 ov = eval(*othersValue, ctx, elemT);
-            s = ov;
+            slots[k] = ov;
+            if (dims > 1)
+                rowLocations[k] = othersChoice->loc;
         }
     }
+    if (dims > 1)
+        return assembleArrayRows(T, *elemT, r, slots, rowLocations, e.loc);
+
     const Type* rt = T.indexRanges[0] ? &T : types.constrainedArray(&T, {r});
     bool known = true;
     const Type* actualElem = nullptr;
@@ -537,18 +833,6 @@ SVal Elaborator::evalAggregate(const Expr& e, Ctx& ctx, const Type* expected) {
         copy.element = actualElem;
         rt = types.make(std::move(copy));
     }
-    if (dims > 1) {
-        // flatten rows
-        if (known) {
-            std::vector<Value> flat;
-            for (auto& s : slots)
-                flat.insert(flat.end(), s.value->elems.begin(), s.value->elems.end());
-            std::vector<IntRange> rr{r};
-            for (std::size_t d = 1; d < dims; ++d)
-                rr.push_back(T.indexRanges[d].value_or(IntRange{0, -1, true}));
-            return makeConst(types.constrainedArray(&T, rr), Value::composite(std::move(flat)));
-        }
-    }
     if (known) {
         std::vector<Value> v;
         v.reserve(slots.size());
@@ -560,6 +844,82 @@ SVal Elaborator::evalAggregate(const Expr& e, Ctx& ctx, const Type* expected) {
     for (std::size_t k = slots.size(); k-- > 0;)
         bits.append(bitsOf(slots[k], e.loc));
     return makeBits(rt, bits);
+}
+
+SVal Elaborator::assembleArrayRows(const Type& expected, const Type& declaredRow, IntRange outer,
+                                  const std::vector<SVal>& rows, const std::vector<Loc>& locations, Loc loc) {
+    for (std::size_t k = 0; k < rows.size(); ++k)
+        if (!rows[k].valid()) {
+            error("VHDL-AGGREGATE", "multidimensional aggregate needs a value for every subaggregate", locations[k]);
+            return {};
+        }
+
+    const Type& first = rows.empty() ? declaredRow : *rows.front().type;
+    const Loc firstLocation = rows.empty() ? loc : locations.front();
+    if (!first.isArray() || first.indexRanges.size() != declaredRow.indexRanges.size() ||
+        !first.isFullyConstrained()) {
+        error("VHDL-AGGREGATE", "cannot determine the inner bounds of multidimensional aggregate '" +
+                                   expected.name + "'", firstLocation);
+        return {};
+    }
+    const auto elemWidth = bitWidth(*first.element);
+    for (std::size_t k = 0; k < rows.size(); ++k) {
+        const Type& row = *rows[k].type;
+        if (row.indexRanges != first.indexRanges) {
+            error("VHDL-AGGREGATE", "subaggregate bounds differ within multidimensional array '" + expected.name + "'",
+                  locations[k], {"first subaggregate at " + toString(srcLoc(firstLocation))});
+            return {};
+        }
+        if (!row.isArray() || &row.element->baseType() != &expected.element->baseType() ||
+            bitWidth(*row.element) != elemWidth) {
+            error("VHDL-AGGREGATE", "incompatible subaggregate element type for '" + expected.name + "'", locations[k]);
+            return {};
+        }
+    }
+
+    std::vector<IntRange> ranges{outer};
+    for (std::size_t d = 0; d < first.indexRanges.size(); ++d) {
+        const auto& actual = *first.indexRanges[d];
+        const auto& constraint = expected.indexRanges[d + 1];
+        if (constraint && constraint->length() != actual.length()) {
+            error("VHDL-LENGTH", "subaggregate length does not match dimension " + std::to_string(d + 2) +
+                                     " of '" + expected.name + "'", firstLocation);
+            return {};
+        }
+        ranges.push_back(constraint.value_or(actual));
+    }
+    const bool empty = std::ranges::any_of(ranges, &IntRange::isNull);
+    std::uint64_t count = empty ? 0 : 1;
+    if (!empty)
+        for (const auto& range : ranges) {
+            const auto span = static_cast<std::uint64_t>(range.high()) - static_cast<std::uint64_t>(range.low());
+            if (span >= kMaxObjectBits || count > kMaxObjectBits / (span + 1)) {
+                error("VHDL-TOO-WIDE", "multidimensional aggregate exceeds the supported element count", loc);
+                return {};
+            }
+            count *= span + 1;
+        }
+    if (!elemWidth || (count && *elemWidth > kMaxObjectBits / count)) {
+        error("VHDL-TOO-WIDE", "multidimensional aggregate has no supported bit layout", loc);
+        return {};
+    }
+    const Type* result = types.constrainedArray(&expected, std::move(ranges));
+    if (!result->element->isFullyConstrained()) {
+        Type resolved = *result;
+        resolved.element = first.element;
+        result = types.make(std::move(resolved));
+    }
+    if (std::ranges::all_of(rows, [](const SVal& row) { return row.known(); })) {
+        std::vector<Value> flat;
+        flat.reserve(count);
+        for (const auto& row : rows)
+            flat.insert(flat.end(), row.value->elems.begin(), row.value->elems.end());
+        return makeConst(result, Value::composite(std::move(flat)));
+    }
+    ir::SigSpec bits;
+    for (auto row = rows.rbegin(); row != rows.rend(); ++row)
+        bits.append(bitsOf(*row, loc));
+    return makeBits(result, bits);
 }
 
 // ---------------------------------------------------------------------------
@@ -597,26 +957,21 @@ SVal Elaborator::evalAttribute(const Expr& e, Ctx& ctx, const Type* expected) {
         SVal v = eval(pre, c2, nullptr);
         return v.type;
     };
-    auto dimArg = [&]() -> std::size_t {
-        if (e.args.empty())
-            return 0;
-        auto d = constInt(*e.args.front().actual, ctx);
-        return d && *d >= 1 ? static_cast<std::size_t>(*d - 1) : 0;
-    };
-
     if (a == "length" || a == "high" || a == "low" || a == "left" || a == "right" || a == "ascending" ||
         a == "range" || a == "reverse_range") {
         const Type* T = prefixType();
         if (!T)
             return SVal{};
         if (T->isArray()) {
-            const std::size_t d = dimArg();
-            if (d >= T->indexRanges.size() || !T->indexRanges[d]) {
+            const auto d = arrayAttributeDimension(e, *T, ctx);
+            if (!d)
+                return SVal{};
+            if (!T->indexRanges[*d]) {
                 error("VHDL-ATTRIBUTE", "'" + e.ident.text + " of an unconstrained array", e.loc);
                 return SVal{};
             }
-            const IntRange& r = *T->indexRanges[d];
-            const Type* it = T->indexTypes[d];
+            const IntRange& r = *T->indexRanges[*d];
+            const Type* it = T->indexTypes[*d];
             if (a == "length")
                 return makeConst(std_.univInt, Value::integer(static_cast<std::int64_t>(r.length())));
             if (a == "ascending")
@@ -625,6 +980,10 @@ SVal Elaborator::evalAttribute(const Expr& e, Ctx& ctx, const Type* expected) {
             return makeConst(it->isIntegerLike() ? std_.univInt : it, Value::integer(v));
         }
         if (T->isScalar()) {
+            if (!e.args.empty()) {
+                error("VHDL-ATTRIBUTE", "'" + e.ident.text + " of a scalar has no dimension parameter", e.loc);
+                return SVal{};
+            }
             if (T->isRealLike()) {
                 const RealRange& r = T->rrange;
                 const double v = a == "high"   ? std::max(r.left, r.right)
@@ -817,7 +1176,8 @@ Symbol* Elaborator::chooseSubprogram(const std::vector<Symbol*>& syms, const std
             for (std::size_t k = 0; k < a->params.size(); ++k)
                 if (a->params[k].type != b->params[k].type)
                     return false;
-            return a->builtin == b->builtin && a->decl == b->decl;
+            return a->builtin == b->builtin && a->decl == b->decl &&
+                   a->genericSubprogram == b->genericSubprogram && a->genericOperator == b->genericOperator;
         };
         std::vector<Fit> uniq;
         for (const auto& f : fits)
@@ -871,6 +1231,15 @@ bool Elaborator::evalArgs(Symbol& sub, const std::vector<Assoc>& args, Ctx& ctx,
 
 SVal Elaborator::callSubprogram(Symbol& sym, std::vector<SVal>& args, std::vector<std::vector<Target>>& outTargets,
                                 const Type* result, Ctx& ctx, Loc l) {
+    if (sym.genericSubprogram || sym.genericOperator != Op::None) {
+        if (ctx.constOnly && sym.isFunction && !sym.pure) {
+            error("VHDL-NOT-STATIC", "impure generic function '" + sym.display + "' used in a static expression", l);
+            return {};
+        }
+        if (sym.genericSubprogram)
+            return callSubprogram(*sym.genericSubprogram, args, outTargets, sym.genericSubprogram->type, ctx, l);
+        return applyPredefined(sym.genericOperator, args, sym.type, ctx, l);
+    }
     if (sym.builtin != Builtin::None || (!sym.decl && sym.paramsResolved)) {
         if (!sym.isFunction && sym.builtin == Builtin::Ignored) {
             // a file read inside a subprogram: the file's contents are not
@@ -918,6 +1287,7 @@ SVal Elaborator::callSubprogram(Symbol& sym, std::vector<SVal>& args, std::vecto
     fctx.scope = fs;
     fctx.constOnly = ctx.constOnly;
     fctx.inlineDepth = ctx.inlineDepth + 1;
+    fctx.unsupportedWait = ctx.unsupportedWait;
     // parameters
     std::vector<int> outObjects(sym.params.size(), -1);
     for (std::size_t k = 0; k < sym.params.size(); ++k) {
@@ -987,6 +1357,8 @@ SVal Elaborator::callSubprogram(Symbol& sym, std::vector<SVal>& args, std::vecto
     execList(sym.body->body, fctx);
     st->alive = savedAlive;
     st->returned = savedReturned;
+    if (fctx.sawUnsupportedWait())
+        return SVal{};
     // copy out parameters back to the actuals
     for (std::size_t k = 0; k < sym.params.size(); ++k) {
         if (outObjects[k] < 0 || outTargets[k].empty())
@@ -1133,7 +1505,8 @@ SVal Elaborator::evalOperator(const Expr& e, Ctx& ctx, const Type* expected) {
         return SVal{expected, std::nullopt, w ? ir::SigSpec::allX(*w) : ir::SigSpec{}};
     }
     std::vector<SVal> args;
-    args.push_back(convert(eval(*e.lhs, ctx, chosen.params[0]), chosen.params[0], ctx, e.loc));
+    const SVal lhs = eval(*e.lhs, ctx, chosen.params[0]);
+    args.push_back(convert(lhs, chosen.params[0], ctx, e.loc));
     // short-circuit boolean and/or (also avoids evaluating guarded expressions)
     if (binary && !chosen.sym && args[0].known() && args[0].type && args[0].type->baseTag() == TypeTag::Boolean) {
         const bool lv = args[0].value->i != 0;
@@ -1142,8 +1515,15 @@ SVal Elaborator::evalOperator(const Expr& e, Ctx& ctx, const Type* expected) {
         if ((op == Op::Nand && !lv) || (op == Op::Nor && lv))
             return makeConst(std_.boolean, Value::integer(lv ? 0 : 1));
     }
-    if (binary)
-        args.push_back(convert(eval(*e.rhs, ctx, chosen.params[1]), chosen.params[1], ctx, e.loc));
+    if (binary) {
+        const SVal rhs = eval(*e.rhs, ctx, chosen.params[1]);
+        args.push_back(convert(rhs, chosen.params[1], ctx, e.loc));
+        // Predefined comparisons are resolved on the base type. Use the
+        // operands' original subtypes to prove comparisons over their ranges.
+        if (!ctx.constOnly && !chosen.sym && chosen.result == std_.boolean && chosen.params[0]->isIntegerLike())
+            if (const auto value = compareIntegerBounds(op, lhs, rhs))
+                return makeConst(std_.boolean, Value::integer(*value));
+    }
     if (std::ranges::any_of(args, [](const SVal& v) { return !v.valid(); })) {
         auto w = chosen.result ? bitWidth(*chosen.result) : std::nullopt;
         return SVal{chosen.result, std::nullopt, w ? ir::SigSpec::allX(*w) : ir::SigSpec{}};
@@ -1255,11 +1635,19 @@ SVal Elaborator::eval(const Expr& e, Ctx& ctx, const Type* expected) {
                 case SymKind::Constant:
                     if (s->deferred && !s->value.valid())
                         for (auto& [key, pkg] : packages)
-                            if (pkg->scope.local(s->key))
+                            if (&pkg->scope == s->declScope) {
                                 elaboratePackageBody(*pkg);
+                                break;
+                            }
                     if (!s->value.valid()) {
                         error("VHDL-NO-VALUE", "constant '" + s->display + "' has no value", e.loc);
                         return SVal{s->type, std::nullopt, {}};
+                    }
+                    if (s->storageScope != (body ? body->storageScope : nullptr) &&
+                        std::ranges::any_of(s->value.bits.chunks(), [](const auto& chunk) { return !chunk.isConst(); })) {
+                        unsupported("IR-UNSUPPORTED-GENERIC-CAPTURE", "constant '" + s->display +
+                                        "' refers to storage of a different VHDL instance", e.loc);
+                        return SVal{s->type, std::nullopt, ir::SigSpec::allX(s->value.bits.width())};
                     }
                     if (s->type && s->value.type != s->type && s->type->isFullyConstrained()) {
                         SVal v = s->value;
@@ -1273,6 +1661,12 @@ SVal Elaborator::eval(const Expr& e, Ctx& ctx, const Type* expected) {
                         error("VHDL-NO-HARDWARE", "'" + s->display + "' (declared in a package) is not supported here",
                               e.loc);
                         return SVal{s->type, std::nullopt, {}};
+                    }
+                    if (s->storageScope != (body ? body->storageScope : nullptr)) {
+                        unsupported("IR-UNSUPPORTED-GENERIC-CAPTURE", "'" + s->display +
+                                        "' belongs to a different VHDL instance", e.loc);
+                        const auto width = s->type ? bitWidth(*s->type).value_or(0) : 0;
+                        return SVal{s->type, std::nullopt, ir::SigSpec::allX(width)};
                     }
                     return readObject(s->object, ctx, e.loc);
                 case SymKind::Alias: {
@@ -1321,6 +1715,73 @@ SVal Elaborator::eval(const Expr& e, Ctx& ctx, const Type* expected) {
 // Targets
 // ---------------------------------------------------------------------------
 
+bool Elaborator::extendIndexedTarget(Target& target, const std::vector<SVal>& indices, Loc loc) {
+    const Type& type = *target.type;
+    const auto elementWidth = bitWidth(*type.element);
+    auto unsupportedTarget = [&](const std::string& reason) {
+        unsupported("IR-UNSUPPORTED-TARGET", reason, loc);
+        return false;
+    };
+    if (!elementWidth || *elementWidth == 0)
+        return unsupportedTarget("indexed assignment has no fixed element layout");
+
+    auto representable = [](const IntRange& range) {
+        return std::in_range<std::int32_t>(range.left) && std::in_range<std::int32_t>(range.right);
+    };
+    std::uint32_t offset = target.dynamic ? target.regionOffset + target.subOffset : target.offset;
+    std::uint32_t stride = *elementWidth;
+    std::vector<Target::IndexedAxis> axes;
+    for (std::size_t d = indices.size(); d-- > 0;) {
+        const auto& range = type.indexRanges[d];
+        const auto& index = indices[d];
+        if (!range || range->isNull()) {
+            error("VHDL-INDEX", "cannot write an element of unconstrained or empty dimension " +
+                                    std::to_string(d + 1) + " of '" + type.name + "'", loc);
+            return false;
+        }
+        const auto span = static_cast<std::uint64_t>(range->high()) - static_cast<std::uint64_t>(range->low());
+        if (span >= kMaxObjectBits || stride > kMaxObjectBits / (span + 1))
+            return unsupportedTarget("indexed assignment exceeds the supported array width");
+
+        if (index.known()) {
+            const auto value = index.value->i;
+            if (!range->contains(value)) {
+                error("VHDL-INDEX", "index " + std::to_string(value) + " is outside dimension " +
+                                        std::to_string(d + 1) + " of '" + type.name + "'", loc);
+                return false;
+            }
+            offset += static_cast<std::uint32_t>(span - range->positionOf(value)) * stride;
+        }
+        else {
+            auto bits = bitsOf(index, loc);
+            if (!representable(*range) || index.type->baseTag() == TypeTag::StdUlogic || bits.empty())
+                return unsupportedTarget("indexed assignment cannot represent the selector of dimension " +
+                                         std::to_string(d + 1));
+            axes.push_back({*range, std::move(bits), stride, isSignedInteger(*index.type)});
+        }
+        stride *= static_cast<std::uint32_t>(span + 1);
+    }
+    if (!target.axes.empty()) {
+        for (auto& axis : target.axes)
+            axes.push_back(std::move(axis));
+    }
+    else if (target.dynamic) {
+        if (target.sliceElement || target.range.isNull() || !representable(target.range) ||
+            !target.indexIsOrdinal || target.index.empty() || target.elemWidth == 0)
+            return unsupportedTarget("indexed assignment cannot represent its outer selector");
+        axes.push_back({target.range, std::move(target.index), target.elemWidth, target.indexSigned});
+    }
+
+    target.axes = std::move(axes);
+    target.dynamic = true;
+    target.regionOffset = offset;
+    target.sub = false;
+    target.subOffset = 0;
+    target.type = type.element;
+    target.width = *elementWidth;
+    return true;
+}
+
 bool Elaborator::targets(const Expr& e, Ctx& ctx, std::vector<Target>& out, const Type** typeOut) {
     auto setType = [&](const Type* t) {
         if (typeOut)
@@ -1339,6 +1800,11 @@ bool Elaborator::targets(const Expr& e, Ctx& ctx, std::vector<Target>& out, cons
             }
             if ((s->kind != SymKind::Signal && s->kind != SymKind::Variable) || s->object < 0) {
                 error("VHDL-TARGET", "'" + s->display + "' cannot be assigned", e.loc);
+                return false;
+            }
+            if (s->storageScope != (body ? body->storageScope : nullptr)) {
+                unsupported("IR-UNSUPPORTED-GENERIC-CAPTURE", "assignment to '" + s->display +
+                                "' in a different VHDL instance", e.loc);
                 return false;
             }
             Target t;
@@ -1516,6 +1982,10 @@ bool Elaborator::targets(const Expr& e, Ctx& ctx, std::vector<Target>& out, cons
             if (std::ranges::all_of(idx, [](const SVal& v) { return v.known(); })) {
                 std::uint64_t flat = 0;
                 for (std::size_t d = 0; d < idx.size(); ++d) {
+                    if (!T->indexRanges[d]) {
+                        error("VHDL-INDEX", "index into an unconstrained assignment target", e.loc);
+                        return false;
+                    }
                     const IntRange& r = *T->indexRanges[d];
                     if (!r.contains(idx[d].value->i)) {
                         error("VHDL-INDEX", "index " + std::to_string(idx[d].value->i) + " outside the range of '" +
@@ -1535,51 +2005,18 @@ bool Elaborator::targets(const Expr& e, Ctx& ctx, std::vector<Target>& out, cons
                 setType(t.type);
                 return true;
             }
-            if (idx.size() != 1) {
-                unsupported("IR-UNSUPPORTED-TARGET", "multi-dimensional target with a variable index", e.loc);
-                return false;
-            }
-            if (t.dynamic) {
-                // a(i)(j): one variable index into the flattened rows,
-                // offset(i) * row length + offset(j) (offsets count elements from the LSB)
-                if (t.sub || !T->indexRanges[0] || ew == 0) {
-                    unsupported("IR-UNSUPPORTED-TARGET", "two variable indexes in one assignment target", e.loc);
+            if (idx.size() != 1 || t.dynamic) {
+                if (!extendIndexedTarget(t, idx, e.loc))
                     return false;
-                }
-                const IntRange& ro = t.range;
-                const IntRange& ri = *T->indexRanges[0];
-                const auto rows = ro.length();
-                const auto cols = ri.length();
-                if (rows * cols > 0x7fffffffULL) {
-                    unsupported("IR-UNSUPPORTED-TARGET", "two variable indexes in one assignment target", e.loc);
-                    return false;
-                }
-                auto k32 = [](std::int64_t v) { return ir::SigSpec::constant(static_cast<std::uint64_t>(v), 32); };
-                auto offsetOf = [&](const ir::SigSpec& index, bool sg, const IntRange& r) {
-                    const ir::SigSpec ix = index.resized(32, sg);
-                    return r.ascending ? cell(ir::CellKind::Sub, {k32(r.right), ix}, 32, e.loc, true)
-                                       : cell(ir::CellKind::Sub, {ix, k32(r.right)}, 32, e.loc, true);
-                };
-                const ir::SigSpec outer = offsetOf(t.index, t.indexSigned, ro);
-                const ir::SigSpec inner = offsetOf(bitsOf(idx[0], e.loc), isSignedInteger(*idx[0].type), ri);
-                Target d = t;
-                d.index = cell(ir::CellKind::Add,
-                               {cell(ir::CellKind::Mul, {outer, k32(static_cast<std::int64_t>(cols))}, 32, e.loc, true),
-                                inner},
-                               32, e.loc, true);
-                d.indexSigned = true;
-                d.elemWidth = ew;
-                d.range = IntRange{static_cast<std::int64_t>(rows * cols) - 1, 0, false};
-                d.type = T->element;
-                d.width = ew;
-                out.push_back(d);
-                setType(d.type);
+                setType(t.type);
+                out.push_back(std::move(t));
                 return true;
             }
             Target d = t;
             d.dynamic = true;
             d.index = bitsOf(idx[0], e.loc);
             d.indexSigned = isSignedInteger(*idx[0].type);
+            d.indexIsOrdinal = idx[0].type->baseTag() != TypeTag::StdUlogic;
             d.elemWidth = ew;
             d.regionOffset = t.offset;
             d.regionWidth = t.width;

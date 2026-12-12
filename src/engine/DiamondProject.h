@@ -14,7 +14,8 @@
 //   of <Options lib="..."/>), not those marked excluded="TRUE";
 // - an IPexpress module (.ipx) by the HDL it generated (its top_level_verilog
 //   or top_level_vhdl file);
-// - the constraints: preference files (.lpf, see constraints/Lpf.h) and
+// - the constraints: one enabled implementation preference file (.lpf),
+//   one enabled Lattice Synthesis Engine constraint file (.ldc) and
 //   Synplify constraints (.sdc, .fdc);
 // - the top: the implementation's top, else its default top, else the source
 //   marked top_module.
@@ -32,7 +33,7 @@ namespace opencdc::engine {
 [[nodiscard]] bool isDiamondProjectFile(const std::filesystem::path& file);
 
 /// The default implementation of the project `file`.
-/// Errors: PRJ-OPEN, PRJ-LDF-PARSE.
+/// Errors: PRJ-OPEN, PRJ-LDF-PARSE, PRJ-LDF-LPF, PRJ-LDF-LDC.
 [[nodiscard]] Result<ProjectConfig> projectFromLdfFile(const std::filesystem::path& file);
 
 /// The same from the text of `ldfFile` (paths resolve against its directory).

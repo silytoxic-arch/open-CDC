@@ -1,5 +1,7 @@
 #include "rules/RuleEngine.h"
 
+#include "constraints/Sdc.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -37,6 +39,15 @@ std::string crossingText(const CdcPath& p) {
     return s;
 }
 
+std::optional<std::string> earlyOutputEvidence(const CdcPath& path, const RuleContext& ctx) {
+    const auto* output = ctx.cdc.observedOutputFor(path);
+    if (!output || output->stages.size() >= ctx.options.minSyncStages)
+        return std::nullopt;
+    return "Top-level output '" + output->name + "' reads '" + output->stages.back().name +
+           "' at stage " + std::to_string(output->stages.size()) +
+           " (minimum " + std::to_string(ctx.options.minSyncStages) + ")";
+}
+
 class Cdc001 final : public IRule {
 public:
     const RuleMeta& meta() const override {
@@ -58,7 +69,7 @@ public:
         return m;
     }
     std::optional<RuleHit> check(const CdcPath& p, const RuleContext&) const override {
-        if (p.pin == Pin::AsyncReset || p.width != 1 || p.syncType != SyncType::None)
+        if (p.pin == Pin::AsyncReset || std::max(p.width, p.endpointGroupWidth) != 1 || p.syncType != SyncType::None)
             return std::nullopt;
         return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::Violation,
                        "unsynchronized single-bit crossing " + crossingText(p));
@@ -70,36 +81,49 @@ public:
     const RuleMeta& meta() const override {
         static const RuleMeta m{
             "CDC-002",
-            "Crossing passes only one synchronizer stage",
-            "Detect crossings that are captured by a single destination flop whose output is used directly, or "
-            "whose first synchronizer stage also feeds other logic. One stage leaves too little time for "
-            "metastability to resolve.",
-            "Single-bit crossing captured directly (wire or inverter) by a destination register when the flop chain "
-            "is shorter than the configured minimum (default 2), or a recognized chain whose first stage has extra "
-            "fanout.",
+            "Crossing is used before the required synchronizer depth",
+            "Detect crossings whose synchronizer feeds other logic or a top-level output before the required number "
+            "of stages. Early readers get less time for metastability to resolve.",
+            "Chains shorter than the configured minimum, single-bit first-stage register fanout, and early "
+            "intermediate-stage register or top-level output readers on scalar and multi-bit paths.",
             Severity::Warning,
             "A destination register used only as the first stage of a hand-written synchronizer in another module is "
             "still recognized (the chain is followed across the hierarchy). Very slow destination clocks can make "
             "one stage sufficient; review those cases.",
-            "Add a second register stage in the destination domain and use only the last stage; do not tap the "
-            "first stage."};
+            "Add enough register stages in the destination domain and connect consumers to a stage that meets "
+            "the required depth."};
         return m;
     }
     std::optional<RuleHit> check(const CdcPath& p, const RuleContext& ctx) const override {
-        if (p.pin == Pin::AsyncReset || p.width != 1)
+        if (p.pin == Pin::AsyncReset)
             return std::nullopt;
-        const bool shortChain = (p.syncType == SyncType::SingleFlop) ||
-                                (p.syncStages > 0 && p.syncStages < ctx.options.minSyncStages &&
-                                 p.syncType != SyncType::QualifiedData);
-        const bool tappedFirst = std::ranges::any_of(p.conditions, [](const Condition& c) {
-            return !c.satisfied && c.text == "the first stage drives only the second stage";
-        });
-        if (!shortChain && !tappedFirst)
+        const bool singleBit = std::max(p.width, p.endpointGroupWidth) == 1;
+        const bool shortChain = p.syncStages > 0 && p.syncStages < ctx.options.minSyncStages &&
+                                (singleBit || p.syncStages > 1) && p.syncType != SyncType::QualifiedData;
+        const auto failed = [&](std::string_view condition) {
+            return std::ranges::any_of(p.conditions, [&](const Condition& c) {
+                return !c.satisfied && c.text == condition;
+            });
+        };
+        const bool tappedFirst = singleBit && failed(kConditionNoFirstStageFanout);
+        const bool tappedIntermediate = failed(kConditionNoIntermediateStageFanout);
+        const bool tappedOutput = failed(kConditionNoEarlyOutput);
+        if (!shortChain && !tappedFirst && !tappedIntermediate && !tappedOutput)
             return std::nullopt;
-        const std::string why = shortChain ? "only " + std::to_string(std::max<std::uint32_t>(p.syncStages, 1)) +
-                                                 " synchronizer stage (minimum " +
-                                                 std::to_string(ctx.options.minSyncStages) + ")"
-                                           : "the first synchronizer stage also drives other logic";
+        const char* fanout = "the first synchronizer stage also drives other logic";
+        if (tappedOutput)
+            fanout = "a stage before the minimum synchronizer depth drives a top-level output";
+        else if (!tappedFirst && tappedIntermediate)
+            fanout = "an intermediate synchronizer stage drives other logic before the minimum synchronizer depth";
+        std::string why = shortChain
+            ? "only " + std::to_string(p.syncStages) +
+                  (p.syncStages == 1 ? " synchronizer stage" : " synchronizer stages") +
+                  " (minimum " + std::to_string(ctx.options.minSyncStages) + ")"
+            : fanout;
+        if (tappedOutput) {
+            if (const auto evidence = earlyOutputEvidence(p, ctx))
+                why = shortChain ? why + ". " + *evidence : *evidence;
+        }
         return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::Violation,
                        why + " for crossing " + crossingText(p));
     }
@@ -125,11 +149,12 @@ public:
         return m;
     }
     std::optional<RuleHit> check(const CdcPath& p, const RuleContext&) const override {
-        if (p.pin == Pin::AsyncReset || p.width <= 1 ||
+        const auto width = std::max(p.width, p.endpointGroupWidth);
+        if (p.pin == Pin::AsyncReset || width <= 1 ||
             (p.syncType != SyncType::None && p.syncType != SyncType::SingleFlop))
             return std::nullopt;
         return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::Violation,
-                       std::to_string(p.width) + "-bit crossing without synchronization " + crossingText(p));
+                       std::to_string(width) + "-bit crossing without synchronization " + crossingText(p));
     }
 };
 
@@ -195,7 +220,8 @@ public:
             "the combination can see a state the source never had.",
             "Two or more recognized synchronizer chains with different first stages, whose source clocks are the "
             "same or synchronous, whose outputs meet in one destination register within the configured number of "
-            "register levels (option reconvergenceDepth, default 2).",
+            "register levels (option reconvergenceDepth, default 2), or at one combinational top-level output bit "
+            "within the same register-level limit.",
             Severity::Warning,
             "Bits of one Gray-coded or toggle synchronizer count as one synchronizer. Signals that are logically "
             "independent (never compared or decoded together) are reported if they meet in one register; review "
@@ -217,8 +243,12 @@ public:
                           joined(others) +
                           (total > others.size() ? " and " + std::to_string(total - others.size()) + " other(s)" : "") +
                           " at '" + rv.at + "'";
-        msg += rv.depth == 0 ? " (first register after the synchronizers)"
-                             : " (" + std::to_string(rv.depth) + " register level(s) after the synchronizers)";
+        if (rv.topLevelOutput)
+            msg += rv.depth == 0 ? " (top-level output)"
+                                 : " (top-level output after " + std::to_string(rv.depth) + " register level(s))";
+        else
+            msg += rv.depth == 0 ? " (first register after the synchronizers)"
+                                 : " (" + std::to_string(rv.depth) + " register level(s) after the synchronizers)";
         if (p.reconvergences.size() > 1)
             msg += "; " + std::to_string(p.reconvergences.size() - 1) + " more meeting point(s)";
         return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::PotentialRisk, msg);
@@ -237,7 +267,7 @@ public:
             "Registers whose asynchronous reset comes from another clock domain (Violation), or from an input / "
             "black box without a clock domain (PotentialRisk), without passing a reset synchronizer: flops of the "
             "destination clock that share the reset and whose first stage has a constant data input. Also reset "
-            "synchronizers that fail a necessary condition (too few stages, tapped stages).",
+            "synchronizers with a failed or unverified condition, including reset assertion and release values.",
             Severity::Error,
             "Paths are grouped per reset source and destination clock. An input reset that is synchronized outside "
             "the design is reported unless it is declared with set_input_delay -clock for that clock.",
@@ -246,28 +276,55 @@ public:
             "asynchronous reset of the domain's registers."};
         return m;
     }
-    std::optional<RuleHit> check(const CdcPath& p, const RuleContext&) const override {
+    std::optional<RuleHit> check(const CdcPath& p, const RuleContext& ctx) const override {
         if (p.pin != Pin::AsyncReset)
             return std::nullopt;
-        if (p.syncType == SyncType::ResetSync) {
+        const bool partial = std::ranges::any_of(p.conditions, [](const Condition& c) {
+            return !c.satisfied && c.text == kConditionResetBitCoverage;
+        });
+        const bool otherFailure = std::ranges::any_of(p.conditions, [](const Condition& c) {
+            return !c.satisfied && c.text != kConditionResetBitCoverage;
+        });
+        if (p.syncType == SyncType::ResetSync && (!partial || otherFailure)) {
+            if (p.syncStatus == SyncStatus::ProtocolUnverified) {
+                std::string unverified;
+                for (const auto& condition : p.unverified)
+                    unverified += (unverified.empty() ? "" : "; ") + condition;
+                return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::NeedsReview,
+                               "reset synchronizer '" + p.dstName + "' for clock " + p.dstClockName +
+                                   " is unverified: " + unverified);
+            }
             if (p.syncStatus != SyncStatus::StructureRecognized)
                 return std::nullopt;
             std::string failed;
-            for (const auto& c : p.conditions)
-                if (!c.satisfied)
-                    failed += (failed.empty() ? "" : "; ") + c.text;
+            for (const auto& c : p.conditions) {
+                if (c.satisfied)
+                    continue;
+                if (!failed.empty())
+                    failed += "; ";
+                if (c.text == kConditionNoEarlyOutput)
+                    failed += earlyOutputEvidence(p, ctx).value_or(c.text);
+                else
+                    failed += c.text;
+            }
             return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::Violation,
                            "reset synchronizer '" + p.dstName + "' for clock " + p.dstClockName +
                                " fails: " + failed);
         }
+        std::string gap;
+        if (partial)
+            if (const auto note = std::ranges::find_if(p.notes, [](const auto& n) {
+                    return n.starts_with(kResetCoverageGapNote);
+                }); note != p.notes.end())
+                gap = *note + "; ";
         const std::string regs = p.groupSize > 1 ? std::to_string(p.groupSize) + " registers" : "register";
         if (p.srcUnclocked)
             return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::PotentialRisk,
-                           "asynchronous reset '" + p.srcName + "' (input without clock domain) is released "
+                           gap + "asynchronous reset '" + p.srcName + "' (input without clock domain) is released "
                                "asynchronously to clock " +
                                p.dstClockName + " (" + regs + ", e.g. '" + p.dstName + "')");
         return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::Violation,
-                       "asynchronous reset from '" + p.srcName + "' (" + p.srcClockName +
+                       gap + "asynchronous reset from '" + p.srcName + "' (" + p.srcClockName +
                            ") is released without a reset synchronizer in clock " + p.dstClockName + " (" + regs +
                            ", e.g. '" + p.dstName + "')");
     }
@@ -284,8 +341,8 @@ public:
             "lost.",
             "Single-bit crossing synchronized by a flop chain (not a toggle synchronizer) whose source register has "
             "no hold path (no enable and no feedback from itself), so it can be high for one source cycle. With "
-            "clock periods known, reported when the source period is shorter than 1.5 times the destination "
-            "period; without periods, reported as needs-review.",
+            "clock periods verified, reported when the source period is shorter than 1.5 times the destination "
+            "period; otherwise, reported as needs-review.",
             Severity::Warning,
             "A register without a hold path may still be driven by a stable level; the rule cannot see protocol "
             "guarantees (e.g. the pulse is stretched upstream). Periods come from create_clock / "
@@ -295,18 +352,19 @@ public:
         return m;
     }
     std::optional<RuleHit> check(const CdcPath& p, const RuleContext& ctx) const override {
-        if (!p.sourceMayPulse || p.width != 1 || p.pin != Pin::Data || !isChain(p.syncType) ||
+        if (!p.sourceMayPulse || p.width != 1 || p.pin != Pin::Data ||
+            (p.syncType != SyncType::SingleFlop && !isChain(p.syncType)) ||
             p.syncType == SyncType::Toggle)
             return std::nullopt;
-        const auto& sc = ctx.clocks.clock(p.srcClock.clock);
-        const auto& dc = ctx.clocks.clock(p.dstClock.clock);
-        if (!sc.periodNs || !dc.periodNs)
+        const auto sourcePeriod = ctx.clocks.verifiedPeriod(p.srcClock.clock);
+        const auto destinationPeriod = ctx.clocks.verifiedPeriod(p.dstClock.clock);
+        if (!sourcePeriod || !destinationPeriod)
             return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::NeedsReview,
                            "'" + p.srcName + "' can pulse for one " + p.srcClockName +
                                " cycle and is synchronized as a level into " + p.dstClockName +
                                "; clock periods are unknown, so pulse capture cannot be checked");
-        const double src = *sc.periodNs;
-        const double dst = *dc.periodNs;
+        const double src = *sourcePeriod;
+        const double dst = *destinationPeriod;
         if (src >= 1.5 * dst)
             return std::nullopt;
         char buf[160];
@@ -329,8 +387,8 @@ public:
             "Each bit resolves independently, so the destination can capture a mix of old and new bits.",
             "Crossing with more than one bit synchronized by per-bit flop chains, or bits of one multi-bit source "
             "register synchronized by separate single-bit synchronizers into one clock, where the source is not "
-            "recognized as Gray-encoded. Potential risk if one destination register reads two or more of the "
-            "synchronized bits; needs-review if every bit is used on its own inside the design.",
+            "recognized as Gray-encoded. Potential risk if one destination register or a top-level output bit "
+            "reads two or more synchronized bits together. Needs-review if their joint use is not found.",
             Severity::Error,
             "Independent single-bit flags packed into one vector are fine when used separately (reported as "
             "needs-review). Gray encoders that the recognizer does not understand are reported; see the "
@@ -393,31 +451,42 @@ public:
     }
 };
 
+bool requiresClockRelationReview(const CdcPath& path, const RuleContext& ctx) {
+    if (path.relation != clock::ClockRelation::Unknown)
+        return false;
+    return ctx.options.unknownRelation == UnknownRelationPolicy::Report ||
+        (ctx.options.unknownRelation == UnknownRelationPolicy::AssumeSync &&
+         (path.unresolvedEndpointException ||
+          !ctx.clocks.permitsSyncInference(path.srcClock, path.dstClock, constraints::FalsePathScope::Both)));
+}
+
 class Cdc010 final : public IRule {
 public:
     const RuleMeta& meta() const override {
         static const RuleMeta m{
             "CDC-010",
             "Crossing between clocks with an unknown relation",
-            "Point out crossings whose clocks come from independent sources that no constraint relates. Whether "
-            "they are real CDC problems depends on the actual clock relation.",
-            "Every crossing whose clock pair has the relation 'unknown' while the option unknownClockRelation is "
-            "'report' (the default).",
+            "Point out crossings with an unverified clock relationship.",
+            "Unknown clock pairs in report mode, plus pairs where conflicting constraints or unverified clock logic "
+            "prevent assuming synchronization.",
             Severity::Warning,
-            "Disappears once the clock relation is constrained (set_clock_groups, create_generated_clock) or the "
-            "policy is set to assume_async / assume_sync.",
+            "Disappears once the clock relation is resolved or the project uses assume_async.",
             "Describe the clocks in the constraint file: set_clock_groups -asynchronous for independent clocks, "
             "create_generated_clock for clocks derived from another clock."};
         return m;
     }
     std::optional<RuleHit> check(const CdcPath& p, const RuleContext& ctx) const override {
-        if (p.relation != clock::ClockRelation::Unknown ||
-            ctx.options.unknownRelation != UnknownRelationPolicy::Report)
+        if (!requiresClockRelationReview(p, ctx))
             return std::nullopt;
+        auto reason = ctx.clocks.reason(p.srcClock.clock, p.dstClock.clock);
+        if (p.unresolvedEndpointException)
+            reason += ". Unresolved endpoint exception at " + toString(*p.unresolvedEndpointException);
+        else if (const auto* location = ctx.clocks.unresolvedClockExceptionAt(
+                     p.srcClock, p.dstClock, constraints::FalsePathScope::Both))
+            reason += ". Unresolved clock exception at " + toString(*location);
         return makeHit(meta().id, meta().defaultSeverity, AnalysisStatus::NeedsReview,
                        "relation between '" + ctx.clocks.clock(p.srcClock.clock).name + "' and '" +
-                           ctx.clocks.clock(p.dstClock.clock).name + "' is unknown: " +
-                           ctx.clocks.reason(p.srcClock.clock, p.dstClock.clock));
+                           ctx.clocks.clock(p.dstClock.clock).name + "' is unknown: " + reason);
     }
 };
 
@@ -450,17 +519,17 @@ RuleRegistry RuleRegistry::standard() {
 }
 
 void applyRules(const RuleRegistry& registry, CdcResult& result, const clock::ClockModel& clocks,
-                const CdcOptions& options) {
+                const CdcOptions& options, const CancellationToken& cancel) {
     const RuleContext ctx{result, clocks, options};
     for (auto& p : result.paths) {
+        cancel.checkpoint();
         p.hits.clear();
         for (const auto& rule : registry.rules())
             if (auto hit = rule->check(p, ctx))
                 p.hits.push_back(std::move(*hit));
 
-        const bool unknown = p.relation == clock::ClockRelation::Unknown &&
-                             options.unknownRelation == UnknownRelationPolicy::Report;
-        AnalysisStatus status = AnalysisStatus::Safe;
+        const bool unknown = requiresClockRelationReview(p, ctx);
+        AnalysisStatus status = p.toggleEventsNeedReview() ? AnalysisStatus::NeedsReview : AnalysisStatus::Safe;
         for (auto& h : p.hits) {
             if (unknown && (h.status == AnalysisStatus::Violation || h.status == AnalysisStatus::PotentialRisk)) {
                 h.status = AnalysisStatus::NeedsReview;
@@ -476,11 +545,13 @@ void applyRules(const RuleRegistry& registry, CdcResult& result, const clock::Cl
     }
 }
 
-std::vector<std::pair<std::string, std::size_t>> countHits(const CdcResult& result) {
+std::vector<std::pair<std::string, std::size_t>> countHits(const CdcResult& result, const CancellationToken& cancel) {
     std::map<std::string, std::size_t> m;
-    for (const auto& p : result.paths)
+    for (const auto& p : result.paths) {
+        cancel.checkpoint();
         for (const auto& h : p.hits)
             ++m[h.ruleId];
+    }
     return {m.begin(), m.end()};
 }
 

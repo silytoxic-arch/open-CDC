@@ -18,7 +18,11 @@ struct Segment {
 double labelWidth(const Node& n, const LayoutOptions& o) {
     if (n.kind == NodeKind::Dummy)
         return 0.0;
-    const double text = static_cast<double>(n.label.size()) * o.charWidth + 28.0;
+    auto characters = std::max(n.label.size(), n.clock.size());
+    if (n.kind == NodeKind::Output)
+        characters = std::max({characters, outputStageLabel(n.observedStages).size(),
+                               cdc::outputConnectionLabel(n.outputConnection).size()});
+    const double text = static_cast<double>(characters) * o.charWidth + 28.0;
     return std::max(n.kind == NodeKind::Logic ? 48.0 : o.minNodeWidth, text);
 }
 
@@ -170,6 +174,7 @@ void layout(Schematic& s, const LayoutOptions& o) {
         n.h = n.kind == NodeKind::Dummy ? 0.0 : o.nodeHeight;
     }
     std::vector<double> colWidth(byLayer.size(), 0.0), colHeight(byLayer.size(), 0.0);
+    std::vector<double> colLeft(byLayer.size(), 0.0);
     for (std::size_t l = 0; l < byLayer.size(); ++l) {
         for (const auto n : byLayer[l]) {
             colWidth[l] = std::max(colWidth[l], s.nodes[n].w);
@@ -178,8 +183,13 @@ void layout(Schematic& s, const LayoutOptions& o) {
         colWidth[l] = std::max(colWidth[l], 16.0);
     }
     const double maxHeight = *std::ranges::max_element(colHeight);
-    double x = o.layerGap * 0.5;
+    double gap = o.layerGap;
+    for (const auto& edge : s.edges)
+        if (edge.kind == EdgeKind::Reader)
+            gap = std::max(gap, static_cast<double>(edge.label.size()) * o.charWidth + 24.0);
+    double x = gap * 0.5;
     for (std::size_t l = 0; l < byLayer.size(); ++l) {
+        colLeft[l] = x;
         double y = (maxHeight - colHeight[l]) * 0.5 + o.nodeGap * 0.5;
         for (const auto n : byLayer[l]) {
             Node& node = s.nodes[n];
@@ -187,9 +197,9 @@ void layout(Schematic& s, const LayoutOptions& o) {
             node.y = y;
             y += node.kind == NodeKind::Dummy ? o.nodeGap * 0.5 : node.h + o.nodeGap;
         }
-        x += colWidth[l] + o.layerGap;
+        x += colWidth[l] + gap;
     }
-    s.width = x - o.layerGap * 0.5;
+    s.width = x - gap * 0.5;
     s.height = maxHeight + o.nodeGap * 0.5;
 
     // --- 6. Edge routes through the dummy nodes, in the edge's direction. ---
@@ -222,12 +232,25 @@ void layout(Schematic& s, const LayoutOptions& o) {
         const auto& rn = routeNodes[e];
         for (std::size_t i = 0; i < rn.size(); ++i) {
             const Node& n = s.nodes[rn[i]];
-            if (n.kind == NodeKind::Dummy)
-                pts.push_back({n.x, n.y + n.h * 0.5});
-            else if (i == 0)
+            const auto column = static_cast<std::size_t>(n.layer);
+            const double left = colLeft[column];
+            const double right = left + colWidth[column];
+            // Keep the part of the route inside a column horizontal. The
+            // curve can change levels in the gaps without crossing boxes.
+            if (n.kind == NodeKind::Dummy) {
+                pts.push_back({left, n.y});
+                pts.push_back({right, n.y});
+            }
+            else if (i == 0) {
                 pts.push_back({n.x + n.w, startY[e]}); // leaves on the right
-            else
+                if (n.x + n.w < right)
+                    pts.push_back({right, startY[e]});
+            }
+            else {
+                if (left < n.x)
+                    pts.push_back({left, endY[e]});
                 pts.push_back({n.x, endY[e]});         // enters on the left
+            }
         }
         if (reversed[e])
             std::ranges::reverse(pts);

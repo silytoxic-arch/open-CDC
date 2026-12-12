@@ -1,8 +1,10 @@
 #pragma once
 
 #include "core/Diagnostic.h"
+#include "core/Progress.h"
 #include "core/Result.h"
 #include "core/SourceLocation.h"
+#include "core/TextEncoding.h"
 #include "ir/Design.h"
 
 #include <cstddef>
@@ -31,9 +33,19 @@ struct MacroDefine {
     std::optional<std::string> value; ///< `define NAME VALUE; nullopt means `define NAME
 };
 
+struct VerilogLibrarySearch {
+    std::vector<std::filesystem::path> directories;
+    std::vector<std::string> extensions; ///< empty means .v, then .sv
+
+    bool operator==(const VerilogLibrarySearch&) const = default;
+};
+
 struct FrontendInput {
     std::vector<std::filesystem::path> sourceFiles; ///< parsed in order as one compilation unit
+    std::vector<std::filesystem::path> verilogLibraryFiles; ///< separate units, never selected as implicit tops
+    VerilogLibrarySearch verilogLibrarySearch;
     std::vector<std::filesystem::path> includeDirs;
+    std::filesystem::path projectDirectory; ///< base for HDL data files
     std::vector<MacroDefine> defines;
     std::string top; ///< empty: let the elaborator infer top-level modules
     LanguageStd language = LanguageStd::Verilog2001;
@@ -50,7 +62,7 @@ struct FrontendInput {
     /// Instances of modules defined nowhere (e.g. vendor IP cores whose HDL is
     /// not in the sources) are analyzed as black boxes (warning) instead of
     /// being errors.
-    bool blackBoxUnknownModules = false;
+    bool blackBoxUnknownModules = true;
     /// `top` empty and several root modules: only the root with the deepest
     /// hierarchy (then the most instances) is elaborated (FE-AUTO-TOP), as a
     /// synthesis tool elaborates one top; false: every root is a top.
@@ -61,6 +73,15 @@ struct FrontendInput {
     /// Directories searched for the component.xml of IP given as .xci that
     /// OpenCDC does not model (Vivado's ip_repo_paths): the IP's HDL is used.
     std::vector<std::filesystem::path> ipRepositories;
+
+    /// Runtime-only cancellation for the synchronous elaborate() call.
+    const CancellationToken* cancellation = nullptr;
+    /// Files read during elaborate(), including discarded or failed attempts.
+    SourceFileReads* frontendInputs = nullptr;
+    void checkpoint() const {
+        if (cancellation)
+            cancellation->checkpoint();
+    }
 };
 
 /// A module (or primitive/interface/program) definition found in the sources.
@@ -81,7 +102,8 @@ struct InstanceInfo {
 
 /// What was found and how it elaborates (used for project/hierarchy views).
 struct ElaborationSummary {
-    std::vector<std::filesystem::path> parsedFiles; ///< sources plus resolved `include files
+    std::vector<std::filesystem::path> parsedFiles; ///< sources, searched libraries and resolved `include files
+    std::vector<std::filesystem::path> searchedVerilogLibraryFiles;
     std::vector<DefinitionInfo> definitions;        ///< sorted by name
     std::vector<InstanceInfo> topInstances;
     std::size_t instanceCount = 0;                  ///< all instances incl. tops
@@ -109,6 +131,7 @@ public:
     /// source file cannot be read); a design with errors still yields output
     /// so the user can see what was parsed. If the HDL has errors, the IR is
     /// not built (it would be based on an invalid AST) and `design` is null.
+    /// A cancelled input may throw OperationCancelled before it returns an output.
     [[nodiscard]] virtual Result<FrontendOutput> elaborate(const FrontendInput& input, DiagnosticSink& sink) = 0;
 };
 

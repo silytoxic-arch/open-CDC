@@ -518,8 +518,7 @@ TEST_CASE("VHDL: byte-enable write into a part of a dynamically indexed element"
     CHECK(r.has("reg p"));
 }
 
-TEST_CASE("VHDL negative: a variable index into a field of a variably indexed element", "[vhdl][elab]") {
-    // m(i)(j) is supported (stage 14); m(i).f(j) is not
+TEST_CASE("VHDL: a variable index into a field of a variably indexed element", "[vhdl][elab]") {
     auto r = elaborate(lib("entity t is port (clk : in std_logic; i, j : in natural range 0 to 3; d : in std_logic;\n"
                            "  q : out std_logic_vector(3 downto 0)); end;\n"
                            "architecture rtl of t is\n"
@@ -531,7 +530,10 @@ TEST_CASE("VHDL negative: a variable index into a field of a variably indexed el
                            "  q <= m(0).f;\n"
                            "end;\n"),
                        "t");
-    CHECK(r.count("IR-UNSUPPORTED-TARGET") == 1);
+    REQUIRE(r.design);
+    CHECK(r.errors() == 0);
+    CHECK(r.design->unsupported.empty());
+    CHECK(r.has("dyn_insert.s<1@15:0>(A={m{16+:4}, m{11+:4}, m{6+:4}, m{1+:4}}"));
 }
 
 TEST_CASE("VHDL: loops with exit and procedures with out parameters", "[vhdl][elab]") {
@@ -599,6 +601,9 @@ TEST_CASE("VHDL negative: testbench processes with waits are not analyzed", "[vh
                        "t");
     REQUIRE(r.design);
     CHECK(r.count("VHDL-TESTBENCH") == 1);
+    REQUIRE(r.diags.size() == 1);
+    CHECK(r.diags.front().severity == Severity::Warning);
+    CHECK(r.diags.front().location.line == 6);
     CHECK(r.design->body(r.design->instance(r.design->tops.front()).body).registers.empty());
 }
 
@@ -629,6 +634,22 @@ TEST_CASE("Default frontend selects the language by file extension", "[vhdl][fro
     CHECK(frontend::isVhdlFile("B.VHDL"));
     CHECK_FALSE(frontend::isVhdlFile("x.v"));
     CHECK_FALSE(frontend::isVhdlFile("x.sv"));
+}
+
+TEST_CASE("VHDL frontend retains source reads after a later file fails", "[vhdl][frontend]") {
+    test::TempDir dir;
+    const auto source = dir.write("top.vhd", "entity top is end entity;\n");
+    frontend::FrontendInput input;
+    input.sourceFiles = {source, dir.path() / "missing.vhd"};
+    SourceFileReads reads;
+    input.frontendInputs = &reads;
+
+    CollectingDiagnosticSink sink;
+    const auto result = frontend::makeVhdlFrontend()->elaborate(input, sink);
+    REQUIRE_FALSE(result);
+    CHECK(result.error().code == "FE-FILE-NOT-FOUND");
+    CHECK(result.error().location.file == toUtf8(input.sourceFiles.back()));
+    CHECK(reads == SourceFileReads{std::filesystem::canonical(source)});
 }
 
 namespace {

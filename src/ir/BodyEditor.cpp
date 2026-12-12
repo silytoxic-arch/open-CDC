@@ -69,6 +69,13 @@ SigSpec BodyEditor::emit(Cell c) {
     std::string key = std::to_string(static_cast<int>(c.kind)) + ":" + std::to_string(c.width) + ":" +
                       (c.isSigned ? "s" : "u") + ":" + std::to_string(c.elemWidth) + ":" +
                       std::to_string(c.rangeLeft) + ":" + std::to_string(c.rangeRight) + ":";
+    if (c.kind == CellKind::DynSelect)
+        key += std::to_string(c.indexAdjustment) + (c.padPartialRead ? ":pad:" : ":full:") +
+               std::to_string(static_cast<unsigned>(c.indexedReadFill)) + ":";
+    if (c.kind == CellKind::DynInsert) {
+        key += std::to_string(c.indexAdjustment) + (c.clipPartialWrite ? ":clip:" : ":full:");
+        key += c.ignoreNonBinaryWriteIndex ? "ignore_xz:" : "unknown_xz:";
+    }
     for (const auto& in : c.inputs)
         appendKey(key, in);
     if (auto it = cellCache_.find(key); it != cellCache_.end())
@@ -202,7 +209,8 @@ void BodyEditor::addLatch(Latch l, bool unintended) {
     latchUnintended_.push_back(unintended);
 }
 
-void BodyEditor::finish(DiagnosticSink& sink, const std::function<void(const std::vector<std::uint32_t>&)>& onRemap) {
+void BodyEditor::finish(DiagnosticSink& sink, const std::function<void(const std::vector<std::uint32_t>&)>& onRemap,
+                        bool deferDriverChecks) {
     for (auto& c : body_.connections)
         c.rhs = passThroughMuxBits(c.rhs);
     for (auto& r : body_.registers) {
@@ -215,6 +223,14 @@ void BodyEditor::finish(DiagnosticSink& sink, const std::function<void(const std
     pruneDeadStorage(sink);
     removeDeadCells(onRemap);
     dropOverriddenZ();
+    classifyDrivenInputs(sink);
+    if (!deferDriverChecks)
+        checkMultipleDrivers(sink);
+}
+
+void BodyEditor::finishDriverChecks(DiagnosticSink& sink) {
+    dropOverriddenZ();
+    classifyDrivenInputs(sink);
     checkMultipleDrivers(sink);
 }
 
@@ -248,7 +264,36 @@ std::optional<std::pair<SigSpec, bool>> compareWithBit(const Cell& c) {
 
 } // namespace
 
-void BodyEditor::extractControls(Register& r, const SourceLocation& l) {
+void addAsyncWriteMask(std::vector<std::uint32_t>& signature, std::uint32_t flag,
+                       const std::vector<bool>& written, const SigSpec& target, const SigSpec& value) {
+    const auto limit = std::min({signature.size(), written.size(),
+                                 std::size_t{target.width()}, std::size_t{value.width()}});
+    std::size_t pos = 0, targetChunk = 0, valueChunk = 0;
+    std::uint32_t targetOffset = 0, valueOffset = 0;
+    while (pos < limit) {
+        const auto& q = target.chunks()[targetChunk];
+        const auto& d = value.chunks()[valueChunk];
+        const auto end = std::min(limit, pos + std::min(q.width - targetOffset, d.width - valueOffset));
+        if (q.isConst() || q.net != d.net || q.offset + targetOffset != d.offset + valueOffset)
+            for (std::size_t bit = pos; bit < end; ++bit)
+                if (written[bit])
+                    signature[bit] |= flag;
+        const auto length = static_cast<std::uint32_t>(end - pos);
+        targetOffset += length;
+        valueOffset += length;
+        if (targetOffset == q.width) {
+            ++targetChunk;
+            targetOffset = 0;
+        }
+        if (valueOffset == d.width) {
+            ++valueChunk;
+            valueOffset = 0;
+        }
+        pos = end;
+    }
+}
+
+void BodyEditor::extractControls(Register& r, const SourceLocation& l, const SigSpec& clockWritePermit) {
     // Recognizes D = Mux(S, A, B) structures created by if/else:
     //   sync reset:  if (srst) q <= CONST; else q <= ...   (outermost)
     //   enable:      if (en) q <= d;                       (other branch holds q)
@@ -299,7 +344,7 @@ void BodyEditor::extractControls(Register& r, const SourceLocation& l) {
     for (int guard = 0; guard < 8; ++guard) {
         auto m = asMux(r.d);
         if (!m)
-            return;
+            break;
         auto& [A, B, S] = *m;
         // A synchronous reset is a *named* signal (optionally inverted) that
         // forces a constant; a constant selected by decoded logic (case items,
@@ -329,7 +374,16 @@ void BodyEditor::extractControls(Register& r, const SourceLocation& l) {
                 continue;
             }
         }
-        return;
+        break;
+    }
+    if (!clockWritePermit.empty()) {
+        r.enable = r.enable ? cell(CellKind::And, {clockWritePermit, *r.enable}, 1, l) : clockWritePermit;
+        if (r.syncReset) {
+            auto& reset = *r.syncReset;
+            const auto active = reset.activeHigh ? reset.signal : cell(CellKind::Not, {reset.signal}, 1, l);
+            reset.signal = cell(CellKind::And, {clockWritePermit, active}, 1, l);
+            reset.activeHigh = true;
+        }
     }
 }
 
@@ -344,6 +398,64 @@ void BodyEditor::pruneDeadStorage(DiagnosticSink& sink) {
     std::vector<std::int64_t> cellOf(nNets, -1);
     for (std::size_t i = 0; i < body_.cells.size(); ++i)
         cellOf[body_.cells[i].output.index()] = static_cast<std::int64_t>(i);
+
+    std::unordered_set<NetId> inferredDefaults;
+    if (std::ranges::any_of(body_.cells, [](const Cell& c) { return c.kind == CellKind::CaseInferredDefault; })) {
+        std::unordered_set<NetId> otherDrivers;
+        auto noteDrivers = [&](const SigSpec& signal) {
+            for (const auto& chunk : signal.chunks())
+                if (!chunk.isConst())
+                    otherDrivers.insert(chunk.net);
+        };
+        for (const auto& conn : body_.connections)
+            noteDrivers(conn.lhs);
+        for (const auto& latch : body_.latches)
+            noteDrivers(latch.q);
+        for (const auto& child : body_.children)
+            for (const auto& port : child.ports)
+                if (port.dir != PortDir::In)
+                    noteDrivers(port.actual);
+        std::unordered_set<NetId> registers;
+        for (const auto& reg : body_.registers) {
+            if (reg.q.chunks().size() != 1 || reg.q.chunks().front().isConst())
+                continue;
+            const auto& chunk = reg.q.chunks().front();
+            const auto& net = body_.net(chunk.net);
+            if (chunk.offset == 0 && chunk.width == net.width && net.dir == PortDir::None &&
+                !otherDrivers.contains(chunk.net))
+                registers.insert(chunk.net);
+        }
+        std::function<bool(const SigSpec&, unsigned)> hasNoFixedNonBinary;
+        hasNoFixedNonBinary = [&](const SigSpec& signal, unsigned depth) {
+            if (depth == 0 || signal.empty())
+                return false;
+            for (const auto& chunk : signal.chunks()) {
+                if (chunk.isConst()) {
+                    if (!chunk.constant.isFullyDefined())
+                        return false;
+                }
+                else if (!registers.contains(chunk.net)) {
+                    const auto* driver = driverOf(chunk.net);
+                    if (!driver || otherDrivers.contains(chunk.net) ||
+                        (driver->kind != CellKind::Not && driver->kind != CellKind::LogicNot &&
+                         driver->kind != CellKind::And && driver->kind != CellKind::Or &&
+                         driver->kind != CellKind::LogicAnd && driver->kind != CellKind::LogicOr) ||
+                        !std::ranges::all_of(driver->inputs, [&](const SigSpec& input) {
+                            return hasNoFixedNonBinary(input, depth - 1);
+                        }))
+                        return false;
+                }
+            }
+            return true;
+        };
+        // The graph can prove only binary constants for local registers.
+        // Their unresolved runtime values keep the binary coverage assumption,
+        // so an inferred default controlled only by these values cannot
+        // expose the old value of a procedural temporary.
+        for (const auto& c : body_.cells)
+            if (c.kind == CellKind::CaseInferredDefault && hasNoFixedNonBinary(c.inputs[1], 8))
+                inferredDefaults.insert(c.output);
+    }
 
     std::vector<std::vector<bool>> reached(nNets);
     std::vector<bool> cellDone(body_.cells.size(), false);
@@ -364,8 +476,18 @@ void BodyEditor::pruneDeadStorage(DiagnosticSink& sink) {
                 const auto ci = cellOf[c.net.index()];
                 if (ci >= 0 && !cellDone[static_cast<std::size_t>(ci)]) {
                     cellDone[static_cast<std::size_t>(ci)] = true;
-                    for (const auto& in : body_.cells[static_cast<std::size_t>(ci)].inputs)
-                        work.push_back(in);
+                    const auto& cell = body_.cells[static_cast<std::size_t>(ci)];
+                    if (cell.kind == CellKind::Mux && cell.inputs[2].chunks().size() == 1 &&
+                        inferredDefaults.contains(cell.inputs[2].chunks().front().net)) {
+                        work.push_back(cell.inputs[1]);
+                        // Keep the select's producers live, including the
+                        // register values used by the coverage proof.
+                        work.push_back(cell.inputs[2]);
+                    }
+                    else {
+                        for (const auto& in : cell.inputs)
+                            work.push_back(in);
+                    }
                 }
             }
         }
@@ -406,6 +528,7 @@ void BodyEditor::pruneDeadStorage(DiagnosticSink& sink) {
             for (const auto& a : r.asyncResets) {
                 visit(a.signal);
                 visit(a.value);
+                visit(a.qualifiedSignal);
             }
             if (r.syncReset) {
                 visit(r.syncReset->signal);
@@ -494,6 +617,7 @@ void BodyEditor::removeDeadCells(const std::function<void(const std::vector<std:
         for (const auto& a : r.asyncResets) {
             use(a.signal);
             use(a.value);
+            use(a.qualifiedSignal);
         }
         if (r.syncReset) {
             use(r.syncReset->signal);
@@ -559,6 +683,7 @@ void BodyEditor::removeDeadCells(const std::function<void(const std::vector<std:
         for (auto& a : r.asyncResets) {
             fix(a.signal);
             fix(a.value);
+            fix(a.qualifiedSignal);
         }
         if (r.syncReset) {
             fix(r.syncReset->signal);
@@ -671,6 +796,47 @@ void BodyEditor::dropOverriddenZ() {
     body_.connections = std::move(kept);
 }
 
+void BodyEditor::classifyDrivenInputs(DiagnosticSink& sink) {
+    // an input port that the module drives itself on every bit (no2ice40 ice40_spi_wb.v: the
+    // SB_IO's D_IN_0 drives the input port sio_mosi_i, which instances leave unconnected, as
+    // yosys accepts it): the port is read as an output of the module (IR-INPUT-DRIVEN)
+    std::vector<std::vector<bool>> inside(body_.nets.size());
+    auto mark = [&](const SigSpec& s) {
+        for (const auto& c : s.chunks())
+            if (!c.isConst()) {
+                auto& m = inside[c.net.index()];
+                if (m.size() < body_.net(c.net).width)
+                    m.resize(body_.net(c.net).width, false);
+                for (std::uint32_t i = 0; i < c.width; ++i)
+                    m[c.offset + i] = true;
+            }
+    };
+    for (const auto& c : body_.connections)
+        mark(c.lhs);
+    for (const auto& r : body_.registers)
+        mark(r.q);
+    for (const auto& l : body_.latches)
+        mark(l.q);
+    for (const auto& ch : body_.children)
+        for (const auto& pb : ch.ports)
+            if (pb.dir == PortDir::Out)
+                mark(pb.actual);
+    for (auto& p : body_.ports) {
+        if (p.dir != PortDir::In)
+            continue;
+        const auto& m = inside[p.net.index()];
+        const auto w = body_.net(p.net).width;
+        if (w == 0 || m.size() < w || !std::all_of(m.begin(), m.begin() + w, [](bool b) { return b; }))
+            continue;
+        p.dir = PortDir::Out;
+        sink.report({"IR-INPUT-DRIVEN", Severity::Warning,
+                     "input port '" + p.name + "' of module '" + body_.name +
+                         "' is driven inside the module: read as an output (a value connected to it from outside "
+                         "is not analyzed)",
+                     body_.net(p.net).loc, {}});
+    }
+}
+
 void BodyEditor::checkMultipleDrivers(DiagnosticSink& sink) {
     struct Drv {
         std::uint32_t lo;
@@ -716,46 +882,6 @@ void BodyEditor::checkMultipleDrivers(DiagnosticSink& sink) {
         }
         return true;
     };
-    // an input port that the module drives itself on every bit (no2ice40 ice40_spi_wb.v: the
-    // SB_IO's D_IN_0 drives the input port sio_mosi_i, which instances leave unconnected, as
-    // yosys accepts it): the port is read as an output of the module (IR-INPUT-DRIVEN)
-    {
-        std::vector<std::vector<bool>> inside(body_.nets.size());
-        auto mark = [&](const SigSpec& s) {
-            for (const auto& c : s.chunks())
-                if (!c.isConst()) {
-                    auto& m = inside[c.net.index()];
-                    if (m.size() < body_.net(c.net).width)
-                        m.resize(body_.net(c.net).width, false);
-                    for (std::uint32_t i = 0; i < c.width; ++i)
-                        m[c.offset + i] = true;
-                }
-        };
-        for (const auto& c : body_.connections)
-            mark(c.lhs);
-        for (const auto& r : body_.registers)
-            mark(r.q);
-        for (const auto& l : body_.latches)
-            mark(l.q);
-        for (const auto& ch : body_.children)
-            for (const auto& pb : ch.ports)
-                if (pb.dir == PortDir::Out)
-                    mark(pb.actual);
-        for (auto& p : body_.ports) {
-            if (p.dir != PortDir::In)
-                continue;
-            const auto& m = inside[p.net.index()];
-            const auto w = body_.net(p.net).width;
-            if (w == 0 || m.size() < w || !std::all_of(m.begin(), m.begin() + w, [](bool b) { return b; }))
-                continue;
-            p.dir = PortDir::Out;
-            sink.report({"IR-INPUT-DRIVEN", Severity::Warning,
-                         "input port '" + p.name + "' of module '" + body_.name +
-                             "' is driven inside the module: read as an output (a value connected to it from outside "
-                             "is not analyzed)",
-                         body_.net(p.net).loc, {}});
-        }
-    }
     for (const auto& p : body_.ports)
         if (p.dir == PortDir::In)
             add(body_.netSig(p.net), "input port");

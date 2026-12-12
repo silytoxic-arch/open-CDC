@@ -35,6 +35,7 @@ struct Expr;
 struct Stmt;
 struct Decl;
 struct SubtypeIndication;
+struct Subprogram;
 using ExprPtr = std::unique_ptr<Expr>;
 using StmtPtr = std::unique_ptr<Stmt>;
 using DeclPtr = std::unique_ptr<Decl>;
@@ -112,6 +113,11 @@ struct ElementAssoc {
 
 enum class RangeDir : std::uint8_t { To, Downto };
 
+struct Signature {
+    std::vector<ExprPtr> params;
+    ExprPtr result;
+};
+
 struct Expr {
     ExprKind kind = ExprKind::Simple;
     Loc loc;
@@ -129,6 +135,7 @@ struct Expr {
     ExprPtr rhs;                 ///< Binary/Range right
     std::vector<ElementAssoc> elements; ///< Aggregate
     SubtypePtr subtype;          ///< Subtype / External type
+    std::unique_ptr<Signature> signature; ///< optional subprogram name signature
     bool parenthesized = false;  ///< written as ( expr ): blocks positional-aggregate ambiguity checks
 
     Expr() = default;
@@ -159,6 +166,10 @@ struct InterfaceDecl {
     Mode mode = Mode::None;
     SubtypePtr subtype;
     ExprPtr init;
+    std::unique_ptr<Subprogram> subprogram; ///< Function / Procedure interface
+    enum class PackageMap : std::uint8_t { Explicit, Box, Default };
+    PackageMap packageMap = PackageMap::Explicit;
+    std::vector<Assoc> packageActuals;
     bool bus = false;
     Loc loc;
 };
@@ -188,8 +199,6 @@ struct TypeDef {
     Loc loc;
 };
 
-struct Subprogram;
-
 enum class DeclKind : std::uint8_t {
     Signal,
     Variable,
@@ -205,7 +214,40 @@ enum class DeclKind : std::uint8_t {
     Subprogram,        ///< declaration or body
     Use,
     PackageInst,       ///< VHDL-2008 package instantiation
-    Ignored,           ///< group, disconnect, configuration specification, PSL, ...
+    ConfigurationSpec,
+    Ignored,           ///< group, disconnect, PSL, ...
+};
+
+struct BlockConfiguration;
+
+struct ConfigurationSpec {
+    enum class Selection : std::uint8_t { Labels, All, Others };
+    enum class Aspect : std::uint8_t { None, Entity, Configuration, Open };
+    Selection selection = Selection::Labels;
+    Aspect aspect = Aspect::None;
+    std::vector<Ident> labels;
+    ExprPtr component;
+    ExprPtr unit;
+    Ident architecture;
+    std::vector<Assoc> genericMap;
+    std::vector<Assoc> portMap;
+    std::unique_ptr<BlockConfiguration> block; ///< component configurations only
+    Loc loc;
+
+    [[nodiscard]] bool hasBinding() const noexcept {
+        return aspect != Aspect::None || !genericMap.empty() || !portMap.empty();
+    }
+};
+
+struct BlockConfiguration {
+    Ident label; ///< architecture, block, or generate label
+    Ident library; ///< optional qualifier on an architecture name
+    ExprPtr selector; ///< generate index, range, or alternative label
+    std::vector<DeclPtr> uses;
+    std::vector<std::unique_ptr<BlockConfiguration>> blocks;
+    std::vector<std::unique_ptr<ConfigurationSpec>> components;
+    const BlockConfiguration* parent = nullptr;
+    Loc loc;
 };
 
 struct Decl {
@@ -223,7 +265,9 @@ struct Decl {
     std::vector<ExprPtr> useNames;         ///< Use: selected names
     ExprPtr unit;                          ///< PackageInst: uninstantiated package name
     std::vector<Assoc> genericMap;         ///< PackageInst
+    std::unique_ptr<ConfigurationSpec> configuration;
     std::string what;                      ///< Ignored: what it was
+    bool guardedSignal = false;           ///< Signal declared with the register or bus kind
 };
 
 struct Subprogram {
@@ -381,6 +425,8 @@ struct DesignUnit {
     std::vector<StmtPtr> stmts;          ///< Entity (passive statements) / Architecture
     ExprPtr instantiated;                ///< PackageInstance: uninstantiated package
     std::vector<Assoc> genericMap;       ///< PackageInstance
+    Ident configurationEntityLibrary;
+    std::unique_ptr<BlockConfiguration> configuration;
     std::string library = "work";        ///< library the unit is analyzed into
     Loc loc;
 };

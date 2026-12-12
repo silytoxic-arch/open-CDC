@@ -5,6 +5,7 @@
 #include "frontend/vhdl/VhdlLexer.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 
 namespace opencdc::vhdl {
@@ -35,6 +36,7 @@ Symbol* Elaborator::newSymbol(SymKind k, const std::string& key, const std::stri
     s.key = key;
     s.display = display;
     s.loc = l;
+    s.storageScope = body ? body->storageScope : nullptr;
     return &s;
 }
 
@@ -114,6 +116,55 @@ PackageInfo* Elaborator::findPackage(const std::string& libName, const std::stri
     return raw;
 }
 
+namespace {
+
+const DesignUnit* uninstantiatedPackage(const PackageInfo* package) {
+    const auto* decl = package ? package->decl : nullptr;
+    return decl && decl->kind == UnitKind::Package && !decl->generics.empty() && decl->genericMap.empty()
+        ? decl : nullptr;
+}
+
+bool sameSubtype(const Type& a, const Type& b) {
+    if (&a == &b)
+        return true;
+    if (&a.baseType() != &b.baseType())
+        return false;
+    if (a.isArray())
+        return a.indexRanges == b.indexRanges && sameSubtype(*a.element, *b.element);
+    if (a.kind == TypeKind::Record)
+        return std::ranges::equal(a.fields, b.fields, [](const FieldInfo& x, const FieldInfo& y) {
+            return sameSubtype(*x.type, *y.type);
+        });
+    if (a.constrained != b.constrained)
+        return false;
+    if (!a.constrained)
+        return true;
+    if (a.kind == TypeKind::Real)
+        return a.rrange.left == b.rrange.left && a.rrange.right == b.rrange.right &&
+               a.rrange.ascending == b.rrange.ascending;
+    return a.range == b.range;
+}
+
+bool matchingPackageActuals(const Symbol& actual, const Symbol& required) {
+    if (actual.kind != required.kind)
+        return false;
+    switch (actual.kind) {
+        case SymKind::Type:
+            return actual.type && required.type && sameSubtype(*actual.type, *required.type);
+        case SymKind::Package:
+            return actual.package == required.package;
+        case SymKind::Subprogram:
+            return actual.genericSubprogram == required.genericSubprogram &&
+                   actual.genericOperator == required.genericOperator;
+        case SymKind::Constant:
+            return actual.value.known() && required.value.known() && *actual.value.value == *required.value.value;
+        default:
+            return false;
+    }
+}
+
+} // namespace
+
 void Elaborator::elaboratePackage(PackageInfo& p) {
     if (p.elaborated || p.inProgress)
         return;
@@ -121,64 +172,150 @@ void Elaborator::elaboratePackage(PackageInfo& p) {
     p.scope.parent = root;
     p.scope.workLibrary = p.library;
     p.scope.label = p.library + "." + p.name;
+    if (p.decl && p.decl->kind == UnitKind::PackageInstance) {
+        Ctx caller;
+        caller.scope = newScope(root, p.scope.label + " actuals");
+        caller.constOnly = true;
+        applyContext(*caller.scope, p.decl->context, p.library);
+        instantiatePackage(p, *p.decl->instantiated, p.decl->genericMap, caller, p.decl->loc);
+        return;
+    }
     if (p.decl) {
         applyContext(p.scope, p.decl->context, p.library);
-        Ctx ctx;
-        ctx.scope = &p.scope;
-        ctx.constOnly = true;
-        if (p.decl->kind == UnitKind::PackageInstance) {
-            // package p is new lib.generic_pkg generic map (...)
-            const auto syms = resolveName(*p.decl->instantiated, ctx);
-            PackageInfo* gen = !syms.empty() && syms.front()->kind == SymKind::Package ? syms.front()->package : nullptr;
-            if (!gen || !gen->decl) {
-                error("VHDL-PACKAGE-INST", "cannot instantiate package '" + p.name + "'", p.decl->loc);
-            }
-            else {
-                applyContext(p.scope, gen->decl->context, gen->library);
-                // generics bound to the generic map actuals
-                std::size_t pos = 0;
-                for (const auto& g : gen->decl->generics) {
-                    declareInterface(p.scope, g, ctx);
-                    for (const auto& n : g.names) {
-                        const Expr* actual = nullptr;
-                        for (const auto& a : p.decl->genericMap) {
-                            if (a.formal && a.formal->kind == ExprKind::Simple && a.formal->ident.key == n.key)
-                                actual = a.actual.get();
-                        }
-                        if (!actual && pos < p.decl->genericMap.size() && !p.decl->genericMap[pos].formal)
-                            actual = p.decl->genericMap[pos].actual.get();
-                        ++pos;
-                        auto* v = p.scope.local(n.key);
-                        if (v && actual && actual->kind != ExprKind::Open && actual->kind != ExprKind::Box) {
-                            Symbol* gs = v->back();
-                            gs->value = eval(*actual, ctx, gs->type);
-                        }
-                    }
-                }
-                for (const auto& d : gen->decl->decls)
-                    declare(p.scope, *d, ctx);
-                if (auto* lib = library(gen->library))
-                    if (auto it = lib->packageBodies.find(gen->name); it != lib->packageBodies.end())
-                        p.body = it->second;
-            }
-        }
-        else if (!p.decl->generics.empty()) {
-            // uninstantiated generic package: only a template for "package ... is new"
+        if (uninstantiatedPackage(&p)) {
+            // An unbound template has no specialized declarations or body.
             p.inProgress = false;
             p.elaborated = true;
             return;
         }
-        else {
-            for (const auto& d : p.decl->decls)
-                declare(p.scope, *d, ctx);
+
+        Ctx ctx;
+        ctx.scope = &p.scope;
+        ctx.constOnly = true;
+        if (!p.decl->generics.empty()) {
+            Ctx caller = ctx;
+            caller.scope = newScope(root, p.scope.label + " actuals");
+            *caller.scope = p.scope;
+            if (!bindGenericMap(p.decl->generics, p.scope, "package '" + p.name + "'", p.decl->genericMap,
+                                caller, p.decl->loc)) {
+                p.inProgress = false;
+                p.elaborated = true;
+                p.body = nullptr;
+                return;
+            }
         }
+        elaborateDeclarativePart(p.scope, p.decl->decls, ctx);
     }
     p.inProgress = false;
     p.elaborated = true;
-    // Deferred constants need the body; elaborate it eagerly (cheap: only
-    // declarations, subprogram bodies are bound, not executed).
     if (p.body)
         elaboratePackageBody(p);
+}
+
+bool Elaborator::instantiatePackage(PackageInfo& p, const Expr& target, const std::vector<Assoc>& map,
+                                     Ctx& caller, Loc loc) {
+    p.inProgress = true;
+    const auto matches = resolveName(target, caller);
+    PackageInfo* source = !matches.empty() && matches.front()->kind == SymKind::Package
+        ? matches.front()->package : nullptr;
+    const DesignUnit* definition = uninstantiatedPackage(source);
+    if (!definition) {
+        error("VHDL-PACKAGE-INST", "package '" + p.name + "' must instantiate an uninstantiated generic package", loc);
+        p.inProgress = false;
+        p.elaborated = true;
+        return false;
+    }
+    p.scope.label = p.library + "." + p.name;
+    p.scope.workLibrary = definition->library;
+    Scope* lexical = newScope(root, p.scope.label + " template");
+    applyContext(*lexical, definition->context, definition->library);
+    Symbol* self = newSymbol(SymKind::Package, definition->name.key, definition->name.text, definition->loc);
+    self->package = &p;
+    lexical->add(self);
+    lexical->packageInstance = &p;
+    p.scope.parent = lexical;
+    p.body = source->body;
+
+    // The implementation sees the template context. The map sees the lexical
+    // scope of the package instantiation, including local types and functions.
+    if (!bindGenericMap(definition->generics, p.scope, "package '" + p.name + "'", map, caller, loc)) {
+        p.body = nullptr;
+        p.inProgress = false;
+        p.elaborated = true;
+        return false;
+    }
+    p.templateDecl = definition;
+    Ctx ctx;
+    ctx.scope = &p.scope;
+    ctx.constOnly = true;
+    elaborateDeclarativePart(p.scope, definition->decls, ctx);
+    p.inProgress = false;
+    p.elaborated = true;
+    if (p.body)
+        elaboratePackageBody(p);
+    return true;
+}
+
+bool Elaborator::bindInterfacePackage(Scope& scope, const InterfaceDecl& declaration, const Expr* actual,
+                                      Ctx& caller, Symbol* implicit, Loc location) {
+    const auto& name = declaration.names.front();
+    const std::string owner = "generic package '" + name.text + "'";
+    auto fail = [&](const std::string& message, std::vector<std::string> notes = {}) {
+        notes.insert(notes.begin(), "generic declared at " + toString(srcLoc(name.loc)));
+        error("VHDL-GENERIC-MAP", owner + " " + message, actual ? actual->loc : location, std::move(notes));
+        return false;
+    };
+    if (!actual && !implicit)
+        return fail("requires an instantiated package actual");
+    if (actual && actual->kind != ExprKind::Simple && actual->kind != ExprKind::Selected)
+        return fail("requires a package name");
+    auto selectPackage = [](const std::vector<Symbol*>& candidates) -> PackageInfo* {
+        return !candidates.empty() && candidates.front()->kind == SymKind::Package
+            ? candidates.front()->package : nullptr;
+    };
+    PackageInfo* supplied = actual ? selectPackage(resolveName(*actual, caller)) :
+                                     (implicit->kind == SymKind::Package ? implicit->package : nullptr);
+    if (!supplied || !supplied->templateDecl)
+        return fail("requires an instantiated package actual");
+
+    Ctx formalCtx;
+    formalCtx.scope = &scope;
+    formalCtx.constOnly = true;
+    const auto* expected = uninstantiatedPackage(selectPackage(resolveName(*declaration.init, formalCtx)));
+    if (!expected)
+        return fail("does not name an uninstantiated generic package as its template");
+    if (supplied->templateDecl != expected)
+        return fail("requires an instance of '" + expected->library + "." + expected->name.text + "'",
+                    {"actual package is an instance of '" + supplied->templateDecl->library + "." +
+                     supplied->templateDecl->name.text + "'"});
+
+    if (declaration.packageMap != InterfaceDecl::PackageMap::Box) {
+        if (declaration.packageMap == InterfaceDecl::PackageMap::Default) {
+            for (const auto& generic : expected->generics)
+                if (!generic.init || generic.cls == InterfaceDecl::Class::Type ||
+                    generic.cls == InterfaceDecl::Class::Package)
+                    return fail("uses a default map but template generic '" + generic.names.front().text +
+                                "' has no default");
+        }
+        Scope* requirements = newScope(root, owner + " constraints");
+        applyContext(*requirements, expected->context, expected->library);
+        if (!bindGenericMap(expected->generics, *requirements, owner, declaration.packageActuals, formalCtx, location))
+            return false;
+        for (const auto& generic : expected->generics) {
+            for (const auto& formal : generic.names) {
+                const auto* have = supplied->scope.local(formal.key);
+                const auto* want = requirements->local(formal.key);
+                if (!have || !want || !matchingPackageActuals(*have->front(), *want->front()))
+                    return fail("has a mismatched actual for template generic '" + formal.text + "'",
+                                {"template generic declared at " + toString(srcLoc(formal.loc))});
+            }
+        }
+    }
+
+    Symbol* bound = newSymbol(SymKind::Package, name.key, name.text, name.loc);
+    bound->package = supplied;
+    scope.add(bound);
+    return true;
 }
 
 void Elaborator::preparePackageBodyScope(PackageInfo& p) {
@@ -188,7 +325,7 @@ void Elaborator::preparePackageBodyScope(PackageInfo& p) {
     p.bodyScope.parent = &p.scope;
     p.bodyScope.workLibrary = p.library;
     p.bodyScope.label = p.scope.label + " body";
-    applyContext(p.bodyScope, p.body->context, p.library);
+    applyContext(p.bodyScope, p.body->context, p.body->library);
 }
 
 void Elaborator::elaboratePackageBody(PackageInfo& p) {
@@ -222,6 +359,46 @@ void Elaborator::elaborateEarlyBodies(PackageInfo& p, const std::string& key) {
         }
 }
 
+void Elaborator::applyUse(Scope& scope, const Expr& name, Loc location) {
+    if (name.kind != ExprKind::Selected) {
+        error("VHDL-USE", "use clause needs a selected name", location);
+        return;
+    }
+    Ctx ctx;
+    ctx.scope = &scope;
+    ctx.constOnly = true;
+    const auto prefix = resolveName(*name.prefix, ctx);
+    if (prefix.empty())
+        return;
+    const Symbol& prefixSymbol = *prefix.front();
+    const bool all = name.ident.key == "all";
+    if (prefixSymbol.kind == SymKind::Package) {
+        if (all)
+            scope.usedAll.push_back(&prefixSymbol.package->scope);
+        else
+            scope.usedItems.emplace_back(&prefixSymbol.package->scope, name.ident.key);
+        return;
+    }
+    if (prefixSymbol.kind != SymKind::Library) {
+        if (all)
+            warn("VHDL-USE", "'use " + name.prefix->ident.text + ".all' does not name a package", location);
+        return;
+    }
+    if (all) {
+        scope.usedLibraryUnits.emplace_back(prefixSymbol.library, std::string{});
+        return;
+    }
+
+    const auto units = lookupSelected(name, ctx);
+    if (units.empty())
+        return;
+    Symbol* unit = units.front();
+    if (unit->kind == SymKind::Package && !scope.local(unit->key))
+        scope.add(unit);
+    else if (unit->kind == SymKind::Component && !unit->component)
+        scope.usedLibraryUnits.emplace_back(prefixSymbol.library, unit->key);
+}
+
 void Elaborator::applyContext(Scope& scope, const std::vector<ContextItem>& items, const std::string& workLib) {
     scope.workLibrary = workLib;
     for (const auto& item : items) {
@@ -230,53 +407,10 @@ void Elaborator::applyContext(Scope& scope, const std::vector<ContextItem>& item
                 for (const auto& l : item.libraries)
                     scope.libraries.push_back(l.key);
                 break;
-            case ContextItem::Kind::Use: {
-                Decl d;
-                d.kind = DeclKind::Use;
-                d.loc = item.loc;
-                for (const auto& n : item.names) {
-                    // borrow: Decl owns ExprPtr; build a non-owning use by re-resolving here
-                    Ctx ctx;
-                    ctx.scope = &scope;
-                    ctx.constOnly = true;
-                    const Expr& name = *n;
-                    if (name.kind != ExprKind::Selected) {
-                        error("VHDL-USE", "use clause needs a selected name", item.loc);
-                        continue;
-                    }
-                    if (name.ident.key == "all") {
-                        auto syms = resolveName(*name.prefix, ctx);
-                        if (syms.empty())
-                            continue;
-                        if (syms.front()->kind == SymKind::Package) {
-                            scope.usedAll.push_back(&syms.front()->package->scope);
-                        }
-                        else if (syms.front()->kind == SymKind::Library) {
-                            // use lib.all: makes all units of the library visible (by name)
-                            scope.libraries.push_back(syms.front()->library);
-                        }
-                        else {
-                            warn("VHDL-USE", "'use " + name.prefix->ident.text + ".all' does not name a package",
-                                 item.loc);
-                        }
-                    }
-                    else {
-                        auto pre = resolveName(*name.prefix, ctx);
-                        if (pre.empty())
-                            continue;
-                        if (pre.front()->kind == SymKind::Package)
-                            scope.usedItems.emplace_back(&pre.front()->package->scope, name.ident.key);
-                        else if (pre.front()->kind == SymKind::Library) {
-                            // use lib.pkg; makes the package name directly visible (expanded names pkg.item)
-                            auto unit = resolveName(name, ctx);
-                            if (!unit.empty() && unit.front()->kind == SymKind::Package &&
-                                !scope.local(unit.front()->key))
-                                scope.add(unit.front());
-                        }
-                    }
-                }
+            case ContextItem::Kind::Use:
+                for (const auto& name : item.names)
+                    applyUse(scope, *name, item.loc);
                 break;
-            }
             case ContextItem::Kind::Context:
                 for (const auto& n : item.names) {
                     // context lib.ctx: apply its items
@@ -315,7 +449,10 @@ std::vector<Symbol*> Elaborator::lookup(Scope& scope, const std::string& key) {
     // Directly visible declarations: the innermost non-overloadable one
     // hides everything outside it.
     for (Scope* s = &scope; s; s = s->parent) {
-        if (const auto* v = s->local(key)) {
+        // The root contains the physical libraries. WORK denotes the working
+        // library of this design unit, even when a physical "work" also exists.
+        const std::string& directKey = s == root && key == "work" ? scope.workLibrary : key;
+        if (const auto* v = s->local(directKey)) {
             for (Symbol* sym : *v) {
                 if (!overloadable(sym)) {
                     if (out.empty())
@@ -400,15 +537,25 @@ std::vector<Symbol*> Elaborator::lookupSelected(const Expr& name, Ctx& ctx, bool
     if (p->kind == SymKind::Library) {
         const std::string lib = p->library;
         // package of the library
-        if (isBuiltinPackage(lib, key) || (library(lib) && library(lib)->packages.contains(key))) {
-            PackageInfo* pkg = findPackage(lib, key, name.loc);
+        PackageInfo* pkg = nullptr;
+        for (const Scope* scope = ctx.scope; scope; scope = scope->parent) {
+            auto* instance = scope->packageInstance;
+            if (instance && instance->templateDecl && instance->templateDecl->library == lib &&
+                instance->templateDecl->name.key == key) {
+                pkg = instance;
+                break;
+            }
+        }
+        if (pkg || isBuiltinPackage(lib, key) || (library(lib) && library(lib)->packages.contains(key))) {
+            if (!pkg)
+                pkg = findPackage(lib, key, name.loc);
             if (!pkg)
                 return {};
             Symbol* s = newSymbol(SymKind::Package, key, name.ident.text, name.loc);
             s->package = pkg;
             return {s};
         }
-        if (library(lib) && library(lib)->entities.contains(key)) {
+        if (const auto* units = library(lib); units && (units->entities.contains(key) || units->configurations.contains(key))) {
             Symbol* s = newSymbol(SymKind::Component, key, name.ident.text, name.loc);
             s->library = lib;
             return {s};
@@ -445,6 +592,13 @@ std::vector<Symbol*> Elaborator::resolveName(const Expr& name, Ctx& ctx, bool qu
         case ExprKind::Selected: return lookupSelected(name, ctx, quiet);
         default: return {};
     }
+}
+
+const Symbol* Elaborator::resolveComponent(const Expr& name, Ctx& ctx) {
+    for (const Symbol* symbol : resolveName(name, ctx, true))
+        if (symbol->kind == SymKind::Component && symbol->component)
+            return symbol;
+    return nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -527,11 +681,6 @@ std::optional<IntRange> Elaborator::discreteRange(const Expr& e, Ctx& ctx, const
         case ExprKind::Attribute: {
             const std::string& a = e.ident.key;
             if (a == "range" || a == "reverse_range") {
-                std::uint32_t dim = 1;
-                if (!e.args.empty()) {
-                    auto d = constInt(*e.args.front().actual, ctx);
-                    dim = d ? static_cast<std::uint32_t>(*d) : 1;
-                }
                 const Type* t = nullptr;
                 TypeSet ts = typesOf(*e.prefix, ctx);
                 if (ts.types.size() == 1)
@@ -542,14 +691,21 @@ std::optional<IntRange> Elaborator::discreteRange(const Expr& e, Ctx& ctx, const
                     return std::nullopt;
                 IntRange r;
                 if (t->isArray()) {
-                    if (dim == 0 || dim > t->indexRanges.size() || !t->indexRanges[dim - 1]) {
+                    const auto dim = arrayAttributeDimension(e, *t, ctx);
+                    if (!dim)
+                        return std::nullopt;
+                    if (!t->indexRanges[*dim]) {
                         error("VHDL-RANGE", "'range of an unconstrained array", e.loc);
                         return std::nullopt;
                     }
-                    r = *t->indexRanges[dim - 1];
-                    setType(t->indexTypes[dim - 1]);
+                    r = *t->indexRanges[*dim];
+                    setType(t->indexTypes[*dim]);
                 }
                 else if (t->isDiscrete()) {
+                    if (!e.args.empty()) {
+                        error("VHDL-ATTRIBUTE", "'" + e.ident.text + " of a scalar has no dimension parameter", e.loc);
+                        return std::nullopt;
+                    }
                     r = t->range;
                     setType(t);
                 }
@@ -581,13 +737,11 @@ std::optional<IntRange> Elaborator::discreteRange(const Expr& e, Ctx& ctx, const
     return std::nullopt;
 }
 
-const Type* Elaborator::subtype(const SubtypeIndication& s, Ctx& ctx) {
-    if (!s.mark)
-        return nullptr;
+const Type* Elaborator::constrainedSubtypeMark(const Expr& type, Ctx& ctx) {
     // Index constraints are written as a call on the type mark:
     // std_logic_vector(7 downto 0), t(open)(3 downto 0).
     std::vector<const Expr*> constraintLists;
-    const Expr* mark = s.mark.get();
+    const Expr* mark = &type;
     while (mark->kind == ExprKind::Call) {
         constraintLists.push_back(mark);
         mark = mark->prefix.get();
@@ -596,7 +750,6 @@ const Type* Elaborator::subtype(const SubtypeIndication& s, Ctx& ctx) {
     const Type* t = typeMark(*mark, ctx);
     if (!t)
         return nullptr;
-    bool resolved = s.resolution != nullptr;
     // apply index constraints level by level (array of arrays: element constraint)
     std::function<const Type*(const Type*, std::size_t)> constrain = [&](const Type* at,
                                                                         std::size_t level) -> const Type* {
@@ -610,6 +763,10 @@ const Type* Elaborator::subtype(const SubtypeIndication& s, Ctx& ctx) {
         std::vector<IntRange> ranges;
         bool open = false;
         for (std::size_t k = 0; k < c->args.size(); ++k) {
+            if (!c->args[k].actual || c->args[k].formal) {
+                error("VHDL-TYPE", "array subtype constraints require positional ranges", c->args[k].loc);
+                return at;
+            }
             const Expr& a = *c->args[k].actual;
             if (a.kind == ExprKind::Open) {
                 open = true;
@@ -643,7 +800,15 @@ const Type* Elaborator::subtype(const SubtypeIndication& s, Ctx& ctx) {
         }
         return sub;
     };
-    t = constrain(t, 0);
+    return constrain(t, 0);
+}
+
+const Type* Elaborator::subtype(const SubtypeIndication& s, Ctx& ctx) {
+    if (!s.mark)
+        return nullptr;
+    const Type* t = constrainedSubtypeMark(*s.mark, ctx);
+    if (!t)
+        return nullptr;
     if (s.range) {
         if (s.range->kind == ExprKind::Box)
             return t;
@@ -672,7 +837,7 @@ const Type* Elaborator::subtype(const SubtypeIndication& s, Ctx& ctx) {
         }
         t = types.rangeSubtype(t, *r);
     }
-    if (resolved && !t->resolved) {
+    if (s.resolution && !t->resolved) {
         Type copy = *t;
         copy.base = &t->baseType();
         copy.isSubtype = true;
@@ -847,6 +1012,173 @@ void Elaborator::resolveParams(Symbol& sub) {
         sub.type = typeMark(*sub.decl->returnType, ctx);
 }
 
+bool Elaborator::bindInterfaceSubprogram(Scope& scope, const InterfaceDecl& declaration, const Expr* actual,
+                                         Ctx& caller, Symbol* implicit, Loc location) {
+    const Subprogram& profile = *declaration.subprogram;
+    const Ident& name = profile.designator;
+    const std::string description = "generic " + std::string(profile.isFunction ? "function" : "procedure") +
+                                    " '" + name.text + "'";
+    auto fail = [&](const std::string& message, Loc at) {
+        error("VHDL-GENERIC-MAP", description + " " + message, at,
+              {"generic declared at " + toString(srcLoc(name.loc))});
+        return false;
+    };
+    if (scope.local(name.key)) {
+        unsupported("IR-UNSUPPORTED-GENERIC", "overloaded interface " + description, name.loc);
+        return false;
+    }
+    Symbol* formal = newSymbol(SymKind::Subprogram, name.key, name.text, name.loc);
+    formal->decl = &profile;
+    formal->declScope = &scope;
+    formal->isFunction = profile.isFunction;
+    formal->pure = profile.pure;
+    const int before = errors_;
+    resolveParams(*formal);
+    if (errors_ != before)
+        return false;
+
+    Ctx source = caller;
+    Expr boxName(ExprKind::Simple, location);
+    boxName.ident = name;
+    if (!actual && !implicit) {
+        if (!declaration.init)
+            return fail("requires a subprogram actual or default", location);
+        if (declaration.init->kind == ExprKind::Box)
+            actual = &boxName;
+        else {
+            actual = declaration.init.get();
+            source.scope = &scope;
+        }
+    }
+
+    auto sameType = [](const Type* a, const Type* b) {
+        return a && b && &a->baseType() == &b->baseType();
+    };
+    auto signatureMatches = [&](const Expr& expr, Ctx& ctx) {
+        if (!expr.signature)
+            return true;
+        const auto& signature = *expr.signature;
+        if (signature.params.size() != formal->params.size() ||
+            static_cast<bool>(signature.result) != formal->isFunction)
+            return false;
+        for (std::size_t k = 0; k < signature.params.size(); ++k)
+            if (!sameType(typeMark(*signature.params[k], ctx), formal->params[k].type))
+                return false;
+        return !signature.result || sameType(typeMark(*signature.result, ctx), formal->type);
+    };
+    auto conforms = [&](Symbol& candidate) {
+        if (candidate.kind != SymKind::Subprogram || candidate.isFunction != formal->isFunction ||
+            candidate.implicitOp || (candidate.decl && !candidate.decl->generics.empty()))
+            return false;
+        resolveParams(candidate);
+        if (candidate.params.size() != formal->params.size() ||
+            (formal->isFunction && !sameType(candidate.type, formal->type)))
+            return false;
+        for (std::size_t k = 0; k < formal->params.size(); ++k) {
+            const auto& a = candidate.params[k];
+            const auto& f = formal->params[k];
+            if (a.cls != f.cls || a.mode != f.mode || !sameType(a.type, f.type))
+                return false;
+        }
+        return true;
+    };
+
+    Expr operatorName(ExprKind::Simple, actual ? actual->loc : location);
+    if (actual && actual->kind == ExprKind::String) {
+        auto key = actual->text;
+        std::ranges::transform(key, key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        operatorName.ident = {"\"" + actual->text + "\"", "\"" + key + "\"", actual->loc};
+        actual = &operatorName;
+    }
+    if (actual && actual->kind == ExprKind::Attribute) {
+        unsupported("IR-UNSUPPORTED-GENERIC", "attribute actual of " + description, actual->loc);
+        return false;
+    }
+    if (actual && actual->kind != ExprKind::Simple && actual->kind != ExprKind::Selected)
+        return fail("requires a subprogram name", actual->loc);
+    if (actual && !signatureMatches(*actual, source))
+        return fail("has an actual signature that does not conform to its profile", actual->loc);
+
+    auto visible = implicit ? std::vector<Symbol*>{implicit} : resolveName(*actual, source, true);
+    std::set<Symbol*> visited(visible.begin(), visible.end());
+    std::vector<Symbol*> matches;
+    for (std::size_t k = 0; k < visible.size(); ++k) {
+        Symbol* candidate = visible[k];
+        if (candidate->kind == SymKind::Alias && candidate->aliasTarget) {
+            Ctx aliasCtx = source;
+            aliasCtx.scope = candidate->aliasScope;
+            if (!signatureMatches(*candidate->aliasTarget, aliasCtx))
+                return fail("has an alias signature that does not conform to its profile", candidate->loc);
+            for (Symbol* target : resolveName(*candidate->aliasTarget, aliasCtx, true))
+                if (visited.insert(target).second)
+                    visible.push_back(target);
+        }
+        else if (conforms(*candidate)) {
+            matches.push_back(candidate);
+        }
+    }
+    if (errors_ != before)
+        return false;
+    if (matches.size() > 1 && actual && actual->kind == ExprKind::Simple) {
+        // A directly declared homograph hides imports and outer declarations.
+        for (const Scope* enclosing = source.scope; enclosing; enclosing = enclosing->parent) {
+            const auto* direct = enclosing->local(actual->ident.key);
+            if (!direct)
+                continue;
+            const auto localMatch = [&](const Symbol* item) { return std::ranges::find(*direct, item) != direct->end(); };
+            if (std::ranges::any_of(matches, localMatch)) {
+                std::erase_if(matches, [&](const Symbol* item) { return !localMatch(item); });
+                break;
+            }
+        }
+    }
+    if (matches.size() > 1)
+        return fail("has an ambiguous subprogram actual '" + actual->ident.text + "'", actual->loc);
+    if (!matches.empty()) {
+        Symbol& selected = *matches.front();
+        if (formal->isFunction && formal->pure && !selected.pure)
+            return fail("cannot bind to an impure function '" + selected.display + "'", actual ? actual->loc : location);
+        formal->genericOperator = selected.genericOperator;
+        if (selected.genericOperator == Op::None)
+            formal->genericSubprogram = selected.genericSubprogram ? selected.genericSubprogram : &selected;
+        for (std::size_t k = 0; k < formal->params.size(); ++k)
+            formal->params[k].type = selected.params[k].type;
+        formal->type = selected.type;
+        scope.add(formal);
+        return true;
+    }
+
+    if (actual && actual->kind == ExprKind::Simple && actual->ident.key.starts_with('"') &&
+        formal->isFunction && !formal->params.empty() && formal->params.size() <= 2 &&
+        std::ranges::all_of(formal->params, [](const ParamInfo& p) {
+            return p.cls == InterfaceDecl::Class::Constant && p.mode == Mode::In && p.type;
+        })) {
+        std::vector<TypeSet> operands;
+        for (const auto& p : formal->params)
+            operands.push_back(TypeSet{{p.type}});
+        for (int code = static_cast<int>(Op::None) + 1; code <= static_cast<int>(Op::RedXnor); ++code) {
+            const auto op = static_cast<Op>(code);
+            if (actual->ident.key != std::string("\"") + opSymbol(op) + "\"")
+                continue;
+            for (const auto& option : predefinedCandidates(op, operands, formal->type)) {
+                if (!sameType(option.result, formal->type) ||
+                    !std::ranges::equal(option.params, formal->params,
+                                        [&](const Type* a, const ParamInfo& f) { return sameType(a, f.type); }))
+                    continue;
+                formal->genericOperator = op;
+                for (std::size_t k = 0; k < formal->params.size(); ++k)
+                    formal->params[k].type = option.params[k];
+                formal->type = option.result;
+                scope.add(formal);
+                return true;
+            }
+        }
+    }
+
+    const std::string spelling = actual ? actual->ident.text : implicit->display;
+    return fail("has no conforming subprogram actual '" + spelling + "'", actual ? actual->loc : location);
+}
+
 namespace {
 
 /// Same parameter profile (by type-mark spelling): binds a subprogram body
@@ -904,34 +1236,6 @@ void Elaborator::bindSubprogramBody(Scope& scope, Symbol& def) {
     def.bodyScope = &scope;
 }
 
-void Elaborator::declareInterface(Scope& scope, const InterfaceDecl& d, Ctx& ctx) {
-    // generics of entities/packages/blocks: constants
-    if (d.cls == InterfaceDecl::Class::Type) {
-        for (const auto& n : d.names) {
-            Symbol* s = newSymbol(SymKind::Type, n.key, n.text, n.loc);
-            s->type = std_.integer; // unbound generic type: placeholder
-            scope.add(s);
-        }
-        return;
-    }
-    if (d.cls == InterfaceDecl::Class::Function || d.cls == InterfaceDecl::Class::Procedure ||
-        d.cls == InterfaceDecl::Class::Package) {
-        unsupported("IR-UNSUPPORTED-GENERIC", "subprogram/package generic '" + d.names.front().text + "'", d.loc);
-        return;
-    }
-    const Type* t = d.subtype ? subtype(*d.subtype, ctx) : nullptr;
-    for (const auto& n : d.names) {
-        Symbol* s = newSymbol(SymKind::Constant, n.key, n.text, n.loc);
-        s->type = t;
-        if (d.init) {
-            s->value = eval(*d.init, ctx, t);
-            if (s->value.valid() && t && t->isArray() && !t->isFullyConstrained())
-                s->type = s->value.type;
-        }
-        scope.add(s);
-    }
-}
-
 void Elaborator::declare(Scope& scope, const Decl& d, Ctx& ctx) {
     switch (d.kind) {
         case DeclKind::Constant: {
@@ -952,6 +1256,7 @@ void Elaborator::declare(Scope& scope, const Decl& d, Ctx& ctx) {
                     }
                 }
                 Symbol* s = newSymbol(SymKind::Constant, n.key, n.text, n.loc);
+                s->declScope = &scope;
                 s->type = t;
                 if (d.init) {
                     s->value = eval(*d.init, ctx, t);
@@ -1030,6 +1335,9 @@ void Elaborator::declare(Scope& scope, const Decl& d, Ctx& ctx) {
                                    n.text;
                 s->object = createStorageObject(name, t, d.kind == DeclKind::Signal, Mode::None, n.loc, {},
                                                 init.valid() ? &init : nullptr);
+                object(s->object).guardedSignal = d.guardedSignal;
+                if (d.guardedSignal)
+                    unsupported("IR-UNSUPPORTED-GUARDED", "guarded signal '" + name + "'", n.loc);
                 scope.add(s);
             }
             return;
@@ -1097,7 +1405,34 @@ void Elaborator::declare(Scope& scope, const Decl& d, Ctx& ctx) {
         case DeclKind::Component: {
             Symbol* s = newSymbol(SymKind::Component, d.names.front().key, d.names.front().text, d.loc);
             s->component = &d;
+            s->declScope = &scope;
             scope.add(s);
+            return;
+        }
+        case DeclKind::ConfigurationSpec: {
+            const ConfigurationSpec& spec = *d.configuration;
+            const Symbol* component = resolveComponent(*spec.component, ctx);
+            if (!component) {
+                error("VHDL-CONFIGURATION", "configuration specification does not name a declared component",
+                      spec.component->loc);
+                return;
+            }
+            for (const auto& earlier : scope.componentBindings) {
+                if (earlier.component == component && earlier.spec->selection != ConfigurationSpec::Selection::Labels) {
+                    error("VHDL-CONFIGURATION", "the all or others specification must be last for component '" +
+                                                   component->display + "'", spec.loc,
+                          {"earlier specification at " + toString(srcLoc(earlier.spec->loc))});
+                    return;
+                }
+            }
+            Scope* actualScope = &scope;
+            if (!spec.genericMap.empty() || !spec.portMap.empty() || spec.aspect == ConfigurationSpec::Aspect::Configuration) {
+                // The map can refer to declarations visible at this point,
+                // including use clauses that precede the specification.
+                actualScope = newScope(scope.parent, scope.label);
+                *actualScope = scope;
+            }
+            scope.componentBindings.push_back({component, &spec, actualScope});
             return;
         }
         case DeclKind::AttributeDecl: {
@@ -1116,6 +1451,7 @@ void Elaborator::declare(Scope& scope, const Decl& d, Ctx& ctx) {
             auto apply = [&](Symbol* target) {
                 target->attributes.emplace_back(attr, v);
                 if ((target->kind == SymKind::Signal || target->kind == SymKind::Variable) && body &&
+                    target->storageScope == body->storageScope &&
                     target->object >= 0 && target->object < kFrameBase) {
                     // attributes on signals become net attributes (ASYNC_REG, ...)
                     // same rendering as Verilog attributes: strings keep their quotes
@@ -1163,66 +1499,28 @@ void Elaborator::declare(Scope& scope, const Decl& d, Ctx& ctx) {
             scope.add(s);
             return;
         }
-        case DeclKind::Use: {
-            ContextItem item;
-            item.kind = ContextItem::Kind::Use;
-            item.loc = d.loc;
-            // applyContext only reads the names: reuse the Decl's expressions
-            for (const auto& n : d.useNames) {
-                Ctx c2;
-                c2.scope = &scope;
-                c2.constOnly = true;
-                const Expr& name = *n;
-                if (name.kind != ExprKind::Selected)
-                    continue;
-                if (name.ident.key == "all") {
-                    auto syms = resolveName(*name.prefix, c2);
-                    if (!syms.empty() && syms.front()->kind == SymKind::Package)
-                        scope.usedAll.push_back(&syms.front()->package->scope);
-                }
-                else {
-                    auto pre = resolveName(*name.prefix, c2);
-                    if (!pre.empty() && pre.front()->kind == SymKind::Package)
-                        scope.usedItems.emplace_back(&pre.front()->package->scope, name.ident.key);
-                }
-            }
+        case DeclKind::Use:
+            for (const auto& name : d.useNames)
+                applyUse(scope, *name, d.loc);
             return;
-        }
         case DeclKind::PackageInst: {
-            // package p is new lib.gp generic map (...): handled like a design unit
             auto p = std::make_unique<PackageInfo>();
             p->library = scope.workLibrary;
-            p->name = d.names.front().key;
-            auto unit = std::make_unique<DesignUnit>();
-            unit->kind = UnitKind::PackageInstance;
-            unit->name = d.names.front();
-            unit->loc = d.loc;
-            // non-owning: the Decl outlives the elaboration
-            unit->instantiated.reset(const_cast<Expr*>(d.unit.get()));
-            for (const auto& a : d.genericMap) {
-                Assoc copy;
-                copy.loc = a.loc;
-                copy.formal.reset(a.formal.get());
-                copy.actual.reset(a.actual.get());
-                unit->genericMap.push_back(std::move(copy));
+            p->name = d.names.front().text;
+            auto* package = p.get();
+            const auto key = std::make_pair(p->library + "#local", p->name + "#" + std::to_string(packages.size()));
+            packages.emplace(key, std::move(p));
+            if (instantiatePackage(*package, *d.unit, d.genericMap, ctx, d.loc)) {
+                Symbol* symbol = newSymbol(SymKind::Package, d.names.front().key, d.names.front().text, d.loc);
+                symbol->package = package;
+                scope.add(symbol);
             }
-            p->decl = unit.get();
-            elaboratePackage(*p);
-            // release non-owning pointers
-            (void)unit->instantiated.release();
-            for (auto& a : unit->genericMap) {
-                (void)a.formal.release();
-                (void)a.actual.release();
-            }
-            p->decl = nullptr;
-            Symbol* s = newSymbol(SymKind::Package, d.names.front().key, d.names.front().text, d.loc);
-            s->package = p.get();
-            scope.add(s);
-            packages.emplace(std::make_pair(scope.workLibrary + "#local", p->name + std::to_string(symbols.size())),
-                             std::move(p));
             return;
         }
-        case DeclKind::Ignored: return;
+        case DeclKind::Ignored:
+            if (d.what == "disconnect")
+                unsupported("IR-UNSUPPORTED-GUARDED", "signal disconnection specification", d.loc);
+            return;
     }
 }
 

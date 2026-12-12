@@ -4,6 +4,7 @@
 #include "clock/ClockModel.h"
 #include "constraints/Sdc.h"
 #include "core/Diagnostic.h"
+#include "core/Progress.h"
 #include "graph/DesignView.h"
 
 #include <memory>
@@ -29,9 +30,11 @@ struct CdcOptions {
 /// judge (reconvergence, combined bits, mixed clocks, pulse sources).
 /// Rule hits are added afterwards by the rule engine (rules/).
 ///
-/// Diagnostics: GR-COMB-LOOP, CDC-NO-DOMAIN, CDC-INPUT-CLOCK.
+/// Diagnostics: GR-COMB-LOOP, CDC-NO-DOMAIN.
+/// Throws OperationCancelled when the cancellation token is set.
 [[nodiscard]] std::shared_ptr<CdcResult> analyzeCdc(const graph::DesignView& view, const clock::ClockModel& clocks,
                                                     const constraints::ConstraintSet& constraints,
-                                                    const CdcOptions& options, DiagnosticSink& sink);
+                                                    const CdcOptions& options, DiagnosticSink& sink,
+                                                    const CancellationToken& cancel = {});
 
 } // namespace opencdc::cdc

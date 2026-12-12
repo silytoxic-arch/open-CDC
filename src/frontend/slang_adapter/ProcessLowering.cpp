@@ -30,6 +30,7 @@
 #include <slang/ast/types/Type.h>
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <utility>
 #include <functional>
@@ -145,12 +146,40 @@ struct WrittenMemories : sast::ASTVisitor<WrittenMemories, sast::VisitFlags::Sta
         visitDefault(e);
     }
 };
+
+struct UnverifiedWrites : sast::ASTVisitor<UnverifiedWrites, sast::VisitFlags::Statements | sast::VisitFlags::Expressions> {
+    std::unordered_set<const sast::ValueSymbol*> targets;
+    std::unordered_set<const sast::SubroutineSymbol*> visited;
+
+    void add(const sast::Expression& expr) {
+        if (const auto* root = targetRoot(expr)) {
+            targets.insert(root);
+        }
+        else if (expr.kind == sast::ExpressionKind::Concatenation) {
+            for (const auto* operand : expr.as<sast::ConcatenationExpression>().operands())
+                add(*operand);
+        }
+        else if (expr.kind == sast::ExpressionKind::Conversion) {
+            add(expr.as<sast::ConversionExpression>().operand());
+        }
+    }
+    void handle(const sast::AssignmentExpression& assignment) {
+        add(assignment.left());
+        visitDefault(assignment);
+    }
+    void handle(const sast::CallExpression& call) {
+        if (!call.isSystemCall())
+            if (const auto* subroutine = std::get<0>(call.subroutine); subroutine && visited.insert(subroutine).second)
+                subroutine->getBody().visit(*this);
+        visitDefault(call);
+    }
+};
 } // namespace
 
 void BodyBuilder::findSharedMemories(const sast::Scope& scope) {
     // true dual-port RAM inferred from two always blocks (C64_MiSTer iecdrv_mem: written
     // on clock_a and on clock_b): as for the vendor memory models, each write port
-    // writes its own array and every read sees all of them
+    // writes its own array. Resolve reads after determining which bits each port writes.
     std::unordered_map<const sast::ValueSymbol*, std::vector<const sast::ProceduralBlockSymbol*>> writers;
     std::vector<const sast::ValueSymbol*> order;
     std::function<void(const sast::Scope&)> walk = [&](const sast::Scope& sc) {
@@ -214,16 +243,110 @@ std::optional<NetId> BodyBuilder::ownCopy(const sast::ValueSymbol& s) const {
 }
 
 SigSpec BodyBuilder::sharedRead(const sast::ValueSymbol& s, const SigSpec& own) {
-    const auto& m = sharedMem_.at(&s);
+    auto& m = sharedMem_.at(&s);
     const auto mine = ownCopy(s);
-    SigSpec v = own;
-    for (const auto n : m.copies) {
-        if (mine && n == *mine)
-            continue;
-        const SigSpec c = body_.netSig(n);
-        v = v.empty() ? c : cell(CellKind::Xor, {v, c}, c.width(), s.location);
+    const bool defaultRead = own.empty() || (mine && own == body_.netSig(*mine));
+    if (defaultRead && m.defaultRead.valid())
+        return body_.netSig(m.defaultRead);
+
+    Net result;
+    result.name = "$shared_read$" + std::to_string(sharedReads_.size());
+    result.width = body_.net(m.copies.front()).width;
+    result.msb = static_cast<std::int32_t>(result.width - 1);
+    result.kind = NetKind::Temp;
+    result.loc = loc(s.location);
+    const auto output = body_.addNet(std::move(result));
+    if (defaultRead) {
+        m.defaultRead = output;
+        sharedReads_.push_back({&s, output, std::nullopt, {}});
     }
-    return v;
+    else {
+        sharedReads_.push_back({&s, output, mine, own});
+    }
+    return body_.netSig(output);
+}
+
+void BodyBuilder::resolveSharedReads() {
+    if (sharedReads_.empty())
+        return;
+    using Range = std::pair<std::uint32_t, std::uint32_t>;
+    std::unordered_map<NetId, std::vector<Range>> coverage;
+    for (const auto& [symbol, memory] : sharedMem_)
+        for (const auto copy : memory.copies)
+            coverage.try_emplace(copy);
+
+    body_.visitDrivenSignals([&](const SigSpec& driven) {
+        for (const auto& part : driven.chunks())
+            if (!part.isConst())
+                if (auto found = coverage.find(part.net); found != coverage.end())
+                    found->second.emplace_back(part.offset, part.offset + part.width);
+    });
+    struct WriteEvent {
+        std::uint32_t offset;
+        NetId writer;
+        int delta;
+    };
+    struct Slice {
+        std::uint32_t first;
+        std::uint32_t end;
+        std::vector<NetId> writers;
+    };
+    std::unordered_map<const sast::ValueSymbol*, std::vector<Slice>> layouts;
+    for (const auto& read : sharedReads_) {
+        owner_.checkpoint();
+        const auto& copies = sharedMem_.at(read.memory).copies;
+        const auto original = copies.front();
+        auto [layout, inserted] = layouts.try_emplace(read.memory);
+        if (inserted) {
+            std::vector<WriteEvent> events;
+            for (const auto copy : copies)
+                for (const auto& [first, end] : coverage.at(copy)) {
+                    events.push_back({first, copy, 1});
+                    events.push_back({end, copy, -1});
+                }
+            std::ranges::sort(events, {}, &WriteEvent::offset);
+            std::map<NetId, int> active;
+            std::uint32_t first = 0;
+            const auto appendSlice = [&](std::uint32_t end) {
+                if (first == end)
+                    return;
+                std::vector<NetId> writers;
+                for (const auto& [writer, count] : active)
+                    writers.push_back(writer);
+                // Unwritten bits are still reads of the original array.
+                if (writers.empty())
+                    writers.push_back(original);
+                if (!layout->second.empty() && layout->second.back().writers == writers)
+                    layout->second.back().end = end;
+                else
+                    layout->second.push_back({first, end, std::move(writers)});
+                first = end;
+            };
+            for (const auto& event : events) {
+                owner_.checkpoint();
+                appendSlice(event.offset);
+                auto& count = active[event.writer];
+                count += event.delta;
+                if (count == 0)
+                    active.erase(event.writer);
+            }
+            appendSlice(body_.net(original).width);
+        }
+        SigSpec value;
+        for (const auto& slice : layout->second) {
+            const auto width = slice.end - slice.first;
+            SigSpec part;
+            for (const auto writer : slice.writers) {
+                const auto input = writer == read.writer ? read.own.extract(slice.first, width)
+                                                         : SigSpec::net(writer, width, slice.first);
+                part = part.empty() ? input
+                    : cell(CellKind::Xor, {part, input}, width, read.memory->location);
+            }
+            value.append(part);
+        }
+        body_.connections.push_back({body_.netSig(read.result), std::move(value), ConnKind::Assign,
+                                     loc(read.memory->location)});
+    }
 }
 
 SigSpec BodyBuilder::defaultValue(const sast::ValueSymbol& s) {
@@ -265,9 +388,12 @@ void BodyBuilder::assignTargets(const std::vector<LTarget>& targets, const SigSp
 
     std::uint32_t pos = 0;
     for (const auto& t : targets) {
-        const SigSpec part = v.extract(pos, t.width);
+        const auto width = t.writeWidth();
+        const SigSpec part = v.extract(pos + t.lowDiscard, width);
         pos += t.width;
-        if (t.width == 0)
+        if (width == 0)
+            continue;
+        if (t.dynamic && (hasLiteralNonBinary(t.index) || (t.subDynamic && hasLiteralNonBinary(t.subIndex))))
             continue;
         const bool nb = nonBlocking && !nbaAsBlocking_.contains(t.sym);
 
@@ -279,7 +405,7 @@ void BodyBuilder::assignTargets(const std::vector<LTarget>& targets, const SigSp
                             "continuous assignment to '" + std::string(t.sym->name) + "' with a dynamic index", l);
                 continue;
             }
-            body_.connections.push_back({SigSpec::net(*net, t.width, t.offset), part, ConnKind::Assign, loc(l)});
+            body_.connections.push_back({SigSpec::net(*net, width, t.offset), part, ConnKind::Assign, loc(l)});
             continue;
         }
 
@@ -288,10 +414,10 @@ void BodyBuilder::assignTargets(const std::vector<LTarget>& targets, const SigSp
         // a constant into a value that is all constant (an initial block clearing a
         // memory element by element: corundum queue_manager.v, 2^13 entries): in place,
         // without copying the whole value for every element
-        if (!nb && !t.dynamic && t.offset + t.width <= W) {
+        if (!nb && !t.dynamic && t.offset + width <= W) {
             if (auto* cur = st.cur.find(t.sym); cur && cur->width() == W && cur->overwriteConst(t.offset, part)) {
-                markBits(st.all[t.sym], W, t.offset, t.width);
-                markBits(st.any[t.sym], W, t.offset, t.width);
+                markBits(st.all[t.sym], W, t.offset, width);
+                markBits(st.any[t.sym], W, t.offset, width);
                 st.blockingWritten.insert(t.sym);
                 continue;
             }
@@ -307,10 +433,10 @@ void BodyBuilder::assignTargets(const std::vector<LTarget>& targets, const SigSp
             // stays constant, written in place element by element)
             const auto& init = body_.net(*n).init;
             base = init && init->width() == W ? SigSpec::constant(*init) : SigSpec::allX(W);
-            if (!t.dynamic && t.offset + t.width <= W && base.overwriteConst(t.offset, part)) {
+            if (!t.dynamic && t.offset + width <= W && base.overwriteConst(t.offset, part)) {
                 st.cur[t.sym] = std::move(base);
-                markBits(st.all[t.sym], W, t.offset, t.width);
-                markBits(st.any[t.sym], W, t.offset, t.width);
+                markBits(st.all[t.sym], W, t.offset, width);
+                markBits(st.any[t.sym], W, t.offset, width);
                 st.blockingWritten.insert(t.sym);
                 continue;
             }
@@ -322,11 +448,11 @@ void BodyBuilder::assignTargets(const std::vector<LTarget>& targets, const SigSp
 
         SigSpec next;
         if (!t.dynamic) {
-            if (t.offset + t.width > W)
+            if (t.offset + width > W)
                 continue;
             next = base.replaced(t.offset, part);
-            markBits(st.all[t.sym], W, t.offset, t.width);
-            markBits(st.any[t.sym], W, t.offset, t.width);
+            markBits(st.all[t.sym], W, t.offset, width);
+            markBits(st.any[t.sym], W, t.offset, width);
         }
         else {
             const SigSpec region = base.extract(t.offset, t.regionWidth);
@@ -352,9 +478,11 @@ void BodyBuilder::assignTargets(const std::vector<LTarget>& targets, const SigSp
                         sel.inputs = {whole, t.subIndex};
                         sel.width = t.subElemWidth;
                         sel.isSigned = t.subIndexSigned;
-                        sel.elemWidth = t.subElemWidth;
+                        sel.elemWidth = t.subUnitWidth;
                         sel.rangeLeft = t.subLeft;
                         sel.rangeRight = t.subRight;
+                        sel.indexAdjustment = t.subIndexAdjustment;
+                        sel.padPartialRead = t.subClipPartialWrite;
                         sel.origin = loc(l);
                         inner = emit(std::move(sel)).replaced(t.subInnerOffset, part);
                     }
@@ -363,9 +491,12 @@ void BodyBuilder::assignTargets(const std::vector<LTarget>& targets, const SigSp
                     in.inputs = {whole, t.subIndex, inner};
                     in.width = t.unitWidth;
                     in.isSigned = t.subIndexSigned;
-                    in.elemWidth = t.subInner ? t.subElemWidth : t.width;
+                    in.elemWidth = t.subUnitWidth;
                     in.rangeLeft = t.subLeft;
                     in.rangeRight = t.subRight;
+                    in.indexAdjustment = t.subIndexAdjustment;
+                    in.clipPartialWrite = t.subClipPartialWrite;
+                    in.ignoreNonBinaryWriteIndex = true;
                     in.origin = loc(l);
                     elem = emit(std::move(in));
                 }
@@ -380,6 +511,9 @@ void BodyBuilder::assignTargets(const std::vector<LTarget>& targets, const SigSp
             c.elemWidth = t.unitWidth;
             c.rangeLeft = t.left;
             c.rangeRight = t.right;
+            c.indexAdjustment = t.indexAdjustment;
+            c.clipPartialWrite = t.clipPartialWrite;
+            c.ignoreNonBinaryWriteIndex = true;
             c.origin = loc(l);
             next = base.replaced(t.offset, emit(std::move(c)));
             markBits(st.any[t.sym], W, t.offset, t.regionWidth); // not "all": only one element is written
@@ -401,6 +535,7 @@ void BodyBuilder::assignTargets(const std::vector<LTarget>& targets, const SigSp
 // ============================================================================
 
 void BodyBuilder::exec(const sast::Statement& s, ProcState& st) {
+    owner_.checkpoint();
     using SK = sast::StatementKind;
     ProcGuard guard(proc_, &st);
     if (st.returned)
@@ -437,7 +572,7 @@ void BodyBuilder::exec(const sast::Statement& s, ProcState& st) {
             if (v.lifetime == sast::VariableLifetime::Static) {
                 // initialized once, at time 0: a power-up value, not an assignment on
                 // every execution (always @(posedge clk) begin reg [1:0] dly = 0; ...)
-                lowerNetInitializer(v);
+                lowerNetInitializer(v, v.getInitializer());
                 return;
             }
             if (const auto* init = v.getInitializer())
@@ -469,11 +604,22 @@ void BodyBuilder::exec(const sast::Statement& s, ProcState& st) {
                 for (const auto& o : elseChain_)
                     any = cell(CellKind::Or, {any, o}, 1, l);
                 if (chainUnique || ed_.alwaysTrue(any)) {
+                    const auto watched = chainUnique ? SigSpec{} : exactMatchInputs(any);
+                    ProcState branch;
+                    if (!watched.empty())
+                        branch = st;
                     auto saved = std::exchange(elseChain_, {});
                     const bool savedUnique = std::exchange(elseChainUnique_, false);
-                    exec(c.ifTrue, st);
+                    exec(c.ifTrue, watched.empty() ? st : branch);
                     elseChain_ = std::move(saved);
                     elseChainUnique_ = savedUnique;
+                    if (!watched.empty()) {
+                        const auto guarded = cell(CellKind::CaseInferredDefault, {cond, watched}, 1, l);
+                        ProcState merged;
+                        merge(guarded, branch, st, merged, l);
+                        merged.all = std::move(branch.all);
+                        st = std::move(merged);
+                    }
                     return;
                 }
             }
@@ -573,8 +719,11 @@ void BodyBuilder::execExpressionStatement(const sast::Expression& e, ProcState& 
         }
         case sast::ExpressionKind::Call: {
             const auto& c = e.as<sast::CallExpression>();
-            if (c.isSystemCall())
-                return; // $display, $finish, $readmemh ...: simulation only
+            if (c.isSystemCall()) {
+                if (c.getSubroutineName() == "$readmemh" || c.getSubroutineName() == "$readmemb")
+                    loadMemoryFile(c);
+                return;
+            }
             if (c.getSubroutineKind() == sast::SubroutineKind::Task) {
                 execTaskCall(c, st, l);
                 return;
@@ -586,12 +735,158 @@ void BodyBuilder::execExpressionStatement(const sast::Expression& e, ProcState& 
     (void)lower(e); // evaluated for its side effects (e.g. inlined void function)
 }
 
+SigSpec BodyBuilder::exactMatchInputs(const SigSpec& condition) const {
+    SigSpec watched;
+    std::vector<SigSpec> work{condition};
+    std::unordered_set<NetId> visited;
+    while (!work.empty()) {
+        owner_.checkpoint();
+        auto signal = std::move(work.back());
+        work.pop_back();
+        for (const auto& chunk : signal.chunks()) {
+            if (chunk.isConst() || !visited.insert(chunk.net).second)
+                continue;
+            const auto* driver = ed_.driverOf(chunk.net);
+            if (!driver)
+                continue;
+            if (driver->kind == CellKind::CaseEq) {
+                for (const auto& operand : driver->inputs)
+                    for (const auto& input : operand.chunks())
+                        if (!input.isConst())
+                            watched.append(input);
+            }
+            else {
+                work.insert(work.end(), driver->inputs.begin(), driver->inputs.end());
+            }
+        }
+    }
+    return watched;
+}
+
+bool BodyBuilder::caseCovers(CellKind comparison, const SigSpec& selector,
+                             const std::vector<ConstBits>& items) const {
+    if (selector.empty() || items.empty())
+        return false;
+    struct SelectorBit {
+        Logic fixed = Logic::L0;
+        std::optional<std::size_t> variable;
+    };
+    std::vector<SelectorBit> bits;
+    std::vector<std::pair<NetId, std::uint32_t>> variables;
+    const std::size_t maxVariables = comparison == CellKind::CaseZEq ? 12 : 9;
+    for (const auto& chunk : selector.chunks()) {
+        for (std::uint32_t offset = 0; offset < chunk.width; ++offset) {
+            if (offset % 256 == 0)
+                owner_.checkpoint();
+            if (chunk.isConst()) {
+                bits.push_back({chunk.constant[offset], std::nullopt});
+                continue;
+            }
+            // A repeated signal bit (including sign extension) has a single value.
+            const auto signal = std::pair{chunk.net, chunk.offset + offset};
+            const auto found = std::ranges::find(variables, signal);
+            const auto index = static_cast<std::size_t>(found - variables.begin());
+            if (found == variables.end()) {
+                if (variables.size() == maxVariables)
+                    return false;
+                variables.push_back(signal);
+            }
+            bits.push_back({Logic::L0, index});
+        }
+    }
+
+    // Only casez can omit Z from the proof: on its selector, Z matches every
+    // item at that position. An ordinary case must also cover exact Z.
+    const std::size_t states = comparison == CellKind::CaseZEq ? 3 : 4;
+    std::vector<std::size_t> strides;
+    std::size_t combinations = 1;
+    for (std::size_t i = 0; i < variables.size(); ++i) {
+        strides.push_back(combinations);
+        combinations *= states;
+    }
+    std::vector<bool> covered(combinations, false);
+    std::size_t remaining = combinations;
+    std::set<std::pair<std::size_t, unsigned>> seenPatterns;
+    std::size_t visits = 0;
+    for (const auto& item : items) {
+        owner_.checkpoint();
+        std::vector<std::optional<Logic>> required(variables.size());
+        bool possible = true;
+        for (std::uint32_t bit = 0; bit < item.width(); ++bit) {
+            if (bit % 256 == 0)
+                owner_.checkpoint();
+            const auto level = item[bit];
+            if (caseBitMatch(comparison, std::nullopt, level) == true)
+                continue;
+            const auto selected = bit < bits.size() ? bits[bit] : SelectorBit{};
+            if (!selected.variable)
+                possible = caseBitMatch(comparison, selected.fixed, level) == true;
+            else {
+                auto& previous = required[*selected.variable];
+                possible = !previous || previous == level;
+                previous = level;
+            }
+            if (!possible)
+                break;
+        }
+        if (!possible)
+            continue;
+        std::size_t start = 0;
+        unsigned wildcardMask = 0;
+        std::vector<std::size_t> wildcardStrides;
+        std::size_t choices = 1;
+        for (std::size_t i = 0; i < required.size(); ++i) {
+            if (required[i])
+                start += static_cast<std::size_t>(*required[i]) * strides[i];
+            else {
+                wildcardMask |= 1U << i;
+                wildcardStrides.push_back(strides[i]);
+                choices *= states;
+            }
+        }
+        if (choices == combinations)
+            return true;
+        if (!seenPatterns.emplace(start, wildcardMask).second)
+            continue;
+        // Bound the proof on large overlapping item sets. Exhausting the
+        // budget leaves their explicit guards intact.
+        visits += choices;
+        if (visits > 8 * combinations)
+            return false;
+        for (std::size_t n = 0; n < choices; ++n) {
+            if (n % 256 == 0)
+                owner_.checkpoint();
+            auto code = n;
+            auto index = start;
+            for (const auto stride : wildcardStrides) {
+                index += (code % states) * stride;
+                code /= states;
+            }
+            if (!covered[index]) {
+                covered[index] = true;
+                if (--remaining == 0)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
 void BodyBuilder::execCase(const sast::Statement& s, ProcState& st) {
     const auto& c = s.as<sast::CaseStatement>();
     const auto l = s.sourceRange.start();
-    const bool inside = c.condition == sast::CaseStatementCondition::Inside;
-    const bool wildcard = c.condition != sast::CaseStatementCondition::Normal;
+    using Condition = sast::CaseStatementCondition;
+    const bool inside = c.condition == Condition::Inside;
+    const bool exact = c.condition == Condition::Normal && c.expr.type->isIntegral();
+    const auto comparison = c.condition == Condition::WildcardJustZ ? CellKind::CaseZEq
+                          : c.condition == Condition::WildcardXOrZ ? CellKind::CaseXEq
+                          : exact ? CellKind::CaseEq : CellKind::Eq;
+    const bool symmetricWildcard = comparison == CellKind::CaseZEq || comparison == CellKind::CaseXEq;
+    const bool canDeferDefault = !c.defaultCase && (exact || comparison == CellKind::CaseZEq);
+    const bool fourStateSelector = c.expr.unwrapImplicitConversions().type->isFourState();
     const SigSpec sel = lower(c.expr);
+    std::vector<ConstBits> constantItems;
+    SigSpec nonBinaryItemSignals;
 
     auto itemCond = [&](const sast::CaseStatement::ItemGroup& g) {
         SigSpec acc;
@@ -610,28 +905,49 @@ void BodyBuilder::execCase(const sast::Statement& s, ProcState& st) {
             const std::uint32_t w = std::max(v.width(), sel.width());
             SigSpec a = sel.resized(w, false);
             SigSpec b = v.resized(w, false);
-            const auto bc = b.asConst();
-            const CellKind k = (wildcard && !(bc && bc->isFullyDefined())) ? CellKind::EqWild : CellKind::Eq;
+            auto bc = b.asConst();
+            const bool fourStateItem = ie->unwrapImplicitConversions().type->isFourState();
+            if (canDeferDefault && !bc && fourStateItem)
+                for (const auto& chunk : b.chunks())
+                    if (!chunk.isConst())
+                        nonBinaryItemSignals.append(chunk);
+            const auto itemComparison = exact && !fourStateSelector &&
+                                                (!fourStateItem || (bc && bc->isFullyDefined()))
+                                          ? CellKind::Eq : comparison;
             SigSpec eq;
-            if (const auto ac = a.asConst(); k == CellKind::Eq && ac && bc && ac->isFullyDefined() && bc->isFullyDefined())
+            if (const auto ac = a.asConst(); itemComparison == CellKind::Eq && ac && bc &&
+                                                 ac->isFullyDefined() && bc->isFullyDefined())
                 // a constant selector (case (BITS) in C64_MiSTer sid_dac.sv): only the matching
                 // item is lowered, the others are not hardware
                 eq = SigSpec::constant(*ac == *bc ? 1 : 0, 1);
             else
-                eq = cell(k, {a, b}, 1, l);
+                eq = cell(itemComparison, {std::move(a), std::move(b)}, 1, l);
+            if (canDeferDefault && fourStateSelector && bc)
+                constantItems.push_back(std::move(*bc));
             acc = acc.empty() ? eq : cell(CellKind::Or, {acc, eq}, 1, l);
+            if (symmetricWildcard)
+                if (const auto matched = acc.asConst(); matched && matched->toUint() == 1)
+                    break;
         }
         return acc.empty() ? SigSpec::constant(0, 1) : acc;
     };
 
     const ProcState base = st;
     ProcState result = base;
-    if (c.defaultCase)
+    if (!symmetricWildcard && c.defaultCase)
         exec(*c.defaultCase, result);
-
     std::vector<SigSpec> conds;
-    for (const auto& g : c.items)
+    bool fixedMatch = false;
+    for (const auto& g : c.items) {
         conds.push_back(itemCond(g));
+        if (symmetricWildcard)
+            if (const auto matched = conds.back().asConst(); matched && matched->toUint() == 1) {
+                fixedMatch = true;
+                break;
+            }
+    }
+    if (symmetricWildcard && c.defaultCase && !fixedMatch)
+        exec(*c.defaultCase, result);
     // unique case / priority case: an item always matches (no match is a violation
     // at run time); synthesis reads it as a full case: the last item takes the rest
     // (unique0 makes no such promise)
@@ -640,10 +956,11 @@ void BodyBuilder::execCase(const sast::Statement& s, ProcState& st) {
     const bool fullCaseAttr = std::ranges::any_of(sym_.getCompilation().getAttributes(c), [](const auto* a) {
         return a->name == "full_case" || a->name == "FULL_CASE";
     });
-    if (!c.defaultCase && !conds.empty() &&
+    if (!c.defaultCase && !fixedMatch && !conds.empty() &&
         (c.check == sast::UniquePriorityCheck::Unique || c.check == sast::UniquePriorityCheck::Priority ||
          fullCaseAttr))
         conds.back() = SigSpec::constant(1, 1);
+    bool binaryComplete = false;
 
     // without a default, the case is still complete when its constant items
     // list every value of a narrow selector (casez/casex: wildcard bits match
@@ -667,8 +984,22 @@ void BodyBuilder::execCase(const sast::Statement& s, ProcState& st) {
             --w;
             signExtended = true;
         }
-    if (!c.defaultCase && !c.items.empty() && w > 0 && w <= 12) {
+    if (!c.defaultCase && !fixedMatch && !c.items.empty() && w > 0 && w <= 12) {
         std::vector<bool> seen(std::size_t{1} << w, false);
+        std::vector<std::optional<Logic>> selectorLevels(w);
+        std::uint64_t fixedMask = 0;
+        std::uint64_t fixedVal = 0;
+        for (std::uint32_t i = 0; i < w; ++i) {
+            if (const auto k = sel.bit(i).asConst()) {
+                const auto bit = (*k)[0];
+                if (exact || symmetricWildcard || bit == Logic::L0 || bit == Logic::L1) {
+                    selectorLevels[i] = bit;
+                    fixedMask |= std::uint64_t{1} << i;
+                    if (bit == Logic::L1)
+                        fixedVal |= std::uint64_t{1} << i;
+                }
+            }
+        }
         bool constant = true;
         for (const auto& g : c.items)
             for (const auto* ie : g.expressions) {
@@ -728,6 +1059,17 @@ void BodyBuilder::execCase(const sast::Statement& s, ProcState& st) {
                 std::vector<std::uint32_t> dc; // don't-care bit positions
                 for (std::uint32_t i = 0; i < w && constant; ++i) {
                     const auto b = (*vc)[i];
+                    // A fixed four-state selector must match the item even
+                    // when other bits are enumerated as binary values.
+                    if ((exact || symmetricWildcard) && selectorLevels[i]) {
+                        if (caseBitMatch(comparison, selectorLevels[i], b) == false) {
+                            never = true;
+                            break;
+                        }
+                        if (*selectorLevels[i] == Logic::L1)
+                            fixed |= std::uint64_t{1} << i;
+                        continue;
+                    }
                     if (b == ir::Logic::L1)
                         fixed |= std::uint64_t{1} << i;
                     else if (b != ir::Logic::L0) {
@@ -742,6 +1084,8 @@ void BodyBuilder::execCase(const sast::Statement& s, ProcState& st) {
                 }
                 if (!constant)
                     break;
+                if (never)
+                    continue;
                 for (std::uint64_t m = 0; m < (std::uint64_t{1} << dc.size()); ++m) {
                     std::uint64_t v = fixed;
                     for (std::size_t k = 0; k < dc.size(); ++k)
@@ -750,37 +1094,48 @@ void BodyBuilder::execCase(const sast::Statement& s, ProcState& st) {
                     seen[v] = true;
                 }
             }
-        // constant bits of the selector ({a, 1'b0, b}): values with the other bit
-        // there never occur and need no item
-        std::uint64_t fixedMask = 0;
-        std::uint64_t fixedVal = 0;
-        for (std::uint32_t i = 0; i < w; ++i)
-            if (const auto k = sel.extract(i, 1).asConst(); k && (*k)[0] != ir::Logic::X && (*k)[0] != ir::Logic::Z) {
-                fixedMask |= std::uint64_t{1} << i;
-                if ((*k)[0] == ir::Logic::L1)
-                    fixedVal |= std::uint64_t{1} << i;
-            }
         bool complete = constant;
         for (std::uint64_t v = 0; complete && v < seen.size(); ++v)
             if ((v & fixedMask) == fixedVal && !seen[v])
                 complete = false;
         // a last item that is already constant stays so (a constant selector: an item
         // that never matches is not lowered)
-        if (complete && !conds.back().isFullyConst())
-            conds.back() = SigSpec::constant(1, 1);
+        binaryComplete = complete;
     }
     // otherwise, the items together match every two-state value of the signals the
     // selector is made of (C64_MiSTer NextZ80ALU: case (OP[3] ? EXOP[2:0] : OP[2:0])
     // lists all 8 values; the selector, a 32-bit multiplexer, has no constant upper bits)
-    if (!c.defaultCase && conds.size() > 1 && !conds.back().isFullyConst()) {
+    if (!binaryComplete && !c.defaultCase && conds.size() > 1 && !conds.back().isFullyConst()) {
         SigSpec any = conds.front();
         for (std::size_t k = 1; k < conds.size(); ++k)
             any = cell(CellKind::Or, {any, conds[k]}, 1, l);
-        if (ed_.alwaysTrue(any))
+        binaryComplete = ed_.alwaysTrue(any);
+    }
+    bool inferredDefault = false;
+    if (!c.defaultCase && !conds.empty() && !conds.back().isFullyConst()) {
+        if (canDeferDefault && fourStateSelector && caseCovers(comparison, sel, constantItems)) {
             conds.back() = SigSpec::constant(1, 1);
+        }
+        else if (binaryComplete) {
+            if (canDeferDefault) {
+                SigSpec unresolved;
+                if (fourStateSelector)
+                    for (const auto& chunk : sel.chunks())
+                        if (!chunk.isConst())
+                            unresolved.append(chunk);
+                unresolved.append(nonBinaryItemSignals);
+                inferredDefault = !unresolved.empty();
+                if (inferredDefault) {
+                    const auto kind = exact ? CellKind::CaseInferredDefault : CellKind::CaseZInferredDefault;
+                    conds.back() = cell(kind, {conds.back(), unresolved}, 1, l);
+                }
+            }
+            if (!inferredDefault)
+                conds.back() = SigSpec::constant(1, 1);
+        }
     }
 
-    for (std::size_t k = c.items.size(); k-- > 0;) {
+    for (std::size_t k = conds.size(); k-- > 0;) {
         const SigSpec& cond = conds[k];
         if (auto kc = cond.asConst(); kc && kc->isFullyDefined()) {
             if (kc->isZero())
@@ -794,6 +1149,11 @@ void BodyBuilder::execCase(const sast::Statement& s, ProcState& st) {
         exec(*c.items[k].stmt, t);
         ProcState merged;
         merge(cond, t, result, merged, l);
+        // The binary synthesis coverage still applies to assignment masks.
+        // Keeping the guarded data path also preserves real feedback when
+        // an instance connection resolves a comparison to X or Z.
+        if (inferredDefault && k + 1 == conds.size())
+            merged.all = std::move(t.all);
         result = std::move(merged);
     }
     st = std::move(result);
@@ -1181,6 +1541,19 @@ void BodyBuilder::execTaskCall(const sast::CallExpression& call, ProcState& st, 
 
 
 void BodyBuilder::lowerProcedure(const sast::ProceduralBlockSymbol& pb) {
+    const auto unsupportedBefore = owner_.design().unsupported.size();
+    lowerProcedureBody(pb);
+    if (owner_.design().unsupported.size() != unsupportedBefore) {
+        // An unsupported body can contain writes that never became IR drivers.
+        UnverifiedWrites writes;
+        pb.getBody().visit(writes);
+        for (const auto* target : writes.targets)
+            if (const auto found = netOf_.find(target); found != netOf_.end())
+                unverifiedInitialValues_.insert(found->second);
+    }
+}
+
+void BodyBuilder::lowerProcedureBody(const sast::ProceduralBlockSymbol& pb) {
     const auto* savedBlock = std::exchange(curBlock_, &pb);
     struct Restore {
         const sast::ProceduralBlockSymbol*& slot;
@@ -1280,12 +1653,39 @@ void BodyBuilder::lowerInitial(const sast::Statement& body, slang::SourceLocatio
             v = st.nba.find(s);
         if (!v)
             continue;
-        if (auto c = v->asConst()) {
-            body_.net(*net).init = *c; // FPGA power-up value
+        auto& n = body_.net(*net);
+        const auto next = v->width() == n.width ? v->asConst() : std::nullopt;
+        auto [entry, inserted] = initialStates_.try_emplace(*net);
+        auto& [known, processWrites] = entry->second;
+        if (inserted) {
+            known.assign(n.width, n.init.has_value());
+            processWrites.assign(n.width, false);
         }
-        else {
+        auto values = n.init.value_or(ConstBits(n.width, Logic::X));
+        const auto* alwaysWritten = st.all.find(s);
+        bool conflict = false;
+        for (std::uint32_t bit = 0; bit < n.width && bit < mask.size(); ++bit) {
+            if (!mask[bit])
+                continue;
+            const bool same = next && known[bit] && (*next)[bit] == values[bit];
+            const bool unconditional = alwaysWritten && bit < alwaysWritten->size() && (*alwaysWritten)[bit];
+            conflict |= processWrites[bit] && known[bit] && next && !same;
+            // Separate time-zero processes have no guaranteed order. A later
+            // constant assignment cannot resolve a prior ambiguous one.
+            known[bit] = next && (unconditional || same) && (!processWrites[bit] || same);
+            processWrites[bit] = true;
+            values[bit] = known[bit] ? (*next)[bit] : Logic::X;
+        }
+        if (std::ranges::any_of(known, [](bool bit) { return bit; }))
+            n.init = std::move(values);
+        else
+            n.init.reset();
+        if (conflict)
+            warn("IR-INITIAL-CONFLICT", Severity::Warning,
+                 "initial blocks assign different values to overlapping bits of '" + n.name + "'", l);
+        if (!next) {
             warn("IR-INITIAL-IGNORED", Severity::Info,
-                 "initial block assigns a non-constant value to '" + body_.net(*net).name + "'; ignored", l);
+                 "initial block assigns a non-constant value to '" + n.name + "'; ignored", l);
         }
     }
 }
@@ -1348,9 +1748,10 @@ void BodyBuilder::lowerComb(const sast::Statement& body, bool intendedLatch, sla
     }
 }
 
-std::optional<std::pair<SigSpec, bool>> BodyBuilder::resetCondition(const sast::Expression& cond) {
+std::optional<BodyBuilder::ResetCondition> BodyBuilder::resetCondition(const sast::Expression& cond) {
     const sast::Expression* e = &cond;
     bool activeHigh = true;
+    std::optional<bool> nonBinaryActive;
     for (;;) {
         if (e->kind == sast::ExpressionKind::UnaryOp) {
             const auto& u = e->as<sast::UnaryExpression>();
@@ -1368,14 +1769,26 @@ std::optional<std::pair<SigSpec, bool>> BodyBuilder::resetCondition(const sast::
                 auto rc = lower(b.right()).asConst();
                 auto lc = lower(b.left()).asConst();
                 const sast::Expression* other = rc ? &b.left() : (lc ? &b.right() : nullptr);
-                const auto c = rc ? rc : lc;
+                const auto& c = rc ? rc : lc;
                 if (other && c && c->isFullyDefined()) {
-                    const bool zero = c->isZero();
-                    // (x == 0) and (x != 1) are active low.
-                    if (zero == eq)
-                        activeHigh = !activeHigh;
-                    e = other;
-                    continue;
+                    const auto& source = other->unwrapImplicitConversions();
+                    if (source.type->isIntegral() && source.type->getBitWidth() == 1) {
+                        const bool matchesLow = c->isZero();
+                        const auto high = SigSpec::constant(1, 1).resized(c->width(), source.type->isSigned());
+                        const bool matchesHigh = c == high.asConst();
+                        if (matchesLow != matchesHigh) {
+                            // Exact equality to a binary value returns 0 for X/Z;
+                            // exact inequality returns 1. Apply the outer polarity.
+                            if (source.type->isFourState() &&
+                                (b.op == sast::BinaryOperator::CaseEquality ||
+                                 b.op == sast::BinaryOperator::CaseInequality))
+                                nonBinaryActive = ne == activeHigh;
+                            if (matchesLow == eq)
+                                activeHigh = !activeHigh;
+                            e = other;
+                            continue;
+                        }
+                    }
                 }
             }
         }
@@ -1389,14 +1802,13 @@ std::optional<std::pair<SigSpec, bool>> BodyBuilder::resetCondition(const sast::
     SigSpec sig = lower(*e);
     if (sig.width() != 1)
         return std::nullopt;
-    return std::make_pair(sig, activeHigh);
+    return ResetCondition{std::move(sig), activeHigh, nonBinaryActive};
 }
 
 void BodyBuilder::lowerSequential(const sast::Statement& body, std::vector<std::pair<Edge, const sast::Expression*>> events,
                                   slang::SourceLocation l) {
     struct AsyncCtrl {
-        SigSpec signal;
-        bool activeHigh;
+        ResetCondition condition;
         const sast::Statement* branch;
     };
     std::vector<AsyncCtrl> ctrls;
@@ -1432,13 +1844,20 @@ void BodyBuilder::lowerSequential(const sast::Statement& body, std::vector<std::
                 }
             }
         }
-        std::optional<std::pair<SigSpec, bool>> rc;
+        std::optional<ResetCondition> rc;
         if (s.kind == sast::StatementKind::Conditional) {
             const auto& c = s.as<sast::ConditionalStatement>();
             if (c.conditions.size() == 1 && !c.conditions[0].pattern)
                 rc = resetCondition(*c.conditions[0].expr);
         }
-        auto match = rc ? std::ranges::find_if(ev, [&](const auto& p) { return p.second == rc->first; }) : ev.end();
+        auto match = rc ? std::ranges::find_if(ev, [&](const auto& p) { return p.second == rc->signal; }) : ev.end();
+        if (match == ev.end() && rc) {
+            const auto& c = s.as<sast::ConditionalStatement>();
+            auto predicate = lower(*c.conditions[0].expr);
+            match = std::ranges::find_if(ev, [&](const auto& p) { return p.second == predicate; });
+            if (match != ev.end())
+                *rc = {std::move(predicate), true, std::nullopt};
+        }
         if (match == ev.end()) {
             unsupported("IR-AMBIGUOUS-CLOCK",
                         "cannot tell clock from asynchronous control in a block with " + std::to_string(events.size()) +
@@ -1447,11 +1866,11 @@ void BodyBuilder::lowerSequential(const sast::Statement& body, std::vector<std::
             return;
         }
         const bool edgeHigh = match->first == Edge::Pos;
-        if (edgeHigh != rc->second)
+        if (edgeHigh != rc->activeHigh)
             warn("IR-RESET-POLARITY", Severity::Warning,
                  "asynchronous control is tested with the opposite polarity of its event edge", l);
         const auto& c = s.as<sast::ConditionalStatement>();
-        ctrls.push_back({rc->first, rc->second, &c.ifTrue});
+        ctrls.push_back({std::move(*rc), &c.ifTrue});
         ev.erase(match);
         rest = c.ifFalse;
     }
@@ -1488,6 +1907,17 @@ void BodyBuilder::lowerSequential(const sast::Statement& body, std::vector<std::
             return *v;
         return defaultValue(*s);
     };
+    const auto conditionLevel = [&](const ResetCondition& condition, bool asserted) {
+        const auto& signal = condition.signal;
+        const bool binaryHigh = condition.activeHigh == asserted;
+        if (!condition.nonBinaryActive)
+            return binaryHigh ? signal : cell(CellKind::Not, {signal}, 1, l);
+        // An exact comparison can make X/Z either active or inactive.
+        const bool nonBinaryMatches = *condition.nonBinaryActive == asserted;
+        const auto compareBit = SigSpec::constant(binaryHigh != nonBinaryMatches, 1);
+        const auto match = cell(CellKind::CaseEq, {signal, compareBit}, 1, l);
+        return nonBinaryMatches ? cell(CellKind::Not, {match}, 1, l) : match;
+    };
 
     for (const auto* s : syms) {
         const SigSpec d = finalValue(clocked, s);
@@ -1513,14 +1943,18 @@ void BodyBuilder::lowerSequential(const sast::Statement& body, std::vector<std::
         for (const auto& cs : ctrlStates)
             orMask(cs);
 
-        // Split into registers whose bits share the same set of asynchronous
-        // controls (bits not loaded by a reset branch are not reset).
+        // Split by the branches that can change each bit. An explicit
+        // feedback assignment has the same priority effect as an omitted write.
         std::vector<std::uint32_t> signature(W, 0);
-        for (std::size_t k = 0; k < ctrls.size() && k < 32; ++k) {
-            if (const auto* m = ctrlStates[k].any.find(s))
-                for (std::uint32_t i = 0; i < W && i < m->size(); ++i)
-                    if ((*m)[i])
-                        signature[i] |= 1U << k;
+        std::vector<SigSpec> resetValues(std::min<std::size_t>(ctrls.size(), 32));
+        if (!resetValues.empty()) {
+            const auto target = SigSpec::net(*net, W);
+            for (std::size_t k = 0; k < resetValues.size(); ++k) {
+                if (const auto* written = ctrlStates[k].any.find(s)) {
+                    resetValues[k] = finalValue(ctrlStates[k], s).resized(W, false);
+                    addAsyncWriteMask(signature, 1U << k, *written, target, resetValues[k]);
+                }
+            }
         }
         std::vector<std::pair<std::uint32_t, std::uint32_t>> pieces;
         for (const auto& [ro, rw] : runs(any)) {
@@ -1539,23 +1973,27 @@ void BodyBuilder::lowerSequential(const sast::Statement& body, std::vector<std::
             r.d = d.resized(W, false).extract(o, w);
             r.clock = clock;
             r.origin = loc(l);
-            for (std::size_t k = 0; k < ctrls.size(); ++k) {
-                if (k >= 32 || !(signature[o] & (1U << k)))
+            SigSpec holdPermit;
+            for (std::size_t k = 0; k < resetValues.size(); ++k) {
+                const auto& condition = ctrls[k].condition;
+                if (!(signature[o] & (1U << k))) {
+                    const auto permit = conditionLevel(condition, false);
+                    holdPermit = holdPermit.empty() ? permit : cell(CellKind::And, {holdPermit, permit}, 1, l);
                     continue;
-                SigSpec value = finalValue(ctrlStates[k], s).resized(W, false).extract(o, w);
+                }
+                SigSpec value = resetValues[k].extract(o, w);
                 if (!value.isFullyConst())
                     warn("IR-ASYNC-LOAD", Severity::Warning,
                          "asynchronous control loads a non-constant value into '" + body_.net(*net).name + "'", l);
-                r.asyncResets.push_back({ctrls[k].signal, ctrls[k].activeHigh, std::move(value)});
+                const auto qualified = holdPermit.empty() ? SigSpec{} :
+                    cell(CellKind::And, {holdPermit, conditionLevel(condition, true)}, 1, l);
+                r.asyncResets.push_back({condition.signal, condition.activeHigh, std::move(value),
+                                         condition.nonBinaryActive, qualified});
             }
-            extractControls(r, l);
+            ed_.extractControls(r, r.origin, r.d == r.q ? SigSpec{} : holdPermit);
             body_.registers.push_back(std::move(r));
         }
     }
-}
-
-void BodyBuilder::extractControls(Register& r, slang::SourceLocation l) {
-    ed_.extractControls(r, loc(l));
 }
 
 } // namespace opencdc::frontend::detail

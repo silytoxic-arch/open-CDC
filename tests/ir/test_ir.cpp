@@ -4,6 +4,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <iterator>
+#include <set>
+
 using namespace opencdc;
 using namespace opencdc::ir;
 
@@ -254,10 +257,253 @@ TEST_CASE("Mux and dynamic select simplification", "[ir][fold]") {
     ins.rangeRight = 0;
     ins.inputs = {SigSpec::net(a, 8), SigSpec::constant(1, 2), SigSpec::net(b, 2)};
     CHECK(simplifyCell(ins) == SigSpec::net(a, 8).replaced(2, SigSpec::net(b, 2)));
+    CHECK(indexedWriteDataBits(ins, 4).first == 0);
+    CHECK(indexedWriteDataBits(ins, 5).first == 1);
+    CHECK(indexedWriteDataBits(ins, 5).count == 1);
+    ins.inputs[2] = SigSpec::net(b, 4); // a replacement may span adjacent elements
+    CHECK(indexedWriteDataBits(ins, 3).first == 1);
+    CHECK(indexedWriteDataBits(ins, 3).count == 2);
+    CHECK(indexedWriteDataBits(ins, 7).first == 3);
+    CHECK(indexedWriteDataBits(ins, 7).count == 1); // the last legal replacement starts at bit 4
+    ins.inputs[2] = SigSpec::net(b, 1);
+    CHECK(indexedWriteDataBits(ins, 5).count == 0);
+    ins.rangeLeft = -1;
+    ins.rangeRight = -4;
+    ins.isSigned = true;
+    ins.inputs[1] = SigSpec::constant(0b101, 3);
+    CHECK(simplifyCell(ins) == SigSpec::net(a, 8).replaced(2, SigSpec::net(b, 1)));
+    ins.rangeLeft = 2147483647;
+    ins.rangeRight = -2147483647 - 1;
+    ins.inputs[1] = SigSpec::constant(0, 32);
+    CHECK(simplifyCell(ins) == SigSpec::net(a, 8)); // the offset must not wrap to bit 0
 
     CHECK(elementOffset(5, 7, 0) == 5u);
     CHECK(elementOffset(5, 0, 7) == 2u);
     CHECK_FALSE(elementOffset(8, 7, 0).has_value());
+}
+
+TEST_CASE("Indexed read candidates match every representable fixed read", "[ir][fold]") {
+    Cell read;
+    read.kind = CellKind::DynSelect;
+    for (const bool ascending : {false, true}) {
+        read.rangeLeft = ascending ? -2 : 1;
+        read.rangeRight = ascending ? 1 : -2;
+        for (const bool padded : {false, true})
+            for (const bool signedIndex : {false, true})
+                for (const std::uint32_t indexBits : {1u, 2u, 3u})
+                    for (const std::uint32_t stride : {1u, 2u, 3u})
+                        for (const std::uint32_t width : {1u, 2u, 5u})
+                            for (const std::int32_t adjustment : {-2, 0, 2}) {
+                                read.padPartialRead = padded;
+                                read.isSigned = signedIndex;
+                                read.elemWidth = stride;
+                                read.width = width;
+                                read.indexAdjustment = adjustment;
+                                read.inputs = {SigSpec::net(NetId{0}, 4 * stride - 1),
+                                               SigSpec::net(NetId{1}, indexBits)};
+                                for (std::uint32_t bit = 0; bit < width; ++bit) {
+                                    CAPTURE(ascending, padded, signedIndex, indexBits, stride, width, adjustment, bit);
+                                    std::set<std::uint32_t> expected;
+                                    for (std::uint32_t index = 0; index < (1u << indexBits); ++index)
+                                        if (const auto in = indexedReadSpan(read, index).sourceBit(bit))
+                                            expected.insert(*in);
+                                    const auto data = indexedReadDataBits(read, bit);
+                                    std::set<std::uint32_t> actual;
+                                    for (std::uint32_t i = 0; i < data.count; ++i)
+                                        actual.insert(data.first + i * stride);
+                                    CHECK(actual == expected);
+                                }
+                            }
+    }
+}
+
+TEST_CASE("A clipped indexed write keeps the matching RHS positions", "[ir][fold]") {
+    Cell write;
+    write.kind = CellKind::DynInsert;
+    write.width = 3;
+    write.elemWidth = 1;
+    write.rangeLeft = 2;
+    write.rangeRight = 0;
+    write.isSigned = true;
+    write.clipPartialWrite = true;
+    const auto base = SigSpec::net(NetId{0}, 3);
+    const auto value = SigSpec::net(NetId{1}, 2);
+    write.inputs = {base, SigSpec::constant(2, 3), value};
+    CHECK(simplifyCell(write) == base.replaced(2, value.extract(0, 1)));
+    write.inputs[1] = SigSpec::constant(7, 3); // signed -1
+    CHECK(simplifyCell(write) == base.replaced(0, value.extract(1, 1)));
+    write.inputs[1] = SigSpec::constant(6, 3); // signed -2, wholly outside
+    CHECK(simplifyCell(write) == base);
+
+    write.inputs[1] = SigSpec::constant(7, 3);
+    const auto wide = SigSpec::net(NetId{1}, 5);
+    write.inputs[2] = wide;
+    CHECK(simplifyCell(write) == wide.extract(1, 3));
+}
+
+TEST_CASE("An explicitly nonbinary indexed write keeps its base under Verilog rules", "[ir][fold]") {
+    const auto base = SigSpec::net(NetId{0}, 4);
+    auto index = SigSpec::net(NetId{1}, 64);
+    index.append(SigSpec::constant(ConstBits(1, Logic::Z)));
+    Cell write;
+    write.kind = CellKind::DynInsert;
+    write.width = 4;
+    write.elemWidth = 1;
+    write.rangeLeft = 3;
+    write.inputs = {base, index, SigSpec::constant(1, 1)};
+    CHECK_FALSE(simplifyCell(write).has_value());
+    write.ignoreNonBinaryWriteIndex = true;
+    CHECK(simplifyCell(write) == base);
+
+    ConstBits states(4, Logic::L0);
+    states[1] = Logic::L1;
+    states[2] = Logic::X;
+    states[3] = Logic::Z;
+    Cell cast;
+    cast.kind = CellKind::ToTwoState;
+    cast.width = 4;
+    cast.inputs = {SigSpec::constant(std::move(states))};
+    CHECK(simplifyCell(cast) == SigSpec::constant(2, 4));
+}
+
+TEST_CASE("An indexed read can zero-fill undefined bits of a two-state result", "[ir][fold]") {
+    Cell read;
+    read.kind = CellKind::DynSelect;
+    read.width = 2;
+    read.elemWidth = 1;
+    read.rangeLeft = 2;
+    read.padPartialRead = true;
+    read.inputs = {SigSpec::constant(4, 3), SigSpec::constant(2, 2)};
+    auto fourState = SigSpec::constant(1, 1);
+    fourState.append(SigSpec::allX(1));
+    CHECK(simplifyCell(read) == fourState);
+    read.indexedReadFill = IndexedReadFill::Zero;
+    CHECK(simplifyCell(read) == SigSpec::constant(1, 2));
+    read.inputs[1] = SigSpec::constant(3, 2);
+    CHECK(simplifyCell(read) == SigSpec::constant(0, 2));
+    read.inputs[1] = SigSpec::allX(2);
+    CHECK(simplifyCell(read) == SigSpec::constant(0, 2));
+
+    ConstBits levels(3, Logic::L0);
+    levels[1] = Logic::L1;
+    levels[2] = Logic::Z;
+    read.inputs = {SigSpec::constant(std::move(levels)), SigSpec::constant(1, 2)};
+    read.indexedReadFill = IndexedReadFill::CastToTwoState;
+    CHECK(simplifyCell(read) == SigSpec::constant(1, 2));
+}
+
+TEST_CASE("Partial selector candidates match the reachable fixed reads and writes", "[ir][fold]") {
+    for (const bool ascending : {false, true})
+        for (const bool signedIndex : {false, true})
+            for (const std::uint32_t stride : {1u, 2u, 3u})
+                for (const std::int32_t adjustment : {-2, 0, 2}) {
+                    Cell read;
+                    read.kind = CellKind::DynSelect;
+                    read.rangeLeft = ascending ? -3 : 3;
+                    read.rangeRight = ascending ? 3 : -3;
+                    read.isSigned = signedIndex;
+                    read.elemWidth = stride;
+                    read.indexAdjustment = adjustment;
+                    read.padPartialRead = true;
+                    read.width = 5;
+                    read.inputs = {SigSpec::net(NetId{0}, 7 * stride - 1), SigSpec::net(NetId{1}, 3)};
+                    Cell write = read;
+                    write.kind = CellKind::DynInsert;
+                    write.clipPartialWrite = true;
+                    write.width = write.inputs[0].width();
+                    write.inputs.push_back(SigSpec::net(NetId{2}, 5));
+
+                    for (const Cell& cell : {read, write}) {
+                        const bool reading = cell.kind == CellKind::DynSelect;
+                        const auto sourceWidth = cell.inputs[reading ? 0 : 2].width();
+                        for (std::uint32_t bit = 0; bit < cell.width; ++bit)
+                            for (std::uint32_t mask = 0; mask < 8; ++mask)
+                                for (std::uint32_t value = 0; value < 8; ++value) {
+                                    if ((value & mask) != value)
+                                        continue;
+                                    CAPTURE(ascending, signedIndex, stride, adjustment, reading, bit, mask, value);
+                                    std::set<std::uint32_t> expected;
+                                    for (std::uint32_t index = 0; index < 8; ++index) {
+                                        if ((index & mask) != value)
+                                            continue;
+                                        const auto span = reading ? indexedReadSpan(cell, index)
+                                                                  : indexedWriteSpan(cell, index);
+                                        if (const auto in = span.sourceBit(bit))
+                                            expected.insert(*in);
+                                    }
+                                    const IndexedSelectorBits selector{mask, value};
+                                    const auto data = reading ? indexedReadDataBits(cell, bit, selector)
+                                                              : indexedWriteDataBits(cell, bit, selector);
+                                    CHECK(data.count == expected.size());
+                                    for (std::uint32_t query = 0; query <= sourceWidth; ++query) {
+                                        const auto next = expected.lower_bound(query);
+                                        const auto after = expected.upper_bound(query);
+                                        CAPTURE(query);
+                                        CHECK(data.atOrAfter(query) == (next == expected.end()
+                                            ? std::nullopt : std::optional{*next}));
+                                        CHECK(data.atOrBefore(query) == (after == expected.begin()
+                                            ? std::nullopt : std::optional{*std::prev(after)}));
+                                    }
+                                }
+                    }
+                }
+}
+
+TEST_CASE("Correlated selector successors and predecessors match every legal encoding", "[ir][fold]") {
+    for (const auto opposite : {0b00001u, 0b00110u, 0b00111u}) {
+        IndexedSelectorBits selector;
+        selector.links = std::make_shared<const IndexedSelectorLinks>(
+            IndexedSelectorLinks{0b000111u, {{0b100000u, 0b100101u, opposite & 0b000101u},
+                                            {0b010000u, 0b010010u, opposite & 0b000010u}}});
+        for (const bool signedIndex : {false, true})
+            for (const bool ascending : {false, true})
+                for (const auto adjustment : {-2, 0, 2}) {
+                    Cell read;
+                    read.kind = CellKind::DynSelect;
+                    read.rangeLeft = ascending ? -7 : 15;
+                    read.rangeRight = ascending ? 15 : -7;
+                    read.width = 3;
+                    read.elemWidth = 2;
+                    read.isSigned = signedIndex;
+                    read.indexAdjustment = adjustment;
+                    read.padPartialRead = true;
+                    read.inputs = {SigSpec::net(NetId{0}, 45), SigSpec::net(NetId{1}, 6)};
+                    Cell write = read;
+                    write.kind = CellKind::DynInsert;
+                    write.width = 45;
+                    write.inputs.push_back(SigSpec::net(NetId{2}, 6));
+
+                    for (const Cell& cell : {read, write}) {
+                        const bool reading = cell.kind == CellKind::DynSelect;
+                        const auto sourceWidth = cell.inputs[reading ? 0 : 2].width();
+                        for (std::uint32_t bit = 0; bit < cell.width; ++bit) {
+                            CAPTURE(opposite, signedIndex, ascending, adjustment, reading, bit);
+                            std::set<std::uint32_t> expected;
+                            for (const auto high : {0u, 0b100101u})
+                                for (const auto middle : {0u, 0b010010u})
+                                    for (const auto free : {0u, 0b001000u}) {
+                                        const auto encoding = (high | middle | free) ^ opposite;
+                                        const auto span = reading ? indexedReadSpan(cell, encoding)
+                                                                  : indexedWriteSpan(cell, encoding);
+                                        if (const auto source = span.sourceBit(bit))
+                                            expected.insert(*source);
+                                    }
+                            const auto data = reading ? indexedReadDataBits(cell, bit, selector)
+                                                      : indexedWriteDataBits(cell, bit, selector);
+                            CHECK(data.count == expected.size());
+                            for (std::uint32_t query = 0; query <= sourceWidth; ++query) {
+                                const auto next = expected.lower_bound(query);
+                                const auto after = expected.upper_bound(query);
+                                CAPTURE(query);
+                                CHECK(data.atOrAfter(query) == (next == expected.end()
+                                    ? std::nullopt : std::optional{*next}));
+                                CHECK(data.atOrBefore(query) == (after == expected.begin()
+                                    ? std::nullopt : std::optional{*std::prev(after)}));
+                            }
+                        }
+                    }
+                }
+    }
 }
 
 TEST_CASE("Design flattening offsets and instance tree", "[ir][design]") {
@@ -278,9 +524,9 @@ TEST_CASE("Design flattening offsets and instance tree", "[ir][design]") {
     top.name = "top";
     const NetId tclk = top.addNet(makeNet("clk", 1, NetKind::Wire, PortDir::In));
     const NetId tw = top.addNet(makeNet("w", 4));
-    top.children.push_back({"u0", leafId, "leaf", {{"clk", PortDir::In, lclk, top.netSig(tclk)}, {"q", PortDir::Out, lq, SigSpec::net(tw, 2)}}, {}, {}, {}});
-    top.children.push_back({"g[1].u1", leafId, "leaf", {{"clk", PortDir::In, lclk, top.netSig(tclk)}, {"q", PortDir::Out, lq, SigSpec::net(tw, 2, 2)}}, {}, {}, {}});
-    top.children.push_back({"u_bb", ModuleId{}, "missing", {}, {}, {}, {}});
+    top.children.push_back({"u0", leafId, "leaf", {{"clk", PortDir::In, lclk, top.netSig(tclk)}, {"q", PortDir::Out, lq, SigSpec::net(tw, 2)}}, {}, {}, {}, {}});
+    top.children.push_back({"g[1].u1", leafId, "leaf", {{"clk", PortDir::In, lclk, top.netSig(tclk)}, {"q", PortDir::Out, lq, SigSpec::net(tw, 2, 2)}}, {}, {}, {}, {}});
+    top.children.push_back({"u_bb", ModuleId{}, "missing", {}, {}, {}, {}, {}});
     const ModuleId topId = d.addBody(std::move(top));
 
     d.addTop(topId);

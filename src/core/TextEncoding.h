@@ -2,10 +2,14 @@
 
 #include <filesystem>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 
 namespace opencdc {
+
+using SourceFileReads = std::set<std::filesystem::path>;
+void recordSourceFileRead(const std::filesystem::path& file, SourceFileReads* reads);
 
 /// Source text converted to UTF-8.
 struct DecodedText {
@@ -23,7 +27,12 @@ struct DecodedText {
 /// a byte order mark, GB18030, and finally Windows-1252.
 [[nodiscard]] DecodedText decodeSourceText(std::string_view bytes);
 
-/// Reads a file and decodes it; nullopt if it cannot be read.
-[[nodiscard]] std::optional<DecodedText> readSourceText(const std::filesystem::path& file);
+/// Reads the original bytes of a regular source file.
+[[nodiscard]] std::optional<std::string> readSourceBytes(const std::filesystem::path& file,
+                                                         SourceFileReads* reads = nullptr);
+
+/// Reads and decodes a regular file. Returns nullopt if it cannot be read.
+[[nodiscard]] std::optional<DecodedText> readSourceText(const std::filesystem::path& file,
+                                                        SourceFileReads* reads = nullptr);
 
 } // namespace opencdc

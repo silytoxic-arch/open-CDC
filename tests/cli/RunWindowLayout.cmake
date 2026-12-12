@@ -1,0 +1,21 @@
+string(RANDOM LENGTH 12 ALPHABET "0123456789abcdef" suffix)
+set(run "${WORK}/run-${suffix}")
+file(MAKE_DIRECTORY "${run}")
+
+function(check_layout file marker)
+    execute_process(COMMAND "${EXE}" --window-layout-test "${file}" RESULT_VARIABLE rc
+        OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 30)
+    if(NOT rc STREQUAL "0" OR NOT out MATCHES "${marker}")
+        message(FATAL_ERROR "Window layout test failed (${rc})\n${out}${err}")
+    endif()
+    message(STATUS "${out}")
+endfunction()
+
+set(settings "${run}/layout.ini")
+check_layout("${settings}" "Verified closing saved the desktop layout")
+check_layout("${settings}" "Verified window layout reset restored the default panels")
+check_layout("${settings}" "Verified default panel layout persists across relaunch")
+set(invalid "${run}/invalid.ini")
+file(WRITE "${invalid}" "[mainWindow]\ngeometry=broken\nstate=broken\n")
+check_layout("${invalid}" "Verified invalid layout falls back to defaults")
+file(REMOVE_RECURSE "${run}")

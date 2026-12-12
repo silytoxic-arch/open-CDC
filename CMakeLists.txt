@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(OpenCDC
-    VERSION 0.96.0
+    VERSION 0.96.1
     DESCRIPTION "OpenCDC Analyzer - FPGA clock domain crossing static analysis"
     LANGUAGES CXX)
 
@@ -25,10 +25,23 @@ option(OPENCDC_WARNINGS_AS_ERRORS "Treat warnings in OpenCDC targets as errors" 
 
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
-# All executables land in <build>/bin so tests and the GUI find each other easily.
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/lib")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/lib")
+if(APPLE)
+    set(OPENCDC_MACOS_SCRATCH_DIR "" CACHE PATH "Existing directory for macOS executables, test work and app staging")
+    if(NOT OPENCDC_MACOS_SCRATCH_DIR STREQUAL "")
+        if(NOT IS_DIRECTORY "${OPENCDC_MACOS_SCRATCH_DIR}")
+            message(FATAL_ERROR "OPENCDC_MACOS_SCRATCH_DIR must be an existing directory: ${OPENCDC_MACOS_SCRATCH_DIR}")
+        endif()
+        file(REAL_PATH "${OPENCDC_MACOS_SCRATCH_DIR}" _opencdc_macos_scratch_root)
+        string(SHA256 _opencdc_build_id "${PROJECT_BINARY_DIR}")
+        string(SUBSTRING "${_opencdc_build_id}" 0 12 _opencdc_build_id)
+        set(_opencdc_macos_scratch_dir "${_opencdc_macos_scratch_root}/opencdc-${_opencdc_build_id}")
+        set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${_opencdc_macos_scratch_dir}/bin")
+        file(MAKE_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+    endif()
+endif()
 
 include(GNUInstallDirs)
 if(NOT WIN32)

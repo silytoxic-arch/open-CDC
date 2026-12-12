@@ -97,7 +97,7 @@ TEST_CASE("GBK comments in VHDL sources", "[frontend][encoding]") {
     CHECK(r->cdc->paths.size() == 1);
 }
 
-TEST_CASE("Unknown modules: an error with a hint, or black boxes on request", "[frontend][encoding]") {
+TEST_CASE("Unknown modules: black boxes by default, with an explicit error option", "[frontend][encoding]") {
     test::TempDir dir;
     engine::ProjectConfig cfg;
     cfg.name = "ip";
@@ -113,7 +113,9 @@ TEST_CASE("Unknown modules: an error with a hint, or black boxes on request", "[
                                       "endmodule\n")};
     cfg.sourceLibraries = {""};
     cfg.constraints = {dir.write("c.sdc", kSdc)};
-    auto err = run(cfg);
+    auto strict = cfg;
+    strict.options.blackBoxUnknownModules = false;
+    auto err = run(strict);
     CHECK_FALSE(err->cdc);
     const auto it = std::ranges::find_if(err->diagnostics, [](const Diagnostic& d) {
         // slang's error, or the linker's when vendor primitives are linked as well
@@ -127,7 +129,7 @@ TEST_CASE("Unknown modules: an error with a hint, or black boxes on request", "[
     // without vendor primitives: slang's own error carries the hint too
     {
         test::TempDir d2;
-        engine::ProjectConfig plain = cfg;
+        engine::ProjectConfig plain = strict;
         plain.sources = {d2.write("top.v", "module top(input clk_b, input [7:0] d, output [7:0] q);\n"
                                            "  fifo_8X4K u_fifo (.rd_clk(clk_b), .din(d), .dout(q));\n"
                                            "endmodule\n")};
@@ -138,11 +140,22 @@ TEST_CASE("Unknown modules: an error with a hint, or black boxes on request", "[
         CHECK(s2->notes.front().find("blackbox") != std::string::npos);
     }
 
-    cfg.options.blackBoxUnknownModules = true;
     auto bb = run(cfg);
     REQUIRE(bb->cdc);
     CHECK(count(*bb, "FE-BLACKBOX-MODULE") == 1);
     CHECK(count(*bb, "FE-UNKNOWN-MODULE") == 0);
+    const auto& coverage = bb->cdc->uncheckedModuleConnections;
+    CHECK(std::ranges::any_of(coverage, [](const auto& row) {
+        return row.instance == "top.u_fifo" && row.module == "fifo_8X4K" &&
+               row.port == "dout" && row.signal.find("top.dout") != std::string::npos;
+    }));
+    CHECK(std::ranges::any_of(coverage, [](const auto& row) {
+        return row.instance == "top.u_fifo" && row.port == "din" && row.signal.find("top.d") != std::string::npos;
+    }));
+    CHECK(std::ranges::any_of(bb->cdc->skippedFromUnclockedSources, [&](const auto& row) {
+        return bb->cdc->nodes.at(row.source).kind == cdc::SourceKind::BlackBox &&
+               bb->cdc->nodes.at(row.destination).name == "top.q";
+    }));
     // the modelled primitive is still used: a crosses into the IDDR's registers
     CHECK(std::ranges::any_of(bb->diagnostics, [](const Diagnostic& d) {
         return d.code == "FE-PRIMITIVES" && d.message.find("IDDR") != std::string::npos;

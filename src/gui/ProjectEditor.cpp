@@ -2,11 +2,14 @@
 #include "gui/ColumnSizing.h"
 
 #include "core/PathUtil.h"
+#include "engine/FileList.h"
 #include "frontend/Frontend.h"
 
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -20,6 +23,8 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QVBoxLayout>
+
+#include <algorithm>
 
 namespace opencdc::gui {
 
@@ -73,6 +78,48 @@ QString cell(const QTableWidget* t, int row, int col) {
     return item ? item->text() : QString();
 }
 
+constexpr int kSourcePathRole = Qt::UserRole;
+
+QString sourcePath(const QTableWidget* table, int row) {
+    const auto* item = table->item(row, 0);
+    return item ? item->data(kSourcePathRole).toString() : QString();
+}
+
+QString sourceFolder(const QFileInfo& info, const QString& projectRoot) {
+    const auto folder = info.path();
+    if (!projectRoot.isEmpty() && info.isAbsolute()) {
+        const auto relative = QDir(projectRoot).relativeFilePath(folder);
+        if (QDir::isRelativePath(relative) && relative != QStringLiteral("..") &&
+            !relative.startsWith(QStringLiteral("../")))
+            return QDir::toNativeSeparators(relative);
+    }
+    return QDir::toNativeSeparators(folder);
+}
+
+void insertSource(QTableWidget* table, int row, const QString& path, const QString& library, const QString& projectRoot) {
+    const QFileInfo info(path);
+    const auto fullPath = QDir::toNativeSeparators(path);
+    auto* file = new QTableWidgetItem(info.fileName());
+    file->setData(kSourcePathRole, path);
+    file->setToolTip(fullPath);
+    file->setFlags(file->flags() & ~Qt::ItemIsEditable);
+    auto* folder = new QTableWidgetItem(sourceFolder(info, projectRoot));
+    folder->setToolTip(fullPath);
+    folder->setFlags(folder->flags() & ~Qt::ItemIsEditable);
+
+    table->insertRow(row);
+    table->setItem(row, 0, file);
+    auto* libraryItem = new QTableWidgetItem(library);
+    if (library.isEmpty() && engine::isFileList(toPath(path)))
+        libraryItem->setFlags(libraryItem->flags() & ~Qt::ItemIsEditable);
+    table->setItem(row, 1, libraryItem);
+    table->setItem(row, 2, folder);
+    constexpr int maxAutomaticNameWidth = 300;
+    const int nameWidth = std::min(table->fontMetrics().horizontalAdvance(file->text()) + 24, maxAutomaticNameWidth);
+    if (nameWidth > table->columnWidth(0))
+        table->setColumnWidth(0, nameWidth);
+}
+
 std::vector<std::filesystem::path> listPaths(const QListWidget* list) {
     std::vector<std::filesystem::path> out;
     for (int i = 0; i < list->count(); ++i)
@@ -86,10 +133,12 @@ ProjectEditor::ProjectEditor(const engine::ProjectConfig& config, const QString&
     : QDialog(parent),
       original_(config),
       baseDir_(baseDir),
+      sourceRoot_(qs(config.projectFile.empty() ? config.importedFrom.parent_path() : config.projectDirectory())),
       name_(new QLineEdit(qs(config.name), this)),
       top_(new QLineEdit(qs(config.top), this)),
       language_(new QComboBox(this)),
-      sources_(makeTable({tr("File"), tr("VHDL library")}, this)),
+      constraintDialect_(new QComboBox(this)),
+      sources_(makeTable({tr("File"), tr("VHDL library"), tr("Folder")}, this)),
       includeDirs_(nullptr),
       defines_(makeTable({tr("Macro"), tr("Value")}, this)),
       parameters_(makeTable({tr("Parameter / generic"), tr("Value (HDL syntax)")}, this)),
@@ -104,10 +153,12 @@ ProjectEditor::ProjectEditor(const engine::ProjectConfig& config, const QString&
     setWindowTitle(tr("Project Settings"));
     resize(820, 560);
 
+    language_->setObjectName(QStringLiteral("projectLanguage"));
+    language_->addItem(tr("Automatic (from source files)"));
     for (auto lang : {frontend::LanguageStd::Verilog2001, frontend::LanguageStd::Verilog2005,
                       frontend::LanguageStd::SystemVerilog2017})
         language_->addItem(QString::fromLatin1(frontend::toString(lang).data()), static_cast<int>(lang));
-    language_->setCurrentIndex(language_->findData(static_cast<int>(config.language)));
+    language_->setCurrentIndex(config.automaticLanguage ? 0 : language_->findData(static_cast<int>(config.language)));
     top_->setPlaceholderText(tr("inferred when empty"));
 
     auto* tabs = new QTabWidget(this);
@@ -118,6 +169,11 @@ ProjectEditor::ProjectEditor(const engine::ProjectConfig& config, const QString&
     form->addRow(tr("Name:"), name_);
     form->addRow(tr("Top module / entity:"), top_);
     form->addRow(tr("Verilog standard:"), language_);
+    constraintDialect_->setObjectName(QStringLiteral("constraintDialect"));
+    constraintDialect_->addItem(tr("Automatic"), static_cast<int>(engine::ConstraintDialect::Auto));
+    constraintDialect_->addItem(tr("Quartus SDC"), static_cast<int>(engine::ConstraintDialect::Quartus));
+    constraintDialect_->setCurrentIndex(constraintDialect_->findData(static_cast<int>(config.constraintDialect)));
+    form->addRow(tr("Constraint dialect:"), constraintDialect_);
     unknownClock_->addItem(tr("Report (flag for review)"), static_cast<int>(engine::UnknownClockPolicy::Report));
     unknownClock_->addItem(tr("Assume asynchronous"), static_cast<int>(engine::UnknownClockPolicy::AssumeAsync));
     unknownClock_->addItem(tr("Assume synchronous"), static_cast<int>(engine::UnknownClockPolicy::AssumeSync));
@@ -145,23 +201,30 @@ ProjectEditor::ProjectEditor(const engine::ProjectConfig& config, const QString&
     tabs->addTab(general, tr("General"));
 
     // Sources
-    for (std::size_t i = 0; i < config.sources.size(); ++i) {
-        const int row = sources_->rowCount();
-        sources_->insertRow(row);
-        setRow(sources_, row, qs(config.sources[i]),
-               i < config.sourceLibraries.size() ? qs(config.sourceLibraries[i]) : QString());
-        sources_->item(row, 0)->setFlags(sources_->item(row, 0)->flags() & ~Qt::ItemIsEditable);
-    }
     makeResizable(sources_->horizontalHeader());
-    fitColumns(sources_, 700);
+    sources_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    sources_->setTextElideMode(Qt::ElideMiddle);
+    sources_->setColumnWidth(0, 250);
+    sources_->setColumnWidth(1, 135);
+    sources_->horizontalHeaderItem(2)->setToolTip(tr("Folders inside the project are relative to the project directory."));
+    if (config.fileListInputs) {
+        for (const auto& source : config.fileListInputs->sources)
+            insertSource(sources_, sources_->rowCount(), qs(source.file), qs(source.library), sourceRoot_);
+    } else {
+        for (std::size_t i = 0; i < config.sources.size(); ++i) {
+            insertSource(sources_, sources_->rowCount(), qs(config.sources[i]),
+                         i < config.sourceLibraries.size() ? qs(config.sourceLibraries[i]) : QString(), sourceRoot_);
+        }
+    }
     auto* addSrc = button(tr("Add..."), this);
     auto* rmSrc = button(tr("Remove"), this);
     auto* upSrc = button(tr("Up"), this);
     auto* downSrc = button(tr("Down"), this);
     connect(addSrc, &QPushButton::clicked, this, [this] {
         addSources(QFileDialog::getOpenFileNames(
-            this, tr("Add HDL sources"), baseDir_,
-            tr("HDL sources and Vivado IP (*.v *.vh *.sv *.svh *.vhd *.vhdl *.xci *.xcix *.bd);;All files (*)")));
+            this, tr("Add project sources"), baseDir_,
+            tr("HDL sources, file lists and Vivado IP (*.v *.vh *.sv *.svh *.vhd *.vhdl *.f *.F *.xci *.xcix *.bd);;"
+               "Verilog file lists (*.f *.F);;All files (*)")));
     });
     connect(rmSrc, &QPushButton::clicked, this, [this] { removeSource(selectedRow(sources_)); });
     connect(upSrc, &QPushButton::clicked, this, [this] { moveSource(selectedRow(sources_), -1); });
@@ -169,7 +232,25 @@ ProjectEditor::ProjectEditor(const engine::ProjectConfig& config, const QString&
     auto* srcPage = new QWidget(tabs);
     auto* srcLayout = new QVBoxLayout(srcPage);
     srcLayout->addWidget(withButtons(sources_, {addSrc, rmSrc, upSrc, downSrc}, srcPage), 3);
-    auto* hint = new QLabel(tr("Order matters for Verilog compilation units. The library column applies to "
+    auto* fullPath = new QLineEdit(srcPage);
+    fullPath->setObjectName(QStringLiteral("selectedSourcePath"));
+    fullPath->setReadOnly(true);
+    fullPath->setPlaceholderText(tr("Select a source file"));
+    auto* pathLabel = new QLabel(tr("Full path:"), srcPage);
+    pathLabel->setBuddy(fullPath);
+    auto* pathLayout = new QHBoxLayout;
+    pathLayout->addWidget(pathLabel);
+    pathLayout->addWidget(fullPath, 1);
+    srcLayout->addLayout(pathLayout);
+    connect(sources_, &QTableWidget::currentCellChanged, fullPath, [this, fullPath](int row, int, int, int) {
+        const auto path = QDir::toNativeSeparators(sourcePath(sources_, row));
+        fullPath->setText(path);
+        fullPath->setToolTip(path);
+        fullPath->setCursorPosition(0);
+    });
+    if (sources_->rowCount())
+        sources_->setCurrentCell(0, 0);
+    auto* hint = new QLabel(tr("Verilog sources and .f file lists are read in order. The library column applies to "
                                "VHDL files (empty = work)."),
                             srcPage);
     hint->setWordWrap(true);
@@ -187,6 +268,16 @@ ProjectEditor::ProjectEditor(const engine::ProjectConfig& config, const QString&
                                        "does not model is taken from its component.xml and HDL):"),
                                     srcPage));
     srcLayout->addWidget(withButtons(ipRepos_, {addRepo, rmRepo}, srcPage), 1);
+    vivadoIpClocks_ = makePathList(config.vivadoIpClockConfigs);
+    auto* addIpClock = button(tr("Add..."), this);
+    auto* rmIpClock = button(tr("Remove"), this);
+    connect(addIpClock, &QPushButton::clicked, this, [this] {
+        addPathItems(vivadoIpClocks_, QFileDialog::getOpenFileNames(this,
+            tr("Add Vivado PCIe IP clock configurations"), baseDir_, tr("Vivado Tcl configurations (*.tcl)")));
+    });
+    connect(rmIpClock, &QPushButton::clicked, this, [this] { delete vivadoIpClocks_->currentItem(); });
+    srcLayout->addWidget(new QLabel(tr("Vivado PCIe IP clock configurations"), srcPage));
+    srcLayout->addWidget(withButtons(vivadoIpClocks_, {addIpClock, rmIpClock}, srcPage), 1);
     tabs->addTab(srcPage, tr("Sources"));
 
     // Constraints and waivers
@@ -207,7 +298,7 @@ ProjectEditor::ProjectEditor(const engine::ProjectConfig& config, const QString&
     auto* rmCon = button(tr("Remove"), this);
     connect(addCon, &QPushButton::clicked, this, [this] {
         addConstraints(QFileDialog::getOpenFileNames(this, tr("Add constraints"), baseDir_,
-                                                     tr("Constraints (*.sdc *.xdc *.tcl);;All files (*)")));
+                                                     tr("Constraints (*.sdc *.xdc *.tcl *.ldc);;All files (*)")));
     });
     connect(rmCon, &QPushButton::clicked, this, [this] { removeConstraint(selectedRow(constraints_)); });
     auto* addWv = button(tr("Add..."), this);
@@ -252,8 +343,8 @@ ProjectEditor::ProjectEditor(const engine::ProjectConfig& config, const QString&
     tabs->addTab(conPage, tr("Constraints && Waivers"));
 
     // Preprocessor and parameters
-    includeDirs_ = makePathList(config.includeDirs);
-    for (const auto& d : config.defines)
+    includeDirs_ = makePathList(config.fileListInputs ? config.fileListInputs->includeDirs : config.includeDirs);
+    for (const auto& d : config.fileListInputs ? config.fileListInputs->defines : config.defines)
         setDefine(qs(d.name), d.value ? qs(*d.value) : QString(), d.value.has_value());
     for (const auto& [n, v] : config.parameters)
         setParameter(qs(n), qs(v));
@@ -322,17 +413,19 @@ void ProjectEditor::addPathItems(QListWidget* list, const QStringList& paths) {
 }
 
 void ProjectEditor::addSources(const QStringList& files) {
+    const int firstAdded = sources_->rowCount();
     for (const auto& f : files) {
         const QString norm = qs(toPath(f));
         bool present = false;
         for (int r = 0; r < sources_->rowCount() && !present; ++r)
-            present = cell(sources_, r, 0) == norm;
+            present = sourcePath(sources_, r) == norm;
         if (present)
             continue;
-        const int row = sources_->rowCount();
-        sources_->insertRow(row);
-        setRow(sources_, row, norm, QString());
-        sources_->item(row, 0)->setFlags(sources_->item(row, 0)->flags() & ~Qt::ItemIsEditable);
+        insertSource(sources_, sources_->rowCount(), norm, QString(), sourceRoot_);
+    }
+    if (firstAdded < sources_->rowCount()) {
+        sources_->setCurrentCell(firstAdded, 0);
+        sources_->scrollToItem(sources_->item(firstAdded, 0));
     }
 }
 
@@ -345,18 +438,16 @@ void ProjectEditor::moveSource(int row, int delta) {
     const int to = row + delta;
     if (row < 0 || row >= sources_->rowCount() || to < 0 || to >= sources_->rowCount())
         return;
-    const QString f = cell(sources_, row, 0);
+    const QString f = sourcePath(sources_, row);
     const QString l = cell(sources_, row, 1);
     sources_->removeRow(row);
-    sources_->insertRow(to);
-    setRow(sources_, to, f, l);
-    sources_->item(to, 0)->setFlags(sources_->item(to, 0)->flags() & ~Qt::ItemIsEditable);
-    sources_->selectRow(to);
+    insertSource(sources_, to, f, l, sourceRoot_);
+    sources_->setCurrentCell(to, 0);
 }
 
 void ProjectEditor::setSourceLibrary(int row, const QString& library) {
-    if (row >= 0 && row < sources_->rowCount())
-        sources_->setItem(row, 1, new QTableWidgetItem(library));
+    if (auto* item = sources_->item(row, 1); item && item->flags().testFlag(Qt::ItemIsEditable))
+        item->setText(library);
 }
 
 void ProjectEditor::addConstraints(const QStringList& files) {
@@ -417,16 +508,30 @@ void ProjectEditor::setDefine(const QString& name, const QString& value, bool ha
 }
 
 engine::ProjectConfig ProjectEditor::config() const {
-    engine::ProjectConfig c;
-    c.projectFile = original_.projectFile;
+    // Only replace settings exposed by the editor. Vendor and language settings
+    // used by the analysis can also come from the original project.
+    engine::ProjectConfig c = original_;
     c.name = name_->text().trimmed().toStdString();
     c.top = top_->text().trimmed().toStdString();
-    c.language = static_cast<frontend::LanguageStd>(language_->currentData().toInt());
+    const auto language = language_->currentData();
+    c.automaticLanguage = !language.isValid();
+    if (!c.automaticLanguage)
+        c.language = static_cast<frontend::LanguageStd>(language.toInt());
+    c.constraintDialect = static_cast<engine::ConstraintDialect>(constraintDialect_->currentData().toInt());
+    if (c.fileListInputs)
+        std::erase_if(c.importNotes, engine::isFileListDiagnostic);
+    c.fileListInputs.reset();
+    c.sources.clear();
+    c.sourceLibraries.clear();
+    c.verilogLibraryFiles.clear();
+    c.verilogLibrarySearch = {};
     for (int r = 0; r < sources_->rowCount(); ++r) {
-        c.sources.push_back(toPath(cell(sources_, r, 0)));
+        c.sources.push_back(toPath(sourcePath(sources_, r)));
         c.sourceLibraries.push_back(cell(sources_, r, 1).trimmed().toStdString());
     }
+    c.language = c.effectiveLanguage();
     c.includeDirs = listPaths(includeDirs_);
+    c.defines.clear();
     for (int r = 0; r < defines_->rowCount(); ++r) {
         const QString n = cell(defines_, r, 0).trimmed();
         if (n.isEmpty())
@@ -434,11 +539,13 @@ engine::ProjectConfig ProjectEditor::config() const {
         const QString v = cell(defines_, r, 1);
         c.defines.push_back({n.toStdString(), v.isEmpty() ? std::nullopt : std::optional(v.toStdString())});
     }
+    c.parameters.clear();
     for (int r = 0; r < parameters_->rowCount(); ++r) {
         const QString n = cell(parameters_, r, 0).trimmed();
         if (!n.isEmpty())
             c.parameters.emplace_back(n.toStdString(), cell(parameters_, r, 1).trimmed().toStdString());
     }
+    c.constraints.clear();
     c.constraintScopes.clear();
     for (int r = 0; r < constraints_->rowCount(); ++r) {
         c.constraints.push_back(toPath(cell(constraints_, r, 0)));
@@ -448,6 +555,7 @@ engine::ProjectConfig ProjectEditor::config() const {
     c.vivadoClockReports = listPaths(vivadoReports_);
     c.tclSourceDirs = listPaths(tclSourceDirs_);
     c.ipRepositories = listPaths(ipRepos_);
+    c.vivadoIpClockConfigs = listPaths(vivadoIpClocks_);
     c.options.unknownClockRelation = static_cast<engine::UnknownClockPolicy>(unknownClock_->currentData().toInt());
     c.options.minSyncStages = static_cast<std::uint32_t>(minStages_->value());
     c.options.reconvergenceDepth = static_cast<std::uint32_t>(reconvDepth_->value());

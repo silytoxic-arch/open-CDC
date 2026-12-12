@@ -48,6 +48,8 @@ public:
     void report(Diagnostic diag) override;
 
     [[nodiscard]] const std::vector<Diagnostic>& diagnostics() const noexcept { return diags_; }
+    /// Keep at most the first `count` diagnostics.
+    void truncate(std::size_t count) noexcept;
     [[nodiscard]] std::vector<Diagnostic> take() noexcept;
     [[nodiscard]] std::size_t count(Severity severity) const noexcept;
     [[nodiscard]] bool hasErrors() const noexcept;

@@ -1,0 +1,11 @@
+{
+  "format": "opencdc-project",
+  "version": 1,
+  "top": "reset_zero",
+  "sources": [
+    "reset.v"
+  ],
+  "constraints": [
+    "external.sdc"
+  ]
+}

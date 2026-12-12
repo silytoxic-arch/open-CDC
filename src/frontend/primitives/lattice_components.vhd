@@ -8,8 +8,11 @@ use ieee.std_logic_1164.all;
 package components is
   -- generics and ports are taken from the instance (bound to the Verilog model)
   component EHXPLLL port (CLKI : in std_ulogic); end component;
+  component IB port (I : in std_ulogic; O : out std_ulogic); end component;
+  component DELAYG port (A : in std_ulogic; Z : out std_ulogic); end component;
   component DP8KC port (CLKA : in std_ulogic); end component;
   component PDPW8KC port (CLKW : in std_ulogic); end component;
+  component PDPW16KD port (CLKW : in std_ulogic); end component;
   component SP8KC port (CLK : in std_ulogic); end component;
   component OSCH port (OSC : out std_ulogic); end component;
   component OSCG port (OSC : out std_ulogic); end component;
@@ -22,6 +25,7 @@ package components is
   component IDDRX1F port (SCLK : in std_ulogic); end component;
   -- generics and ports are taken from the instance (bound to the Verilog model)
   component ODDRX1F port (SCLK : in std_ulogic); end component;
+  component ODDRXE port (SCLK : in std_ulogic); end component;
   -- generics and ports are taken from the instance (bound to the Verilog model)
   component DP16KD port (CLKA : in std_ulogic); end component;
   -- generics and ports are taken from the instance (bound to the Verilog model)

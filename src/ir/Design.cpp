@@ -1,4 +1,5 @@
 #include "ir/Design.h"
+#include "core/Progress.h"
 
 #include <algorithm>
 #include <cassert>
@@ -33,6 +34,7 @@ std::string_view toString(CellKind k) noexcept {
         case CellKind::ReduceOr: return "reduce_or";
         case CellKind::ReduceXor: return "reduce_xor";
         case CellKind::LogicNot: return "logic_not";
+        case CellKind::ToTwoState: return "to_two_state";
         case CellKind::And: return "and";
         case CellKind::Or: return "or";
         case CellKind::Xor: return "xor";
@@ -49,6 +51,10 @@ std::string_view toString(CellKind k) noexcept {
         case CellKind::Eq: return "eq";
         case CellKind::Ne: return "ne";
         case CellKind::EqWild: return "eq_wild";
+        case CellKind::EqWildRight: return "eq_wild_right";
+        case CellKind::CaseEq: return "case_eq";
+        case CellKind::CaseZEq: return "casez_eq";
+        case CellKind::CaseXEq: return "casex_eq";
         case CellKind::Lt: return "lt";
         case CellKind::Le: return "le";
         case CellKind::Gt: return "gt";
@@ -59,9 +65,25 @@ std::string_view toString(CellKind k) noexcept {
         case CellKind::DynSelect: return "dyn_select";
         case CellKind::DynInsert: return "dyn_insert";
         case CellKind::Resolve: return "resolve";
+        case CellKind::CaseInferredDefault: return "case_inferred_default";
+        case CellKind::CaseZInferredDefault: return "casez_inferred_default";
         case CellKind::Opaque: return "opaque";
     }
     return "?";
+}
+
+std::optional<bool> caseBitMatch(CellKind kind, std::optional<Logic> lhs,
+                                 std::optional<Logic> rhs) noexcept {
+    if (((kind == CellKind::CaseZEq || kind == CellKind::CaseXEq) && (lhs == Logic::Z || rhs == Logic::Z)) ||
+        (kind == CellKind::CaseXEq && (lhs == Logic::X || rhs == Logic::X)))
+        return true;
+    if (lhs && rhs)
+        return lhs == rhs;
+    return std::nullopt;
+}
+
+bool caseDefaultNeedsMatch(CellKind kind, Logic value) noexcept {
+    return value == Logic::X || (kind == CellKind::CaseInferredDefault && value == Logic::Z);
 }
 
 std::size_t inputCount(CellKind k) noexcept {
@@ -71,6 +93,7 @@ std::size_t inputCount(CellKind k) noexcept {
         case CellKind::ReduceAnd:
         case CellKind::ReduceOr:
         case CellKind::ReduceXor:
+        case CellKind::ToTwoState:
         case CellKind::LogicNot: return 1;
         case CellKind::Mux:
         case CellKind::DynInsert: return 3;
@@ -83,6 +106,7 @@ std::size_t inputCount(CellKind k) noexcept {
 BitDep bitDependency(CellKind k) noexcept {
     switch (k) {
         case CellKind::Not:
+        case CellKind::ToTwoState:
         case CellKind::And:
         case CellKind::Or:
         case CellKind::Xor:
@@ -125,6 +149,22 @@ SigSpec ModuleBody::addCell(Cell cell) {
     cell.output = out;
     cells.push_back(std::move(cell));
     return netSig(out);
+}
+
+void ModuleBody::visitDrivenSignals(const std::function<void(const SigSpec&)>& visit) const {
+    for (const auto& reg : registers)
+        visit(reg.q);
+    for (const auto& latch : latches)
+        visit(latch.q);
+    for (const auto& conn : connections)
+        visit(conn.lhs);
+    for (const auto& port : ports)
+        if (port.dir == PortDir::In || port.dir == PortDir::InOut)
+            visit(netSig(port.net));
+    for (const auto& child : children)
+        for (const auto& port : child.ports)
+            if (port.dir != PortDir::In)
+                visit(port.driveActual.empty() ? port.actual : port.driveActual);
 }
 
 std::optional<NetId> ModuleBody::findNet(std::string_view netName) const {
@@ -262,9 +302,12 @@ void resolveInternalDrivers(ModuleBody& body) {
 
 } // namespace
 
-InstanceId Design::addTop(ModuleId topBody) {
-    for (auto& b : bodies)
+InstanceId Design::addTop(ModuleId topBody, const CancellationToken* cancellation) {
+    for (auto& b : bodies) {
+        if (cancellation)
+            cancellation->checkpoint();
         resolveInternalDrivers(b);
+    }
     const auto& tb = body(topBody);
     const InstanceId top = addInstance(tb.name, tb.name, topBody, InstanceId{}, 0);
     tops.push_back(top);
@@ -272,6 +315,8 @@ InstanceId Design::addTop(ModuleId topBody) {
     // Iterative depth-first expansion (deep hierarchies must not overflow the stack).
     std::vector<InstanceId> stack{top};
     while (!stack.empty()) {
+        if (cancellation)
+            cancellation->checkpoint();
         const InstanceId cur = stack.back();
         stack.pop_back();
         const ModuleId curBody = instances[cur.index()].body;
@@ -279,6 +324,8 @@ InstanceId Design::addTop(ModuleId topBody) {
         const auto childCount = body(curBody).children.size();
         std::vector<InstanceId> created;
         for (std::size_t i = 0; i < childCount; ++i) {
+            if (cancellation)
+                cancellation->checkpoint();
             const auto& child = body(curBody).children[i];
             if (!child.body.valid())
                 continue; // unknown module: listed in ChildInstance, no subtree

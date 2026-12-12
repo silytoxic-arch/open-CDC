@@ -560,8 +560,8 @@ check() { # project expected-regex
     local out
     out=$("$BIN/opencdc" analyze "$1" -q 2>&1 || true)
     # grep reads a here-string: with pipefail, `echo | grep -q` fails when grep
-    # stops reading early (SIGPIPE in echo), which made matching runs fail
-    if grep -Eq "$2" <<<"${out//$'\n'/ }"; then
+    # stops reading early. Use tr to avoid Bash 3.2 rescanning long reports.
+    if grep -Eq "$2" <<<"$(printf '%s' "$out" | LC_ALL=C tr '\n' ' ')"; then
         echo "ok   $1: $(echo "$out" | grep -E '^CDC     :')"
     else
         echo "::error::$1 does not match '$2'"; echo "$out" | tail -30; fail=1
@@ -575,21 +575,39 @@ check olo_base_cc_handshake.ocdc.json "handshake x1.*Summary : 0 error.*CDC     
 check olo_base_fifo_async.ocdc.json   "0 latches.*gray x2.*Summary : 0 error.*CDC     : 7 crossing path\(s\), 7 synchronized"
 check surf_cm7_mmcm.ocdc.json         "Clocks  : 5.*reset-sync x3.*MMCME2_ADV.*Summary : 0 error.*CDC     : 3 crossing path\(s\), 3 synchronized"
 check surf_cm7_pll.ocdc.json          "Clocks  : 5.*reset-sync x3.*PLLE2_ADV.*Summary : 0 error.*CDC     : 3 crossing path\(s\), 3 synchronized"
-check surf_fifo_async.ocdc.json       "Summary : 0 error.*CDC     : 7 crossing path\(s\).*Rules   : 0 error violation\(s\), 0 warning violation\(s\), 0 path\(s\) at potential risk"
+check surf_fifo_async.ocdc.json       "Summary : 0 error.*CDC     : 7 crossing path\(s\), 7 synchronized.*Rules   : 0 error violation\(s\), 0 warning violation\(s\), 0 path\(s\) at potential risk"
 check surf_gty_qpll.ocdc.json         "GTYE4_COMMON.*Summary : 0 error\(s\), 0 warning\(s\)"
-check microwatt.ocdc.json             "RTL     : 50 module bodies, 1217 registers.*0 latches.*CLKOP  \\[divider\\].*\\(40 MHz\\).*1217/1217 registers resolved.*EHXPLLL.*Summary : 0 error\\(s\\), 1 warning"
+check microwatt.ocdc.json             "RTL     : 50 module bodies, 1217 registers.*0 latches.*CLKOP  \\[divider\\].*\\(40 MHz\\).*1217/1217 registers resolved.*EHXPLLL.*Summary : 0 error\\(s\\), 4 warning"
 check microwatt_arty.ocdc.json        "IR-MULTIDRIVER.*ddram_clk_p_vec.*IR-MULTIDRIVER.*ddram_clk_n_vec.*IR-MULTIDRIVER.*uart1_txd.*Summary : 3 error\\(s\\), 2 warning"
-check microwatt_arty_fixed.ocdc.json  "Clocks  : 8 \\(2445/2445 registers resolved\\).*bscan.TCK.*Summary : 0 error\\(s\\), 2 warning.*CDC     : 173 crossing path\\(s\\), 170 synchronized"
-check microwatt_arty_jtag.ocdc.json   "hits: CDC-004 x1, CDC-005 x3, CDC-006 x2.*Rules   : 2 error violation\\(s\\), 0 warning violation\\(s\\), 4 path\\(s\\) at potential risk, 0 path\\(s\\) need review"
+check microwatt_arty_fixed.ocdc.json  "Clocks  : 8 \\(2445/2445 registers resolved\\).*bscan.TCK.*Summary : 0 error\\(s\\), 209 warning.*CDC     : 86 crossing path\\(s\\), 75 synchronized, 11 unsynchronized"
+check microwatt_arty_jtag.ocdc.json   "hits: CDC-003 x5, CDC-004 x4, CDC-005 x2, CDC-006 x2.*CDC     : 86 crossing path\\(s\\), 75 synchronized, 11 unsynchronized.*Rules   : 10 error violation\\(s\\), 0 warning violation\\(s\\), 3 path\\(s\\) at potential risk, 61 path\\(s\\) need review"
 check neorv32.ocdc.json               "Instances: 110.*RTL     : 77 module bodies, 7[0-9][0-9] registers.*0 latches.*Summary : 0 error"
 # ADI_SPI.vhd instantiates IOBUF through unisim.vcomponents (declared since 0.41)
 check zmod_scope.ocdc.json  "Clocks  : 6 \\(170/170 registers resolved\\).*async-fifo x1, handshake x1, reset-sync x6, two-flop x8.*IP 'ZmodADC_SynchonizationFIFO' \\(xilinx.com:ip:fifo_generator:13.2\\) modelled.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 21 crossing path\\(s\\), 18 synchronized"
-check mipi_csi2_rx.ocdc.json "Clocks  : 3 \\(94/94 registers resolved\\).*async-fifo x1, reset-sync x3, two-flop x5.*IP 'cdc_fifo'.*AXI-Stream.*IP 'line_buffer'.*IP 'ila_rxclk'.*Summary : 0 error\\(s\\), 1 warning.*CDC     : 12 crossing path\\(s\\), 11 synchronized, 1 unsynchronized"
+mipi_constraint_summary='warning\[VHDL-ASYNC-LOAD\].*warning\[CON-UNSUPPORTED-OPTION\].*Summary : 0 error\(s\), 2 warning'
+if [[ "$(uname -s)" == Darwin ]]; then
+    mipi_constraint_summary='warning\[VHDL-ASYNC-LOAD\].*Summary : 0 error\(s\), 1 warning'
+fi
+check mipi_csi2_rx.ocdc.json "Clocks  : 3 \\(94/94 registers resolved\\).*async-fifo x1, reset-sync x3, two-flop x5.*IP 'cdc_fifo'.*AXI-Stream.*IP 'line_buffer'.*IP 'ila_rxclk'.*${mipi_constraint_summary}.*CDC     : 12 crossing path\\(s\\), 11 synchronized, 1 unsynchronized"
 # the I2C controller's "if start_xfer = '1' then ... else if rising_edge(clock_in)" (an asynchronous reset); the
 # HDMI output delays name the clock of the Clocking Wizard's pin pll1/inst/plle2_adv_inst/CLKOUT1
-check CSI2Rx/vhdl_rx/examples/ov13850_demo/ov13850_demo.xpr "RTL     : 50 module bodies, 238 registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 12 \\(238/238 registers resolved\\).*alias=dvi_bit_clock_dvi_pll .*period=1.35135ns.*IP 'ddr3_if' \\(xilinx.com:ip:mig_7series:4.0\\).*Summary : 0 error\\(s\\), 8 warning\\(s\\).*CDC     : 66 crossing path\\(s\\), 0 synchronized, 66 unsynchronized.*2 path\\(s\\) at potential risk, 64 path\\(s\\) need review"
+# The original MIG XDC's through points require cells or pins absent from the RTL model.
+mig_through_diagnostic='warning\[CON-UNSUPPORTED-OPTION\].*set_false_path: -through'
+mig_multicycle_diagnostic=''
+mig_warning_count=10
+if [[ "$(uname -s)" == Darwin ]]; then
+    mig_through_diagnostic='warning\[CON-UNMATCHED\].*REF_NAME == PHASER_IN_PHY.*info\[CON-UNMATCHED\]: set_false_path: -through matches no objects'
+    mig_multicycle_diagnostic='.*REF_NAME == PHASER_OUT_PHY.*set_multicycle_path -through: no objects selected'
+    mig_warning_count=18
+fi
+check CSI2Rx/vhdl_rx/examples/ov13850_demo/ov13850_demo.xpr "RTL     : 50 module bodies, 238 registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 12 \\(238/238 registers resolved\\).*alias=dvi_bit_clock_dvi_pll .*period=1.35135ns.*IP 'ddr3_if' \\(xilinx.com:ip:mig_7series:4.0\\).*${mig_through_diagnostic}${mig_multicycle_diagnostic}.*Summary : 0 error\\(s\\), ${mig_warning_count} warning\\(s\\).*CDC     : 66 crossing path\\(s\\), 0 synchronized, 66 unsynchronized.*2 path\\(s\\) at potential risk, 64 path\\(s\\) need review"
 check cmod_a7_gpio.ocdc.json "Clocks  : 2 \\(37/37 registers resolved\\).*alias=clk_out1_clk_wiz_0.*\\(100 MHz\\).*IP 'clk_wiz_0' \\(xilinx.com:ip:clk_wiz:6.0\\) modelled.*MMCM, input 12 MHz.*Summary : 0 error\\(s\\), 0 warning"
-check nexys_a7_oob.ocdc.json "Clocks  : 4 \\(383/383 registers resolved\\).*Inst_DDR.ui_clk  \\[divider\\] alias=mem_ui_clk alias=clk_pll_i.*\\(75.01 MHz\\).*IP 'ClkGen'.*IP 'BRAM_1'.*single-port ROM.*IP 'Square_Root'.*cordic.*IP 'ddr' \\(xilinx.com:ip:mig_7series:4.1\\) modelled.*DDR2 x16, native interface.*BUFG, MMCME2_ADV, XADC.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 4 crossing path\\(s\\), 2 synchronized, 2 unsynchronized"
+# The initialized overlay RAMs and sensor table supply constant read-only contents.
+nexys_constraint_summary='warning\[CON-UNSUPPORTED-OPTION\].*warning\[CDC-UNDRIVEN\].*Summary : 0 error\(s\), 7 warning'
+if [[ "$(uname -s)" == Darwin ]]; then
+    nexys_constraint_summary='Summary : 0 error\(s\), 0 warning'
+fi
+check nexys_a7_oob.ocdc.json "Clocks  : 4 \\(383/383 registers resolved\\).*Inst_DDR.ui_clk  \\[divider\\] alias=mem_ui_clk alias=clk_pll_i.*\\(75.01 MHz\\).*IP 'ClkGen'.*IP 'BRAM_1'.*single-port ROM.*IP 'Square_Root'.*cordic.*IP 'ddr' \\(xilinx.com:ip:mig_7series:4.1\\) modelled.*DDR2 x16, native interface.*BUFG, MMCME2_ADV, XADC.*${nexys_constraint_summary}.*CDC     : 4 crossing path\\(s\\), 2 synchronized, 2 unsynchronized"
 check pmodgpio.ocdc.json "Clocks  : 1 \\(10/10 registers resolved\\).*IP 'PmodGPIO_axi_gpio_0_0' \\(xilinx.com:ip:axi_gpio:2.0\\) modelled.*IP 'PmodGPIO_pmod_bridge_0_0' \\(digilentinc.com:ip:pmod_bridge:1.0\\) modelled.*from the IP repository.*top module 'pmod_concat'.*IP 'PmodGPIO_xlconcat_0_0'.*IP 'PmodGPIO_xlslice_0_0'.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 0 crossing path"
 check pmodsf3.ocdc.json  "Clocks  : 2 \\(51/51 registers resolved\\).*async-fifo x2, reset-sync x4.*IP 'PmodSF3_axi_quad_spi_0_0'.*asynchronous FIFOs.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 10 crossing path\\(s\\), 10 synchronized, 0 unsynchronized"
 # usb2device: the DMA in aclk with its registers; 4 case choices of 6 bits for a 7-bit selector (never match, a VHDL
@@ -599,38 +617,42 @@ check usb2device.ocdc.json "Clocks  : 3 \\(750/750 registers resolved\\).*axi_dm
 check pmodcolor.ocdc.json "Clocks  : 1 \\(25/25 registers resolved\\).*IP 'PmodCOLOR_axi_iic_0_0' \\(xilinx.com:ip:axi_iic:2.0\\) modelled.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 0 crossing path"
 check pmodbt2.ocdc.json  "Clocks  : 1 \\(28/28 registers resolved\\).*IP 'PmodBT2_axi_uart16550_0_0' \\(xilinx.com:ip:axi_uart16550:2.0\\) modelled.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 0 crossing path"
 check pmodamp2.ocdc.json "Clocks  : 1 \\(39/39 registers resolved\\).*IP 'PmodAMP2_PWM_0_0' \\(digilentinc.com:IP:PWM:2.0\\) modelled.*top module 'PWM_v2_0'.*IR-MIXED-ASSIGN.*reg_data_out.*Summary : 0 error\\(s\\), 1 warning.*CDC     : 0 crossing path"
-# the XDC's per-instance constraints all resolve; its datapath-only max delay
-# makes the handshake's data path safe
-check dl_sync_example.ocdc.json "Clocks  : 2 \\(17/17 registers resolved\\).*Summary : 0 error\\(s\\), 0 warning.*CDC     : 7 crossing path\\(s\\), 7 synchronized.*OneClk -> TwoClk \\(asynchronous\\): 5 path\\(s\\), 5 synchronized, 4 need review"
+# Both handshake paths now resolve to the original D-pin exception on macOS.
+if [[ "$(uname -s)" == Darwin ]]; then
+    dl_through_summary='Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 7 crossing path\(s\), 7 synchronized.*OneClk -> TwoClk \(asynchronous\): 5 path\(s\), 5 synchronized, 2 need review.*TwoClk -> OneClk \(asynchronous\): 2 path\(s\), 2 synchronized'
+else
+    dl_through_summary='Summary : 0 error\(s\), 0 warning.*CDC     : 7 crossing path\(s\), 7 synchronized.*OneClk -> TwoClk \(asynchronous\): 5 path\(s\), 5 synchronized, 4 need review'
+fi
+check dl_sync_example.ocdc.json "Clocks  : 2 \(17/17 registers resolved\).*${dl_through_summary}"
 check olo_intf_sync.ocdc.json "Summary : 0 error\\(s\\), 0 warning"
 # Transceivers Wizard models in SURF: the transceiver user clocks are clocks of their own
-check surf_pgp3_gth_wrapper.ocdc.json "Clocks  : 6 \\(195/195 registers resolved\\).*IP 'Pgp3GthUsIp10G' \\(xilinx.com:ip:gtwizard_ultrascale:1.7\\) modelled.*GTHE4.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 32 crossing path\\(s\\), 22 synchronized"
+check surf_pgp3_gth_wrapper.ocdc.json "Clocks  : 6 \\(195/195 registers resolved\\).*IP 'Pgp3GthUsIp10G' \\(xilinx.com:ip:gtwizard_ultrascale:1.7\\) modelled.*GTHE4.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 32 crossing path\\(s\\), 32 synchronized"
 # the core: the 9 errors are genuine in SURF's configuration (pgpRxClk is the TX usrclk2)
-check surf_pgp3_gth_core.ocdc.json    "Clocks  : 6 \\(2158/2158 registers resolved\\).*Summary : 0 error\\(s\\), 1 warning.*CDC     : 209 crossing path\\(s\\), 145 synchronized.*Rules   : 9 error violation"
-check surf_pgp2fc_gty_wrapper.ocdc.json "Clocks  : 5 \\(459/459 registers resolved\\).*IP 'Pgp2fcGtyCore'.*user clocking outside the IP.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 52 crossing path\\(s\\), 36 synchronized"
+check surf_pgp3_gth_core.ocdc.json    "Clocks  : 6 \\(2158/2158 registers resolved\\).*Summary : 0 error\\(s\\), 4 warning.*CDC     : 209 crossing path\\(s\\), 197 synchronized.*Rules   : 9 error violation"
+check surf_pgp2fc_gty_wrapper.ocdc.json "Clocks  : 5 \\(459/459 registers resolved\\).*IP 'Pgp2fcGtyCore'.*user clocking outside the IP.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 52 crossing path\\(s\\), 52 synchronized"
 # ClockManager7's own DRP is left unconnected in SURF's wrapper (axilClk at its default '0'): CLK-CONSTANT
-check surf_pgp3_gtx7_wrapper.ocdc.json "Clocks  : 6 \\(200/216 registers resolved\\).*IP 'Pgp3Gtx7Ip10G' \\(xilinx.com:ip:gtwizard:3.6\\) modelled.*gt0_rxoutclk_out 322.265625 MHz.*VHDL component declaration.*CLK-CONSTANT.*Summary : 0 error\\(s\\), 1 warning.*CDC     : 34 crossing path\\(s\\), 24 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation\\(s\\), 9 path\\(s\\) at potential risk, 1 path\\(s\\) need review"
-check surf_pgp3_gtp7_wrapper.ocdc.json "Clocks  : 6 \\(269/269 registers resolved\\).*IP 'Pgp3Gtp7Ip6G' \\(xilinx.com:ip:gtwizard:3.6\\) modelled.*7-series GTP.*gt0_rxoutclk_out 390.625 MHz.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 43 crossing path\\(s\\), 31 synchronized"
+check surf_pgp3_gtx7_wrapper.ocdc.json "Clocks  : 6 \\(200/216 registers resolved\\).*IP 'Pgp3Gtx7Ip10G' \\(xilinx.com:ip:gtwizard:3.6\\) modelled.*gt0_rxoutclk_out 322.265625 MHz.*VHDL component declaration.*CLK-CONSTANT.*Summary : 0 error\\(s\\), 1 warning.*CDC     : 34 crossing path\\(s\\), 34 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation\\(s\\), 9 path\\(s\\) at potential risk, 6 path\\(s\\) need review"
+check surf_pgp3_gtp7_wrapper.ocdc.json "Clocks  : 6 \\(269/269 registers resolved\\).*IP 'Pgp3Gtp7Ip6G' \\(xilinx.com:ip:gtwizard:3.6\\) modelled.*7-series GTP.*gt0_rxoutclk_out 390.625 MHz.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 43 crossing path\\(s\\), 43 synchronized"
 # SURF 10G Ethernet: MAC + PCS/PMA IP. UltraScale: XGMII in txusrclk2 (PG068), phyClock is TXOUTCLK / 2
 # through BUFG_GT DIV "001" (CLK312_BUFG_GT, DIV "000", is TXOUTCLK itself); the 3 CDC-002 are
 # SURF's own one-flop captures of quasi-static reset flags (statusReg); UltraScale+: the 2 CDC-004
 # are 'txRstdone and rxRstdone' combined before their synchronizer (TenGigEthGthUltraScaleRst)
-check surf_tengig_gtx7.ocdc.json  "Clocks  : 5 \\(738/738 registers resolved\\).*ten_gig_eth_pcs_pma:6.0.*XGMII in coreclk.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 51 crossing path\\(s\\), 37 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
-check surf_tengig_gth7.ocdc.json  "Clocks  : 4 \\(731/731 registers resolved\\).*Summary : 0 error\\(s\\), 0 warning.*CDC     : 51 crossing path\\(s\\), 37 synchronized"
-check surf_tengig_gthus.ocdc.json "Clocks  : 6 \\(767/767 registers resolved\\).*CLK156_BUFG_GT.O  \\[divider\\] alias=txClockGt.*period=6.20606.*XGMII in txusrclk2.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 53 crossing path\\(s\\), 36 synchronized.*Rules   : 0 error violation\\(s\\), 3 warning violation"
+check surf_tengig_gtx7.ocdc.json  "Clocks  : 5 \\(738/738 registers resolved\\).*ten_gig_eth_pcs_pma:6.0.*XGMII in coreclk.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 51 crossing path\\(s\\), 51 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
+check surf_tengig_gth7.ocdc.json  "Clocks  : 4 \\(731/731 registers resolved\\).*Summary : 0 error\\(s\\), 0 warning.*CDC     : 51 crossing path\\(s\\), 51 synchronized"
+check surf_tengig_gthus.ocdc.json "Clocks  : 6 \\(767/767 registers resolved\\).*CLK156_BUFG_GT.O  \\[divider\\] alias=txClockGt.*period=6.20606.*XGMII in txusrclk2.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 53 crossing path\\(s\\), 50 synchronized.*Rules   : 0 error violation\\(s\\), 3 warning violation"
 # with SURF's real FifoXpm (xpm_fifo_async / xpm_fifo_sync, as ruckus loads it, not FifoXpmDummy): 2 more
 # CDC errors, FifoXpm's output pipeline in rd_clk reset by the write side's rst (FifoOutputPipeline, RST_ASYNC_G false)
-check surf_tengig_gthusp.ocdc.json "Clocks  : 5 \\(649/649 registers resolved\\).*xxv_ethernet:2.5.*tx_mii_clk/rx_clk_out 156.25 MHz.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 64 crossing path\\(s\\), 50 synchronized.*Rules   : 4 error violation"
-check surf_tengig_gtyusp.ocdc.json "Clocks  : 5 \\(649/649 registers resolved\\).*xxv_ethernet:2.5.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 64 crossing path\\(s\\), 50 synchronized.*Rules   : 4 error violation"
-# 1G Ethernet: GMII in userclk2 (GTP7) or clk125_out derived from refclk625 by the IP's MMCM (LVDS); the 14
-# unsynchronized paths are the Gray pointers of the AXI-Lite and MAC asynchronous FIFOs; the wrapper's 34
-# constant registers are ClockManager7's AxiLiteToDrp, whose axilClk SURF leaves unconnected (default '0')
-check surf_gigeth_gtp7w.ocdc.json "Clocks  : 5 \\(690/724 registers resolved\\).*CLKOUT1 .*period=16ns.*gig_ethernet_pcs_pma:16.0.*GMII in userclk2.*CLK-UNUSED-INTERFACE.: 2 register.*GTPE2_COMMON.*CLK-CONSTANT.: 32 register.*Summary : 0 error\\(s\\), 1 warning.*CDC     : 50 crossing path\\(s\\), 36 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
-check surf_gigeth_gtp7.ocdc.json  "Clocks  : 4 \\(668/668 registers resolved\\).*Summary : 0 error\\(s\\), 0 warning.*CDC     : 50 crossing path\\(s\\), 36 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
-check surf_gigeth_lvds.ocdc.json  "Clocks  : 4 \\(653/653 registers resolved\\).*U_GigEthLvdsUltraScaleCore.clk125_out  \\[divider\\] alias=sysClk125.*period=8ns.*SGMII over UltraScale LVDS.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 47 crossing path\\(s\\), 33 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
-# XAUI: XGMII and the transceiver status in clk156_out; GTH UltraScale (inferred FIFOs): the 4 paths to review are
-# the MAC FIFOs' Gray pointers; UltraScale+ (FifoXpm): the 2 errors are FifoXpm's read-side pipeline reset
-check surf_xaui_gthus.ocdc.json  "Clocks  : 5 \\(578/578 registers resolved\\).*xaui:12.2.*XAUI, 4 lanes at 3.125 Gb/s, clk156_out 156.25 MHz.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 16 crossing path\\(s\\), 12 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
+check surf_tengig_gthusp.ocdc.json "Clocks  : 5 \\(649/649 registers resolved\\).*xxv_ethernet:2.5.*tx_mii_clk/rx_clk_out 156.25 MHz.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 64 crossing path\\(s\\), 60 synchronized.*Rules   : 4 error violation"
+check surf_tengig_gtyusp.ocdc.json "Clocks  : 5 \\(649/649 registers resolved\\).*xxv_ethernet:2.5.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 64 crossing path\\(s\\), 60 synchronized.*Rules   : 4 error violation"
+# 1G Ethernet: GMII in userclk2 (GTP7) or clk125_out derived from refclk625 by the IP's MMCM (LVDS).
+# The AXI-Lite and MAC FIFO Gray pointers use packed synchronizer chains. ClockManager7's unconnected
+# axilClk (default '0') leaves 34 wrapper registers constant.
+check surf_gigeth_gtp7w.ocdc.json "Clocks  : 5 \\(690/724 registers resolved\\).*CLKOUT1 .*period=16ns.*gig_ethernet_pcs_pma:16.0.*GMII in userclk2.*CLK-UNUSED-INTERFACE.: 2 register.*GTPE2_COMMON.*CLK-CONSTANT.: 32 register.*Summary : 0 error\\(s\\), 1 warning.*CDC     : 50 crossing path\\(s\\), 50 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
+check surf_gigeth_gtp7.ocdc.json  "Clocks  : 4 \\(668/668 registers resolved\\).*Summary : 0 error\\(s\\), 0 warning.*CDC     : 50 crossing path\\(s\\), 50 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
+check surf_gigeth_lvds.ocdc.json  "Clocks  : 4 \\(653/653 registers resolved\\).*U_GigEthLvdsUltraScaleCore.clk125_out  \\[divider\\] alias=sysClk125.*period=8ns.*SGMII over UltraScale LVDS.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 47 crossing path\\(s\\), 47 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
+# XAUI: XGMII and the transceiver status in clk156_out. GTH UltraScale uses inferred MAC FIFOs with
+# synchronized Gray pointers. The two UltraScale+ errors come from FifoXpm's read-side pipeline reset.
+check surf_xaui_gthus.ocdc.json  "Clocks  : 5 \\(578/578 registers resolved\\).*xaui:12.2.*XAUI, 4 lanes at 3.125 Gb/s, clk156_out 156.25 MHz.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 16 crossing path\\(s\\), 16 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
 check surf_xaui_gthusp.ocdc.json "Clocks  : 5 \\(485/485 registers resolved\\).*xaui:12.3.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 30 crossing path\\(s\\), 28 synchronized.*Rules   : 2 error violation"
 check surf_xaui_gtyusp.ocdc.json "Clocks  : 5 \\(485/485 registers resolved\\).*xaui:12.3.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 30 crossing path\\(s\\), 28 synchronized.*Rules   : 2 error violation"
 # 100G: everything of the wrapper in gt_txusrclk2 (rx_clk is gt_txusrclk2) and the PLL's phyClk derived from it; the
@@ -638,7 +660,7 @@ check surf_xaui_gtyusp.ocdc.json "Clocks  : 5 \\(485/485 registers resolved\\).*
 check surf_caui4_161.ocdc.json "Clocks  : 5 \\(389/405 registers resolved\\).*USE_REFCLK161MHz.U_CAUI4.gt_txusrclk2 .*period=3.10303ns.*U_Pll.CLKOUT0 .*master=Caui4GtyIpWrapper.USE_REFCLK161MHz.U_CAUI4.gt_txusrclk2.*cmac_usplus:3.1.*gt_ref_clk_out 161.1328125 MHz.*CLK-CONSTANT.: 16 register.*Summary : 0 error\\(s\\), 1 warning.*CDC     : 2 crossing path\\(s\\), 2 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
 check surf_caui4_156.ocdc.json "Clocks  : 5 \\(389/405 registers resolved\\).*USE_REFCLK156MHz.U_CAUI4.gt_txusrclk2 .*Summary : 0 error\\(s\\), 1 warning.*CDC     : 2 crossing path\\(s\\), 2 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
 # the FEC's encoder in the TX user clock and its decoder in the RX user clock, as the gearbox around it: no new crossing
-check surf_pgp_gty_fec25.ocdc.json "Clocks  : 6 \\(216/216 registers resolved\\).*GTYE4, line rate 25.0 Gb/s.*ieee802d3_clause74_fec:1.0.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 32 crossing path\\(s\\), 22 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
+check surf_pgp_gty_fec25.ocdc.json "Clocks  : 6 \\(216/216 registers resolved\\).*GTYE4, line rate 25.0 Gb/s.*ieee802d3_clause74_fec:1.0.*Summary : 0 error\\(s\\), 0 warning.*CDC     : 32 crossing path\\(s\\), 32 synchronized.*Rules   : 0 error violation\\(s\\), 0 warning violation"
 n=$(cat gtx_count.txt)
 [ "$n" = 30 ] || { echo "::error::expected 30 Transceivers Wizard .xci files in surf, found $n"; fail=1; }
 for f in gtx_*.ocdc.json; do

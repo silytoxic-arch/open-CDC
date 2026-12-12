@@ -1,0 +1,14 @@
+{
+  "format": "opencdc-project",
+  "version": 1,
+  "top": "reset_first",
+  "sources": [
+    "reset.v"
+  ],
+  "constraints": [
+    "clock.sdc"
+  ],
+  "options": {
+    "minSyncStages": 2
+  }
+}

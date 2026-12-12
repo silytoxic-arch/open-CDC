@@ -1,0 +1,11 @@
+{
+  "format": "opencdc-project",
+  "version": 1,
+  "top": "reset_clean_vhdl",
+  "sources": [
+    "reset.vhd"
+  ],
+  "constraints": [
+    "clocked.sdc"
+  ]
+}

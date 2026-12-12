@@ -12,6 +12,7 @@
 // .xci). The IP cells are then modelled from their .xci as any other IP.
 
 #include "core/Result.h"
+#include "core/TextEncoding.h"
 
 #include <filesystem>
 #include <string>
@@ -35,7 +36,9 @@ struct BlockDesign {
 /// The module of a block design; the component files of the cells are read
 /// from `dir`/ip/<cell>/. Errors: FE-BD-PARSE (not a block design),
 /// FE-BD-CELL (a cell whose ports are not known).
-[[nodiscard]] Result<BlockDesign> blockDesignFromText(std::string_view text, const std::filesystem::path& dir);
-[[nodiscard]] Result<BlockDesign> blockDesignFromFile(const std::filesystem::path& file);
+[[nodiscard]] Result<BlockDesign> blockDesignFromText(std::string_view text, const std::filesystem::path& dir,
+                                                       SourceFileReads* reads = nullptr);
+[[nodiscard]] Result<BlockDesign> blockDesignFromFile(const std::filesystem::path& file,
+                                                       SourceFileReads* reads = nullptr);
 
 } // namespace opencdc::frontend

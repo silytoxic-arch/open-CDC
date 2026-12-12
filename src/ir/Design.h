@@ -7,16 +7,23 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+namespace opencdc {
+class CancellationToken;
+}
+
 namespace opencdc::ir {
 
 using ModuleId = Id<struct ModuleTag>;     ///< unique elaborated module body
 using InstanceId = Id<struct InstanceTag>; ///< node of the instance tree
+using RegisterAliasId = Id<struct RegisterAliasTag>; ///< optional constraint name in a ModuleBody
 
 enum class PortDir : std::uint8_t { None, In, Out, InOut };
 enum class NetKind : std::uint8_t {
@@ -35,14 +42,6 @@ struct Attribute {
 };
 
 /// A named signal inside one module body.
-/// Field of a packed struct net: bits [offset, offset+width) (normalized, 0 =
-/// LSB). Nested fields are listed too, with dotted names ("hdr.len").
-struct NetField {
-    std::string name;
-    std::uint32_t offset = 0;
-    std::uint32_t width = 0;
-};
-
 struct Net {
     std::string name;            ///< relative to the body, generate scopes included: "g_bit[2].tmp"
     std::uint32_t width = 1;
@@ -55,11 +54,17 @@ struct Net {
     /// Unpacked arrays (memories) are flattened: width = elemWidth * depth.
     std::uint32_t arrayDepth = 0; ///< 0 = not an array
     std::uint32_t elemWidth = 0;
+    struct ArrayElementShape {
+        bool indexed; ///< one packed dimension, including one-bit vectors
+        std::int32_t left = 0;
+        std::int32_t right = 0;
+    };
+    std::optional<ArrayElementShape> arrayElementShape; ///< known spelling of an element's port bits
     std::optional<ConstBits> init; ///< declaration initializer (FPGA power-up value)
     std::vector<Attribute> attrs;
     SourceLocation loc;
-    std::vector<NetField> fields; ///< packed struct layout (used to bind VHDL element associations)
     bool resolvedDrivers = false; ///< explicitly declared tri/wand/wor net: retain every possible driver
+    bool floatsWhenUndriven = false; ///< Verilog wire or tri has value Z with no driver
 
     /// Declared index of normalized bit `offset` (e.g. 3 for bit offset 3 of [7:0]).
     [[nodiscard]] std::int32_t indexOf(std::uint32_t offset) const noexcept;
@@ -69,20 +74,27 @@ struct Net {
 /// Word-level combinational operators.
 enum class CellKind : std::uint8_t {
     // unary
-    Not, Neg, ReduceAnd, ReduceOr, ReduceXor, LogicNot,
+    Not, Neg, ReduceAnd, ReduceOr, ReduceXor, LogicNot, ToTwoState,
     // binary
     And, Or, Xor, Xnor, Add, Sub, Mul, Div, Mod, Pow, Shl, Shr, Sshr,
-    Eq, Ne, EqWild, Lt, Le, Gt, Ge, LogicAnd, LogicOr,
+    Eq, Ne, EqWild, EqWildRight, CaseEq, CaseZEq, CaseXEq, Lt, Le, Gt, Ge, LogicAnd, LogicOr,
     // other
     Mux,       ///< Y = S ? B : A                  inputs: A, B, S
     DynSelect, ///< Y = A[index S]                 inputs: A, S
     DynInsert, ///< Y = A with element S := D      inputs: A, S, D
     Resolve,   ///< net resolution: each bit depends on that bit of every possible driver
+    CaseInferredDefault,  ///< use the explicit match when a variable comparison bit resolves to X or Z
+    CaseZInferredDefault, ///< use the explicit match when a variable comparison bit resolves to X
     Opaque,    ///< unsupported construct; Y conservatively depends on all inputs
 };
 
 [[nodiscard]] std::string_view toString(CellKind k) noexcept;
 [[nodiscard]] std::size_t inputCount(CellKind k) noexcept; ///< 0 = variable (Opaque)
+
+/// Matches one bit of a case, casez or casex item. An absent value is unresolved.
+[[nodiscard]] std::optional<bool> caseBitMatch(CellKind kind, std::optional<Logic> lhs,
+                                               std::optional<Logic> rhs) noexcept;
+[[nodiscard]] bool caseDefaultNeedsMatch(CellKind kind, Logic value) noexcept;
 
 /// How output bits depend on input bits (used by the dependency graph).
 enum class BitDep : std::uint8_t {
@@ -90,6 +102,8 @@ enum class BitDep : std::uint8_t {
     Full,    ///< every output bit depends on every input bit
 };
 [[nodiscard]] BitDep bitDependency(CellKind k) noexcept;
+
+enum class IndexedReadFill : std::uint8_t { X, Zero, CastToTwoState, Unspecified };
 
 struct Cell {
     CellKind kind = CellKind::Opaque;
@@ -101,8 +115,24 @@ struct Cell {
     std::uint32_t elemWidth = 0;
     std::int32_t rangeLeft = 0;
     std::int32_t rangeRight = 0;
+    std::int32_t indexAdjustment = 0; ///< added to the selector to obtain the least significant declared index
+    bool padPartialRead = false;     ///< packed Verilog part-selects retain overlapping bits
+    IndexedReadFill indexedReadFill = IndexedReadFill::Unspecified;
+    bool clipPartialWrite = false;   ///< packed Verilog writes update only the overlapping bits
+    bool ignoreNonBinaryWriteIndex = false; ///< Verilog writes with a proven X/Z index keep their base
     std::string label;           ///< Opaque: what was not understood
     SourceLocation origin;
+
+    bool usesZeroReadPadding() const noexcept {
+        return indexedReadFill == IndexedReadFill::Zero || indexedReadFill == IndexedReadFill::CastToTwoState;
+    }
+    std::optional<Logic> readPadding() const noexcept {
+        if (usesZeroReadPadding())
+            return Logic::L0;
+        if (indexedReadFill == IndexedReadFill::X)
+            return Logic::X;
+        return std::nullopt;
+    }
 };
 
 enum class Edge : std::uint8_t { Pos, Neg };
@@ -117,6 +147,14 @@ struct ResetSpec {
     SigSpec signal;          ///< 1 bit
     bool activeHigh = true;
     SigSpec value;           ///< value loaded into Q (same width as Q); may contain Q bits = "unaffected"
+    std::optional<bool> nonBinaryActive = std::nullopt; ///< activity when an exact predicate sees X or Z
+    SigSpec qualifiedSignal = {}; ///< active high after applying higher-priority hold branches
+
+    [[nodiscard]] const SigSpec& effectiveSignal() const { return qualifiedSignal.empty() ? signal : qualifiedSignal; }
+    [[nodiscard]] bool effectiveActiveHigh() const { return !qualifiedSignal.empty() || activeHigh; }
+    [[nodiscard]] std::optional<bool> effectiveNonBinaryActive() const {
+        return qualifiedSignal.empty() ? nonBinaryActive : std::nullopt;
+    }
 };
 
 /// An edge-triggered storage element covering contiguous bits of one variable.
@@ -128,6 +166,7 @@ struct Register {
     std::optional<ResetSpec> syncReset;
     std::optional<SigSpec> enable;      ///< active-high clock enable
     SourceLocation origin;              ///< the always block
+    RegisterAliasId constraintAlias{}; ///< generated process names for signals declared in an outer scope
 };
 
 /// A level-sensitive storage element inferred from an incompletely assigned
@@ -152,10 +191,30 @@ struct Connection {
     SourceLocation origin;
 };
 
+/// Declared array and packed struct shape for mixed-language port selections.
+/// Signal storage remains flat, with the rightmost array element at offset zero.
+struct PortShape {
+    struct Array {
+        std::int32_t left;
+        std::int32_t right;
+        std::shared_ptr<const PortShape> element;
+    };
+    struct Field {
+        std::string name;
+        std::uint32_t offset; ///< normalized within this struct
+        std::shared_ptr<const PortShape> shape;
+    };
+    std::uint32_t width = 0;
+    bool isSigned = false;
+    std::optional<Array> array;
+    std::vector<Field> fields;
+};
+
 struct Port {
     std::string name;
     PortDir dir = PortDir::None;
     NetId net;
+    std::shared_ptr<const PortShape> shape = {};
 };
 
 struct PortBinding {
@@ -164,6 +223,7 @@ struct PortBinding {
     NetId childNet;    ///< port net inside the child body
     SigSpec actual;    ///< parent-side signal (empty = unconnected)
     SigSpec driveActual = {}; ///< optional output half of a resolved inout; reads still use actual
+    bool implicitWildcard = false; ///< unresolved foreign actual must match the formal width
 };
 
 /// Parameter value written at an instance of a module/entity that its own
@@ -180,12 +240,13 @@ struct ChildInstance {
     std::string name;  ///< relative to the body: "u_sync" or "g_bit[2].u_sync"
     ModuleId body;     ///< invalid for unknown / unsupported modules
     std::string definition;
-    /// Unresolved instance (body invalid): ports are bound by name (empty
-    /// name: by position) with direction None and the actual as written.
+    /// An unresolved instance retains the visible actuals and any known port
+    /// directions. An empty name denotes a positional association.
     std::vector<PortBinding> ports;
     SourceLocation loc;
     std::vector<InstanceParam> unresolvedParams;
     std::vector<Attribute> attrs; ///< attributes of the instance ((* ASYNC_REG *) on a primitive)
+    std::string opaqueDefinition; ///< definition name of an unknown HDL implementation treated as a black box
 };
 
 /// One unique elaborated module body (a module with a specific parameter set).
@@ -195,9 +256,12 @@ struct ModuleBody {
     std::string params;      ///< "#(W=8, DEPTH=16)" or empty
     SourceLocation loc;
     bool vendorModel = false; ///< OpenCDC's built-in model of a vendor primitive
+    bool vendorInterfaceOnly = false; ///< typed primitive ports with opaque behavior
+    bool configuredIpModel = false; ///< generated from an IP configuration by OpenCDC
     std::vector<Net> nets;
     std::vector<Cell> cells;
     std::vector<Register> registers;
+    std::vector<std::string> registerAliases;
     std::vector<Latch> latches;
     std::vector<Connection> connections;
     std::vector<Port> ports;
@@ -207,6 +271,8 @@ struct ModuleBody {
     NetId addTemp(std::string name, std::uint32_t width);
     /// Adds a cell driving a fresh Temp net and returns that net as a SigSpec.
     SigSpec addCell(Cell cell);
+    /// Storage driven by statements, input ports, or child port bindings.
+    void visitDrivenSignals(const std::function<void(const SigSpec&)>& visit) const;
 
     [[nodiscard]] const Net& net(NetId id) const { return nets.at(id.index()); }
     [[nodiscard]] Net& net(NetId id) { return nets.at(id.index()); }
@@ -266,7 +332,7 @@ public:
 
     /// Normalizes internal resolved nets, builds the instance tree below
     /// `topBody` (recursively via ChildInstance), and assigns flattening offsets.
-    InstanceId addTop(ModuleId topBody);
+    InstanceId addTop(ModuleId topBody, const CancellationToken* cancellation = nullptr);
 
     [[nodiscard]] DesignStats stats() const;
     /// Instance with this hierarchical path, if any.

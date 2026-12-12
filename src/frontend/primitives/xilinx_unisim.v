@@ -497,12 +497,14 @@ module MUXF8 (output O, input I0, input I1, input S);
 endmodule
 
 // also Microchip's VCC and GND (output Y)
-module VCC (output P, output Y);
+module VCC ((* OPENCDC_CONSTANT_OUTPUT = 1 *) output P,
+            (* OPENCDC_CONSTANT_OUTPUT = 1 *) output Y);
     assign P = 1'b1;
     assign Y = 1'b1;
 endmodule
 
-module GND (output G, output Y);
+module GND ((* OPENCDC_CONSTANT_OUTPUT = 1 *) output G,
+            (* OPENCDC_CONSTANT_OUTPUT = 1 *) output Y);
     assign G = 1'b0;
     assign Y = 1'b0;
 endmodule
@@ -536,7 +538,9 @@ endmodule
 module ODDR #(parameter DDR_CLK_EDGE = "OPPOSITE_EDGE", parameter [0:0] INIT = 1'b0,
               parameter [0:0] IS_C_INVERTED = 1'b0, parameter [0:0] IS_D1_INVERTED = 1'b0,
               parameter [0:0] IS_D2_INVERTED = 1'b0, parameter SRTYPE = "SYNC")
-             (output Q, input C, input CE, input D1, input D2, input R, input S);
+             (output Q, input C, input CE, input D1, input D2,
+              // UNISIM supplies a pulldown on each of these control inputs.
+              (* OPENCDC_INPUT_PULLDOWN *) input R, (* OPENCDC_INPUT_PULLDOWN *) input S);
     wire c = C ^ IS_C_INVERTED;
     reg q1, q2;
     always @(posedge c)
@@ -884,14 +888,15 @@ module RAMB18E2 #(parameter integer READ_WIDTH_A = 0, parameter integer READ_WID
 endmodule
 
 // ---------------------------------------------------------------- SERDES
-// Serial data is shifted in on CLK; the parallel word is registered on CLKDIV
-// (CLK and CLKDIV come from one source in every legal configuration).
+// CLK samples serial data. The MIG MEMORY_DDR3 configuration uses the
+// PHASER_IN divided clock at CLKDIVP for the parallel word (UG953).
 module ISERDESE2 #(parameter DATA_RATE = "DDR", parameter integer DATA_WIDTH = 4, parameter DYN_CLKDIV_INV_EN = "FALSE",
                    parameter DYN_CLK_INV_EN = "FALSE", parameter [0:0] INIT_Q1 = 1'b0, parameter [0:0] INIT_Q2 = 1'b0,
                    parameter [0:0] INIT_Q3 = 1'b0, parameter [0:0] INIT_Q4 = 1'b0, parameter INTERFACE_TYPE = "MEMORY",
                    parameter IOBDELAY = "NONE", parameter integer NUM_CE = 2, parameter OFB_USED = "FALSE",
                    parameter SERDES_MODE = "MASTER", parameter [0:0] SRVAL_Q1 = 1'b0, parameter [0:0] SRVAL_Q2 = 1'b0,
-                   parameter [0:0] SRVAL_Q3 = 1'b0, parameter [0:0] SRVAL_Q4 = 1'b0)
+                   parameter [0:0] SRVAL_Q3 = 1'b0, parameter [0:0] SRVAL_Q4 = 1'b0,
+                   parameter [0:0] IS_CLKDIVP_INVERTED = 1'b0)
                   (output O, output Q1, output Q2, output Q3, output Q4, output Q5, output Q6, output Q7, output Q8,
                    output SHIFTOUT1, output SHIFTOUT2, input BITSLIP, input CE1, input CE2, input CLK, input CLKB,
                    input CLKDIV, input CLKDIVP, input D, input DDLY, input DYNCLKDIVSEL, input DYNCLKSEL, input OCLK,
@@ -899,7 +904,14 @@ module ISERDESE2 #(parameter DATA_RATE = "DDR", parameter integer DATA_WIDTH = 4
     wire din = IOBDELAY == "NONE" ? D : DDLY;
     reg [7:0] sh, q;
     always @(posedge CLK) if (CE1) sh <= {sh[6:0], din};
-    always @(posedge CLKDIV) if (RST) q <= 8'd0; else q <= BITSLIP ? {sh[6:0], sh[7]} : sh;
+    generate
+        if (INTERFACE_TYPE == "MEMORY_DDR3") begin : gen_memory_ddr3
+            wire parallel_clk = CLKDIVP ^ IS_CLKDIVP_INVERTED;
+            always @(posedge parallel_clk) if (RST) q <= 8'd0; else q <= BITSLIP ? {sh[6:0], sh[7]} : sh;
+        end else begin : gen_clkdiv
+            always @(posedge CLKDIV) if (RST) q <= 8'd0; else q <= BITSLIP ? {sh[6:0], sh[7]} : sh;
+        end
+    endgenerate
     assign {Q8, Q7, Q6, Q5, Q4, Q3, Q2, Q1} = q;
     assign O = D;
     assign SHIFTOUT1 = sh[7];
@@ -2373,7 +2385,8 @@ endmodule
 
 module IBUFDS_GTE3 #(parameter REFCLK_EN_TX_PATH = 1'b0, parameter [1:0] REFCLK_HROW_CK_SEL = 2'b00,
                 parameter [1:0] REFCLK_ICNTL_RX = 2'b00)
-               (output O, output ODIV2, input CEB, input I, input IB);
+               (output O, (* OPENCDC_CONSTANT_OUTPUT = (REFCLK_HROW_CK_SEL == 2'b10) ? 1 : 0 *)
+                output ODIV2, input CEB, input I, input IB);
     // UG576/UG578: REFCLK_HROW_CK_SEL 00: ODIV2 = O; 01: O divided by 2; 10: low
     assign O = I;
     generate
@@ -2384,15 +2397,18 @@ module IBUFDS_GTE3 #(parameter REFCLK_EN_TX_PATH = 1'b0, parameter [1:0] REFCLK_
             assign ODIV2 = ODIV2_q;
         end else if (REFCLK_HROW_CK_SEL == 2'b10) begin : g_low
             assign ODIV2 = 1'b0;
-        end else begin : g_o
+        end else if (REFCLK_HROW_CK_SEL == 2'b00) begin : g_o
             assign ODIV2 = I;
+        end else begin : g_reserved
+            assign ODIV2 = 1'bx;
         end
     endgenerate
 endmodule
 
 module IBUFDS_GTE4 #(parameter REFCLK_EN_TX_PATH = 1'b0, parameter [1:0] REFCLK_HROW_CK_SEL = 2'b00,
                 parameter [1:0] REFCLK_ICNTL_RX = 2'b00)
-               (output O, output ODIV2, input CEB, input I, input IB);
+               (output O, (* OPENCDC_CONSTANT_OUTPUT = (REFCLK_HROW_CK_SEL == 2'b10) ? 1 : 0 *)
+                output ODIV2, input CEB, input I, input IB);
     // UG576/UG578: REFCLK_HROW_CK_SEL 00: ODIV2 = O; 01: O divided by 2; 10: low
     assign O = I;
     generate
@@ -2403,8 +2419,10 @@ module IBUFDS_GTE4 #(parameter REFCLK_EN_TX_PATH = 1'b0, parameter [1:0] REFCLK_
             assign ODIV2 = ODIV2_q;
         end else if (REFCLK_HROW_CK_SEL == 2'b10) begin : g_low
             assign ODIV2 = 1'b0;
-        end else begin : g_o
+        end else if (REFCLK_HROW_CK_SEL == 2'b00) begin : g_o
             assign ODIV2 = I;
+        end else begin : g_reserved
+            assign ODIV2 = 1'bx;
         end
     endgenerate
 endmodule

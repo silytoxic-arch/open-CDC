@@ -22,6 +22,11 @@ namespace opencdc {
     return std::filesystem::path(std::u8string(s.begin(), s.end()));
 }
 
+/// Filesystem APIs must never interpret only the prefix before an embedded NUL.
+[[nodiscard]] inline bool pathContainsNul(const std::filesystem::path& path) noexcept {
+    return path.native().find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos;
+}
+
 /// A token that is unique across processes and calls (64 random bits and a
 /// counter, hexadecimal): for temporary file names that several OpenCDC
 /// processes (parallel analyses, parallel tests) may create at the same time.

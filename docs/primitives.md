@@ -43,18 +43,26 @@ Sources:
 | `RAM16X1D`, `RAM32X1D`, `RAM64X1D`, `RAM128X1D`, `RAM32X1S`, `RAM64X1S`, `RAM32M`, `RAM64M` | Distributed RAM: written on `WCLK`, read without a clock (data written in one clock and read by a register of another is a crossing) | `IS_WCLK_INVERTED` is not applied |
 | `BIBUF` | A processing-system pad: no logic | |
 | `IDDR`, `IDDRE1` | Falling-edge capture, rising-edge outputs `Q1`/`Q2` | |
-| `ODDR`, `ODDRE1` | Two rising-edge registers that both reach `Q` | |
+| `ODDR` | Two rising-edge registers that both reach `Q`. Open `R` and `S` use the UNISIM pulldown. | `DDR_CLK_EDGE` and asynchronous `SRTYPE` are outside this structural model |
+| `ODDRE1` | Two rising-edge registers that both reach `Q` | |
 | `ODDR2`, `IDDR2` (Spartan-6, retargeted by Vivado) | Both halves in the clock domain of `C0` (`C1` is its inverse) | `DDR_ALIGNMENT` is not modelled |
 | `IDELAYE2`, `IDELAYE3`, `ODELAYE2`, `ODELAYE3` | Data path is a wire; tap counter `CNTVALUEOUT` in the control clock (`C` / `CLK`); in `FIXED` mode there is no counter (`CNTVALUEOUT` is constant) | |
 | `IDELAYCTRL` | `RDY` has no clock domain | |
 | `XADC`, `SYSMONE1`, `SYSMONE4` | DRP (`DO`, `DRDY`) and status outputs (`ALM`, `OT`, `BUSY`, `CHANNEL`, `EOC`, `EOS`, `MUXADDR`) are registers of `DCLK`; `JTAG*` outputs have no clock domain | |
-| `ISERDESE2`, `ISERDESE3` | Serial data shifted on `CLK`, parallel word registered on `CLKDIV` | `CLK` and `CLKDIV` come from one source, so they are not a crossing. The `ISERDESE3` FIFO is a hard synchronizer: the word is given in the `CLKDIV` domain. `NETWORKING`/`BITSLIP` timing is approximate. |
+| `ISERDESE2`, `ISERDESE3` | Serial data shifted on `CLK`, parallel word registered on `CLKDIV`. In `ISERDESE2` `MEMORY_DDR3` mode, the parallel clock is `CLKDIVP`, with its configured static polarity. | Relationships follow the actual clock drivers. PHASER timing and detailed `NETWORKING`/`BITSLIP` behavior require implementation evidence. The `ISERDESE3` FIFO model exposes the word in the `CLKDIV` domain. |
 | `OSERDESE2`, `OSERDESE3` | Word registered on `CLKDIV`, shifted out on `CLK` | Tristate byte control is approximate |
 | `RAMB18E1`, `RAMB36E1`, `RAMB18E2`, `RAMB36E2` | Port A in `CLKARDCLK`, port B in `CLKBWRCLK`; each port writes its own array and both ports read both arrays | Data written by one port and read by the other is a crossing. A port whose write enable is tied off writes nothing. Cascade and ECC pins are ignored; ECC outputs are 0. |
 | `URAM288` | One clock for both ports | |
 | `DSP48E1`, `DSP48E2` | `P` and the cascade outputs depend on all data and control inputs; registered on `CLK` (`CEP` enable, `RSTP` reset) when any pipeline register (`AREG`, `BREG`, `CREG`, `DREG`, `ADREG`, `MREG`, `PREG`) is on, otherwise combinational | The individual pipeline stages are not modelled |
 | `BSCANE2` | `TCK` is a clock source of its own (relation unknown until constrained), the same for all instances (the device's one JTAG port: one clock, `OPENCDC_CLOCK_SHARED`); `DRCK` = `TCK`; `SEL`, `SHIFT`, `CAPTURE`, `UPDATE`, `RESET`, `RUNTEST`, `TDI`, `TMS` change in the `TCK` domain | The TAP controller is not modelled |
 | `ICAPE2`, `ICAPE3` | The configuration access port: `I`, `CSIB`, `RDWRB` are registered on `CLK`; `O` (and `AVAIL`, `PRDONE`, `PRERROR` of `ICAPE3`) come from registers on `CLK` | The configuration logic is not modelled |
+| `PHASER_IN_PHY`, `PHASER_OUT_PHY` (macOS) | Typed UNISIM ports in an imported MIG netlist, including `DQSFOUND` and `OSERDESRST` | The outputs have opaque dependencies. PHY calibration and clock timing require review in Strict CDC. |
+| `PHASER_REF` (macOS) | Typed reference DLL inputs and an unclocked `LOCKED` status output. Reset paths report the physical status pin. | Lock acquisition, loss and timing require review in Strict CDC. |
+| `PHY_CONTROL` (macOS) | Typed UNISIM ports in an imported MIG netlist. Connected `RESET` pins can be reported as maximum-delay endpoints. | Internal reset timing, control dependencies and calibration require review in Strict CDC. |
+| `IOBUF_DCIEN` (macOS) | 7-series single-ended DQ pad, tri-state transmit and configurable receive disable that forces `O` high | Termination and device-level timing require review in Strict CDC. |
+| `IOBUFDS_DIFF_OUT_DCIEN` (macOS) | 7-series differential DQS pad, complementary receive and local loopback, and independently enabled transmit legs | DQS bias is represented by its digital idle state. Termination, board timing and phase alignment require review in Strict CDC. |
+| `IN_FIFO`, `OUT_FIFO` (macOS) | Independent-clock 7-series SelectIO FIFO ports. Active data widths follow the configured array mode. Read data and empty flags belong to `RDCLK`; write data and full flags belong to `WRCLK`. | Queue contents, latency, the internal CDC protocol and reset release require review in Strict CDC. Unsupported configurations remain opaque. |
+| `IDELAYE2_FINEDELAY` (macOS) | `DATAOUT` follows the selected `IDATAIN` or `DATAIN` path and its polarity. A fixed tap value is constant. | Dynamic tap status and delay calibration require review in Strict CDC. |
 | `STARTUPE2`, `STARTUPE3` | `CFGCLK` and `CFGMCLK` are clock sources of their own (the configuration oscillator); `EOS`, `PREQ` (and `DI` of `STARTUPE3`) have no clock domain; `USRCCLKO`, `USRDONEO` and the other inputs go to device pins | The configuration logic is not modelled |
 | `MMCME2/3/4_BASE`, `MMCME2/3/4_ADV`, `MMCM_BASE`, `MMCM_ADV` (Virtex-6, retargeted by Vivado), `PLLE2/3/4_BASE`, `PLLE2/3/4_ADV`, `PLL_BASE`, `PLL_ADV` (Virtex-5, Spartan-6) | Every `CLKOUT*`/`CLKFBOUT` is a clock derived from `CLKIN1` (`CLKIN` for PLLE3/4 and `PLL_BASE`), named after the pin; `LOCKED` has no clock domain | Period = input period × `DIVCLK_DIVIDE` × `CLKOUTn_DIVIDE[_F]` / `CLKFBOUT_MULT[_F]` (`PLL_ADV`'s `CLKOUTDCMn` use `CLKOUTn_DIVIDE`). The input period comes from the input clock, or from `CLKIN1_PERIOD` when the input clock has none. Phase shift, duty cycle and DRP are not modelled. |
 | `DCM_SP` (Spartan-3/6), `DCM_CLKGEN` (Spartan-6) | Every output is a clock derived from `CLKIN`, named after the pin: `CLK0/90/180/270` at the input period, `CLK2X`/`CLK2X180` at half of it, `CLKDV` × `CLKDV_DIVIDE`, `CLKFX`/`CLKFX180` × `CLKFX_DIVIDE` / `CLKFX_MULTIPLY` (`CLKFXDV` × `CLKFXDV_DIVIDE` more); `CLKIN_DIVIDE_BY_2` halves the input first; `LOCKED` has no clock domain | The input period comes from the input clock or from `CLKIN_PERIOD`. Phase shift, the `DCM_CLKGEN` programming port (in the `PROGCLK` domain) and `STATUS` are not modelled. |
@@ -85,6 +93,12 @@ Sources:
 | `xpm_memory_sdpram`, `xpm_memory_tdpram`, `xpm_memory_dpdistram` | As block RAM; `CLOCKING_MODE = "independent_clock"` uses `clkb` for port B, `"common_clock"` uses `clka` | `READ_LATENCY` output pipeline; `dpdistram` latency 0 is an asynchronous read |
 | `xpm_memory_spram` | Single-port memory | |
 
+## Vivado Block Memory Generator
+
+The native `blk_mem_gen` XCI model uses one storage source per write port. A simple dual-port RAM writes on `clka` and reads the same storage on `clkb`. A true dual-port RAM retains both writer clock domains. Power-of-two width ratios up to 32:1 use the configured widths and little-endian lanes. Each address is interpreted at the port's narrower active width, with the wider access ignoring the corresponding low bits.
+
+The structural model folds high row bits into a bounded storage index while retaining their dependencies. Instance analysis can conservatively group the bits of a dynamic memory read. Hardware collision modes, stored contents and individual byte write masks require separate verification. [AMD Block Memory Generator Product Guide](https://docs.amd.com/api/khub/documents/Uso4QLBXXtlx2fgym9Z7Vw/content#page=48)
+
 ## Intel
 
 | Primitive | Model |
@@ -97,7 +111,7 @@ Sources:
 | `scfifo` | Single-clock FIFO on `clock`: written on `clock`; `q` combinational from the memory when `lpm_showahead` is `"ON"`, otherwise registered on `clock` |
 | `lpm_mult`, `lpm_divide` | Combinational multiplier / divider; with `lpm_pipeline` > 0 the result passes through that many stages on `clock` (held while `clken` is `0`). VHDL declarations in `lpm.lpm_components` |
 | `altddio_in`, `altddio_out`, `altddio_bidir` | DDR input (falling-edge capture) and output registers; `altddio_bidir` reads the pad on its input side (`inclock`), its output registers (`outclock`) do not drive the pad |
-| `altpll` | `clk[n]` are clocks derived from `inclk[0]`, period = input period × `clkN_divide_by` / `clkN_multiply_by`; the input period comes from the input clock or from `inclk0_input_frequency` (ps); `locked` has no clock domain. Each clock also has Quartus' names `<instance path>|auto_generated|pll1|clk[n]` and, on Cyclone V, `<instance path>|auto_generated|generic_pll<n+1>~PLL_OUTPUT_COUNTER|divclk` |
+| `altpll` | `clk[n]` is derived from `inclk[0]`. Its period comes from the input period and the configured divide and multiply factors. With a verified input waveform, `clkN_phase_shift` (ps) and `clkN_duty_cycle` (%) determine the output edges. The input period can also fall back to `inclk0_input_frequency` (ps). `locked` has no clock domain. Each clock also has Quartus aliases `<instance path>|auto_generated|pll1|clk[n]` and, on Cyclone V, `<instance path>|auto_generated|generic_pll<n+1>~PLL_OUTPUT_COUNTER|divclk`. [ALTPLL IP Core User Guide](https://www.intel.com/programmable/technical-pdfs/683732.pdf#page=42) |
 | `cycloneive_pll`, `cyclone10lp_pll` | PLL atoms of Cyclone IV E / Cyclone 10 LP with the `altpll` parameters: `clk[n]` derived from `inclk[0]`, period = input period × `clkN_divide_by` / `clkN_multiply_by`; `locked` has no clock domain |
 | `fiftyfivenm_ddio_out`, `fiftyfivenm_ddio_oe`, `fiftyfivenm_ddio_in`, `fiftyfivenm_ff` (MAX 10 I/O atoms, as `altera_gpio_lite` instantiates them) | DDR output (`datainhi`/`datainlo` registered on `clkhi`/`clklo`), registered output enable, DDR input (falling-edge sample retimed to the rising edge), I/O register with asynchronous clear. The `clkout` of `fiftyfivenm_ddio_in` (enhanced DDR mode) is not modelled |
 | `fiftyfivenm_io_clock_divider` | `clkout` is a clock derived from `clk`, divided by 2 |
@@ -130,15 +144,18 @@ Sources:
 | `OSCH` (MachXO2/XO3), `OSCG` (ECP5), `SB_HFOSC`, `SB_LFOSC` (iCE40 UltraPlus) | Internal oscillators: a clock of their own with the nominal frequency (`OSCH`: `NOM_FREQ` MHz; `OSCG`: 310 MHz / `DIV`; `SB_HFOSC`: 48 MHz / 2^`CLKHF_DIV`; `SB_LFOSC`: 10 kHz), unrelated to the other clocks |
 | `VHI`, `VLO` | Constant 1 and 0 (the constants of IPexpress/Clarity modules) |
 | `USRMCLK` (ECP5) | Drives the configuration SPI clock pin from logic: inputs only |
-| `IDDRX1F`, `ODDRX1F` (ECP5) | DDR input (falling-edge capture) and output registers on `SCLK` |
+| `IB`, `DELAYG` (ECP5) | Digital pass-through for the single-ended input buffer and fixed I/O delay. Pad and delay-cell propagation remain part of device STA. |
+| `IDDRX1F`, `ODDRX1F` (ECP5) | DDR input (falling-edge capture) and output registers on `SCLK`. Fixed opposite output phases with inactive reset can forward `SCLK` with known polarity. |
+| `ODDRXE` (MachXO2/MachXO3L) | DDR x1 output. Captures both data inputs on the rising `SCLK` edge and transfers the second sample on the falling edge. With fixed opposite data phases and inactive `RST`, the output forwards `SCLK` with the corresponding polarity after sampling. |
 | `DP16KD` (ECP5) | True dual-port RAM: port A on `CLKA`, port B on `CLKB`, per-port write arrays as for Xilinx block RAM; bit-level ports (`DIA0`…, `ADA0`…, `DOA0`…) |
+| `PDPW16KD` (ECP5) | Pseudo-dual-port EBR with 36-bit writes on `CLKW`, four 9-bit byte enables, and 1/2/4/9/18/36-bit reads on `CLKR`. Includes chip selects, `NOREG` and `OUTREG` with `OCER`, and local synchronous reset or asynchronous reset with asynchronous release. Nonzero or dynamic initialization requires review and blocks analysis of the model. GSR, synchronous release of asynchronous reset, and simultaneous read/write collision values require device evidence. |
 | `SB_RAM40_4K`, `SB_RAM40_4KNR`, `SB_RAM40_4KNW`, `SB_RAM40_4KNRNW` (iCE40) | Write port on `WCLK`/`WCLKN`, read port on `RCLK`/`RCLKN` (N: falling edge) |
 
 ## Gowin
 
 | Primitive | Model |
 |---|---|
-| `SDPB` | Semi dual-port RAM: write port on `CLKA`, read port on `CLKB` |
+| `SDPB` | Semi dual-port RAM with the write port on `CLKA` and the read port on `CLKB`. Gowin projects select the 16 kbit model in the table below. |
 | `DPB` | True dual-port RAM: port A on `CLKA`, port B on `CLKB`, per-port write arrays |
 | `rPLL`, `PLLVR` | `CLKOUT`/`CLKOUTP` derived from `CLKIN`: f = f(in) × (`FBDIV_SEL`+1) / (`IDIV_SEL`+1); `CLKOUTD` = `CLKOUT` / `DYN_SDIV_SEL`, `CLKOUTD3` = `CLKOUT` / 3; input frequency from the input clock or `FCLKIN` (MHz); `LOCK` has no clock domain |
 
@@ -146,8 +163,16 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 
 | Primitive (Gowin projects only) | Model |
 |---|---|
-| `PLL` | GW5 static internal-feedback PLL, seven outputs; MDIV/ODIV0 fractional settings. In Gowin mode this replaces the unrelated Microchip `PLL` model. Dynamic division/external feedback/special mux modes remain independent clock sources; feedback-output timing is not modelled. |
+| `PLL` | Arora V reference-clock model for seven outputs. Supports static internal feedback, fractional MDIV/ODIV0, bypass before or after the output divider, and the ODIV6 to ODIV4 cascade. A used output whose route or rate requires dynamic division, spread spectrum, external feedback, or an invalid selector raises `CLK-VENDOR-UNVERIFIED`. In Gowin mode this selects the Gowin definition of `PLL`. |
 | `SP` | Single-port 16 kbit RAM, configurable 1/2/4/8/16/32-bit data, memory and output on `CLK`; optional output pipeline on `OCE`, synchronous/asynchronous output reset. Initial contents are not modelled (reported as ignored parameters). See [Gowin UG285](https://cdn.gowinsemi.com.cn/UG285E.pdf). |
+| `SDPB` | Semi dual-port 16 kbit RAM with separate 1/2/4/8/16/32-bit port widths, block select and wide-port byte enables. The read port supports bypass and `OCE` pipeline modes and synchronous or asynchronous output reset. Initialization parameters receive the standard ignored-parameter diagnostic. |
+| `SDPX9B` | Semi dual-port 18 kbit RAM with independent 9/18/36-bit ports, block select, and parity bits within each nine-bit group. Wide-port byte enables, read bypass and `OCE` pipeline modes, and synchronous or asynchronous read reset follow the public netlist interface. |
+| `DFFCE`, `DFFPE`, `DFFRE`, `DFFSE` | Positive-edge D flip-flops with clock enable. Clear and preset are asynchronous. Reset and set are synchronous. |
+| `LUT1`, `LUT2`, `LUT3`, `LUT4`, `INV`, `VCC` | CFU lookup tables with the Gowin `F` output, inverter and constant-high net. |
+| `MUX2_LUT5`, `MUX2_LUT6` | Two-input muxes with select `S0`. |
+| `TBUF`, `IOBUF`, `ELVDS_IOBUF` | Tri-state drivers. High `OEN` releases the external pad. The Gowin bidirectional buffer models identify reads of the external pin through nested modules. Differential input tracking uses the positive pin. |
+| `ALU` | One arithmetic digit with separate carry and sum outputs and `ALU_MODE` 0–9. |
+| `GSR` | A connected `GSRI` receives the ignored-port diagnostic and blocks Strict CDC. |
 | `CLKDIV` | `CLKOUT` derived from `HCLKIN`, divided by `DIV_MODE` (`"2"`, `"3.5"`, `"4"`, `"5"`, `"8"`) |
 | `CLKDIV2` | `CLKOUT` = `HCLKIN` / 2 |
 | `DHCEN` | Clock enable of a high-speed clock: `CLKOUT` is `CLKIN` |
@@ -155,12 +180,31 @@ Gowin cells with generic names are modelled **only in Gowin projects** (a `.gprj
 | `IDES4`, `IDES8`, `IDES10` | Deserializers: shifted in on `FCLK`, the word is registered on `PCLK` |
 | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF` | Differential buffers (wires) |
 | `OSC` | Internal oscillator: a clock of its own, 250 MHz / `FREQ_DIV` (240 MHz on GW1N-1/GW1NZ-1) |
+| `DQS` | DDR memory X4 clock model. Receive strobe `DQSR90` derives from `DQSIN`. Launch strobes derive from `FCLK`. Calibration status and pointer outputs have no inferred clock domain. |
+| `DDRDLL` | Calibration step and lock outputs have no inferred clock domain. |
+| `IODELAY` | Static delay passes the data dependency and leaves the status domain unknown. Dynamic or adaptive modes report unsupported configuration. |
+| `IDES8_MEM` | Structural receive model with captures on both `ICLK` edges, the address dependencies `WADDR` and `RADDR`, and parallel output on `PCLK`. |
+| `OSER8_MEM` | Structural launch model with parallel capture on `PCLK`, serial dependencies on both `TCLK` edges, and the separate pad-enable output on its selected `TCLK` edge. |
 
-`DFF`, `DFFE` and the other Gowin flip-flop cells are not modelled; Gowin `IDDR`/`ODDR` are not modelled either: the names are the Xilinx cells.
+The library uses the Xilinx variants of `IDDR` and `ODDR`.
+
+Select the public post-layout `.vo` as a Verilog source in the project to analyze the Cam2DVI frame buffer. The validation checks both storage crossing directions and records the remaining global reset and protocol checks. See [Gowin CFU UG288](https://cdn.gowinsemi.com.cn/UG288E.pdf), [B-SRAM UG285](https://cdn.gowinsemi.com.cn/UG285E.pdf) and the [frame buffer stage report](progress/stage-gowin-frame-buffer-netlist.md).
+
+The Cam2DVI DDR3 PHY models preserve the connected strobe roots, register capture edges and address dependencies for CDC analysis. Delay calibration, exact phase and serial bit alignment require hardware timing evidence. The `FE-GOWIN-DDR-TIMING` warning blocks Strict CDC when these built-in PHY models are used. See the [Arora V GPIO guide](https://cdn.gowinsemi.com.cn/UG304E.pdf), [Arora V clock guide](https://cdn.gowinsemi.com.cn/UG306E.pdf) and the [whole-board verification](progress/stage-gowin-cam2dvi-ddr3-netlists.md).
+
+### Gowin FIFO IP
+
+OpenCDC can model a protected Gowin FIFO 3.0 from its adjacent IPC and matching public Verilog wrapper. The model covers independent clocks, equal-width standard reads, synchronized reset release, and selected occupancy ports. `Wnum` is registered in `WrClk`. `Rnum` and the single constant-threshold `Almost_Empty` flag are registered in `RdClk`. The generated interface follows the wrapper's port order and widths, including positional connections.
+
+The model preserves the write and read dependencies through synchronized Gray pointers. For B-SRAM (`IMPL=0`), `OUTPUT_REG=true` adds a stage to `Q` in `RdClk`. With `RDEN_CTRL=true`, that stage advances on an accepted read. With `RDEN_CTRL=false`, it advances on the following read clock edge even when `RdEn` has gone low. An unrecognized configuration or wrapper produces a diagnostic.
+
+The generated HDL is an abstraction for CDC analysis. First-word fall-through, asymmetric widths, almost-full, dynamic or dual thresholds, ECC, and registered output in other memory implementations are outside the supported configuration. See the [Gowin IPUG105 manual](https://www.gowinsemi.com/upload/database_doc/2574/document/68dc39a49d8ad.pdf) and the [Cam2DVI FIFO validation](progress/stage-gowin-registered-fifo.md).
 
 ### Gowin DVI TX IP
 
 For the supported Gowin DVI TX 1.0 configuration, OpenCDC uses the adjacent IPC and checks the standalone protected Verilog wrapper against its public interface and wiring. The supported configuration has separate RGB and serial clock inputs, RGB888, and TLVDS output with I/O insertion disabled. A modified wrapper or unrecognized option is reported. Readable HDL takes precedence.
+
+The Cam2DVI generator also emits `USING_EXTERNAL_CLOCK=true` and `RX_CLOCK_IN_FREQUENCY=40` together for this wrapper. OpenCDC accepts that specific pair and derives the analysis clocks from the design and its constraints. See the [Cam2DVI DVI TX verification](progress/stage-cam2dvi-dvi-clock-metadata.md).
 
 The CDC model captures RGB and video control signals in the connected pixel clock domain and represents TMDS data launch in the connected serial clock domain. The differential clock output follows the pixel clock. A 5:1 frequency ratio alone does not establish synchrony. The model covers the explicit active-low reset input. TMDS encoding, DDR edge timing, and device global reset behavior are outside its scope. See the [Gowin IPUG938 manual](https://www.gowinsemi.com/upload/database_doc/2720/document/69cab0e35c660.pdf) and [stage 95](progress/stage-95.md).
 

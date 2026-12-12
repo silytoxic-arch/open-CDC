@@ -93,7 +93,7 @@ PrimitiveLibrary::PrimitiveLibrary() {
             const std::string body = text.substr(start, end + 9 - start) + "\n";
             std::smatch m;
             if (std::regex_search(body, m, moduleRe))
-                models_.push_back({m[1].str(), body, {}, file == "gowin.v"});
+                models_.push_back({m[1].str(), body, {}, file == "gowin.v", file == "xilinx_phy_interfaces.v"});
             pos = end;
         }
     }
@@ -176,6 +176,10 @@ std::optional<std::string> PrimitiveLibrary::find(const std::string& name) const
         if (lower(n) == key)
             return n;
     return std::nullopt;
+}
+
+bool PrimitiveLibrary::isInterfaceOnly(const std::string& name) const {
+    return std::ranges::any_of(models_, [&](const Model& m) { return m.interfaceOnly && m.name == name; });
 }
 
 bool PrimitiveLibrary::isClockGenerator(const std::string& name) const {

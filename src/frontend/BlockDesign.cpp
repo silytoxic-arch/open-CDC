@@ -104,7 +104,7 @@ private:
 
 class Builder {
 public:
-    Builder(const std::filesystem::path& dir) : dir_(dir) {}
+    Builder(const std::filesystem::path& dir, SourceFileReads* reads) : dir_(dir), reads_(reads) {}
 
     Result<BlockDesign> run(const json& design) {
         if (design.contains("design_info") && design["design_info"].is_object())
@@ -161,7 +161,7 @@ private:
                 bases.push_back(*gen); // Vivado 2020.2+: the component file in <project>.gen
             for (const auto& base : bases)
                 for (const char* ext : {".xml", ".xci"})
-                    if (const auto t = readSourceText(base / (xci + ext)))
+                    if (const auto t = readSourceText(base / (xci + ext), reads_))
                         if (auto ci = cellInterfaceFromText(t->utf8))
                             return ci;
         }
@@ -756,6 +756,7 @@ private:
     };
 
     std::filesystem::path dir_;
+    SourceFileReads* reads_;
     BlockDesign out_;
     std::vector<Port> topPorts_;
     std::map<std::string, std::size_t> topIndex_;
@@ -986,7 +987,8 @@ std::optional<json> xmlBlockDesign(const std::string& t, std::string& error) {
 
 } // namespace
 
-Result<BlockDesign> blockDesignFromText(std::string_view text, const std::filesystem::path& dir) {
+Result<BlockDesign> blockDesignFromText(std::string_view text, const std::filesystem::path& dir,
+                                        SourceFileReads* reads) {
     const std::string t(text);
     const auto first = t.find_first_not_of(" \t\r\n\xEF\xBB\xBF");
     if (first != std::string::npos && t[first] == '<') { // Vivado 2018.2 and earlier: IP-XACT XML
@@ -996,7 +998,7 @@ Result<BlockDesign> blockDesignFromText(std::string_view text, const std::filesy
         auto d = xmlBlockDesign(t, error);
         if (!d)
             return Diagnostic{"FE-BD-PARSE", Severity::Error, "cannot read the block design (XML): " + error, {}, {}};
-        Builder b(dir);
+        Builder b(dir, reads);
         return b.run(*d);
     }
     json root;
@@ -1012,16 +1014,16 @@ Result<BlockDesign> blockDesignFromText(std::string_view text, const std::filesy
     }
     if (!root.is_object() || !root.contains("design") || !root["design"].is_object())
         return Diagnostic{"FE-BD-PARSE", Severity::Error, "not a Vivado block design (no \"design\" object)", {}, {}};
-    Builder b(dir);
+    Builder b(dir, reads);
     return b.run(root["design"]);
 }
 
-Result<BlockDesign> blockDesignFromFile(const std::filesystem::path& file) {
-    const auto t = readSourceText(file);
+Result<BlockDesign> blockDesignFromFile(const std::filesystem::path& file, SourceFileReads* reads) {
+    const auto t = readSourceText(file, reads);
     if (!t)
         return Diagnostic{"FE-BD-PARSE", Severity::Error, "cannot read the block design", SourceLocation{toUtf8(file), 0, 0},
                           {}};
-    auto r = blockDesignFromText(t->utf8, file.parent_path());
+    auto r = blockDesignFromText(t->utf8, file.parent_path(), reads);
     if (!r) {
         auto d = std::move(r).error();
         d.location = SourceLocation{toUtf8(file), 0, 0};

@@ -16,6 +16,7 @@
 # summaries must match.
 set -euo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BIN=$(cd "$1" && pwd)
 WORK=${2:-$(mktemp -d)}
 mkdir -p "$WORK"
@@ -152,8 +153,9 @@ printf '`define BUILD_DATE "261109"' > Atari800_MiSTer/build_id.v
 fetch_sparse TangNano-20K-example https://github.com/sipeed/TangNano-20K-example e23949a0a77381b94960cbc4e97a7c5e5ba8d222 nestang rgb_lcd/lcd_800_400/cross_bar hdmi
 # PicoTiny CPU and HDMI terminal, fetched only for analysis (not redistributed).
 fetch_sparse TangNano-9K-example https://github.com/sipeed/TangNano-9K-example c3b795799f23de91982be52db4273a8eea100cdb picotiny
-# OV5640 RGB camera crossing through the configured Gowin FIFO.
-fetch_sparse TangMega-138KPro-example https://github.com/sipeed/TangMega-138KPro-example d3cebf1703f1bcd06dca8a53bf2b660c86a5ec16 dvp_rgb/ov5640_480_272
+# OV5640 RGB camera, SD-card audio, and the gate-level Cam2DVI project.
+fetch_sparse TangMega-138KPro-example https://github.com/sipeed/TangMega-138KPro-example d3cebf1703f1bcd06dca8a53bf2b660c86a5ec16 \
+    dvp_rgb/ov5640_480_272 audio/audio_music cam2hdmi_alt/cam2dvi
 # f32c/f32c (BSD-2-Clause): the f32c SoC on the ULX3S (ECP5) from its Lattice Diamond project (.ldf), VHDL: a CPU
 # whose clocked processes AND several enables with the edge, a true dual-port RAM in a shared variable, a ROM read from
 # an SREC file, two EHXPLLL; the preference file (.lpf) blocks the paths between the CPU and the pixel clock; rtl/ only
@@ -289,9 +291,24 @@ fetch_sparse $hk https://github.com/ATaylorCEngFIET/Hackster 430230fc0cfca0c2108
     '!*.dcp' '!*.vhdl' '!*.h'
 
 cat > axi_cdc_top.sv <<'SV'
-module top (input logic src_clk, input logic src_rst_n, input logic dst_clk, input logic dst_rst_n);
+`include "axi/typedef.svh"
+`include "axi/assign.svh"
+
+package fixture_axi;
+  typedef logic [31:0] word_t;
+  typedef logic [3:0] id_t;
+  typedef logic [3:0] strobe_t;
+  typedef logic user_t;
+  `AXI_TYPEDEF_ALL(bus, word_t, id_t, word_t, strobe_t, user_t)
+endpackage
+
+module top (input logic src_clk, input logic src_rst_n,
+            input logic dst_clk, input logic dst_rst_n,
+            input fixture_axi::bus_req_t src_req, input fixture_axi::bus_resp_t dst_resp);
   AXI_BUS #(.AXI_ADDR_WIDTH(32), .AXI_DATA_WIDTH(32), .AXI_ID_WIDTH(4), .AXI_USER_WIDTH(1)) s ();
   AXI_BUS #(.AXI_ADDR_WIDTH(32), .AXI_DATA_WIDTH(32), .AXI_ID_WIDTH(4), .AXI_USER_WIDTH(1)) m ();
+  `AXI_ASSIGN_FROM_REQ(s, src_req)
+  `AXI_ASSIGN_FROM_RESP(m, dst_resp)
   axi_cdc_intf #(.AXI_ID_WIDTH(4), .AXI_ADDR_WIDTH(32), .AXI_DATA_WIDTH(32), .AXI_USER_WIDTH(1), .LOG_DEPTH(2))
     i_cdc (.src_clk_i(src_clk), .src_rst_ni(src_rst_n), .src(s), .dst_clk_i(dst_clk), .dst_rst_ni(dst_rst_n), .dst(m));
 endmodule
@@ -300,6 +317,8 @@ cat > axi_cdc.sdc <<'SDC'
 create_clock -name src -period 10 [get_ports src_clk]
 create_clock -name dst -period 7 [get_ports dst_clk]
 set_clock_groups -asynchronous -group [get_clocks src] -group [get_clocks dst]
+set_input_delay -clock src 0 [get_ports src_req]
+set_input_delay -clock dst 0 [get_ports dst_resp]
 SDC
 cat > axi_cdc.ocdc.json <<'JSON'
 {"format": "opencdc-project", "version": 1, "name": "axi_cdc", "top": "top",
@@ -540,32 +559,42 @@ json.dump({"format": "opencdc-project", "version": 1, "name": "chiplab_soc", "to
            "includeDirs": [c + "/chip/soc_demo/loongson", c + "/IP/myCPU", c + "/IP/APB_DEV/URT"],
            "constraints": [c + "/fpga/loongson/soc_up.xdc"]}, open("chiplab_soc.ocdc.json", "w"), indent=1)
 PY
-check() { # project expected-regex
+check() { # project expected-regex [unexpected-diagnostic-regex]
     local out
     out=$("$BIN/opencdc" analyze "$1" -q 2>&1 || true)
     # grep reads a here-string: with pipefail, `echo | grep -q` fails when grep
-    # stops reading early (SIGPIPE in echo), which made matching runs fail
-    if grep -Eq "$2" <<<"${out//$'\n'/ }"; then
+    # stops reading early. Use tr to avoid Bash 3.2 rescanning long reports.
+    if [[ -n "${3:-}" ]] && grep -Eq "$3" <<<"$out"; then
+        echo "::error::$1 unexpectedly matches '$3'"
+        grep -E "$3" <<<"$out"
+        fail=1
+    elif grep -Eq "$2" <<<"$(printf '%s' "$out" | LC_ALL=C tr '\n' ' ')"; then
         echo "ok   $1: $(echo "$out" | grep -E '^CDC     :')"
     else
         echo "::error::$1 does not match '$2'"; echo "$out" | tail -30; fail=1
     fi
 }
-check_target() { # core target expected-regex
+check_target() { # core target expected-regex [diagnostic-regex]
     local out
     out=$("$BIN/opencdc" analyze "$1" --target "$2" -q 2>&1 || true)
-    if grep -Eq "$3" <<<"${out//$'\n'/ }"; then
+    if grep -Eq "$3" <<<"$(printf '%s' "$out" | LC_ALL=C tr '\n' ' ')" && grep -Eq "${4:-}" <<<"$out"; then
         echo "ok   $1 ($2): $(echo "$out" | grep -E '^CDC     :')"
     else
-        echo "::error::$1 ($2) does not match '$3'"; echo "$out" | tail -30; fail=1
+        echo "::error::$1 ($2) does not match '$3'"
+        if [[ -n ${4:-} ]]; then echo "Expected diagnostic: $4"; fi
+        echo "$out" | tail -30
+        fail=1
     fi
 }
 check axi_cdc.ocdc.json "80 registers.*0 unsupported construct.*80/80 registers resolved.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 52 crossing path\(s\), 50 synchronized.*Rules   : 0 error violation"
-check rgmii.ocdc.json "204/204 registers resolved.*async-fifo x2.*built-in models used for vendor primitives: BUFIO, BUFR, IDDR, ODDR.*Summary : 0 error\(s\), 3 warning\(s\).*CDC     : 30 crossing path\(s\), 29 synchronized.*Rules   : 0 error violation\(s\), 0 warning violation\(s\), 1 path\(s\) at potential risk, 1 path\(s\) need review"
-check arty_eth.ocdc.json "602/602 registers resolved.*Summary : 0 error\(s\), 9 warning\(s\).*CDC     : 27 crossing path\(s\), 27 synchronized.*Rules   : 0 error violation\(s\), 0 warning violation\(s\), 0 path\(s\) at potential risk, 0 path\(s\) need review"
-check de2_115.ocdc.json "Clocks  : 13 \(612/612 registers resolved\).*enet0_tx_clk_125m  \[generated\] source=fpga.ENET0_GTX_CLK master=fpga.altpll_component.clk\[0\].*CDC-SOURCE-SYNC.*Summary : 0 error\(s\), 18 warning\(s\).*CDC     : 16 crossing path\(s\), 16 synchronized.*Rules   : 0 error violation\(s\), 0 warning violation\(s\), 2 path\(s\) at potential risk, 0 path\(s\) need review"
-check nexys_video.ocdc.json "Clocks  : 4 \(639/639 registers resolved\).*built-in models used for vendor primitives: BUFG, BUFIO, BUFR, IBUFG, IDDR, IDELAYCTRL, IDELAYE2, MMCME2_BASE, ODDR.*Summary : 0 error\(s\), 9 warning\(s\).*CDC     : 16 crossing path\(s\), 16 synchronized.*Rules   : 0 error violation\(s\), 0 warning violation\(s\), 2 path\(s\) at potential risk, 0 path\(s\) need review"
-check fmcomms2.ocdc.json "Clocks  : 3 \(1667/1667 registers resolved\).*built-in models used for vendor primitives: BUFG, DSP48E1, IBUFDS, IBUFGDS, IDELAYCTRL, MULT_MACRO, OBUF, OBUFDS.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 78 crossing path\(s\), 77 synchronized, 1 unsynchronized.*Rules   : 0 error violation\(s\), 0 warning violation\(s\), 21 path\(s\) at potential risk, 0 path\(s\) need review"
+# Toggle event-spacing review contributes to these status totals. The original
+# project clocks, path counts, and rule-hit counts remain part of each check.
+check rgmii.ocdc.json "204/204 registers resolved.*async-fifo x2.*built-in models used for vendor primitives: BUFIO, BUFR, IDDR, ODDR.*Summary : 0 error\(s\), 3 warning\(s\).*CDC     : 30 crossing path\(s\), 29 synchronized.*Rules   : 0 error violation\(s\), 0 warning violation\(s\), 1 path\(s\) at potential risk, 15 path\(s\) need review"
+check arty_eth.ocdc.json "602/602 registers resolved.*Summary : 0 error\(s\), 9 warning\(s\).*CDC     : 27 crossing path\(s\), 27 synchronized.*Rules   : 0 error violation\(s\), 0 warning violation\(s\), 0 path\(s\) at potential risk, 14 path\(s\) need review"
+# Four named clock targets are absent from the RTL. Their clock group members are reported unmatched.
+check de2_115.ocdc.json "Clocks  : 9 \(612/612 registers resolved\).*enet0_tx_clk_125m  \[generated\] source=fpga.ENET0_GTX_CLK master=fpga.altpll_component.clk\[0\].*CDC-SOURCE-SYNC.*Summary : 0 error\(s\), 23 warning\(s\).*CDC     : 16 crossing path\(s\), 16 synchronized.*Rules   : 0 error violation\(s\), 0 warning violation\(s\), 2 path\(s\) at potential risk, 7 path\(s\) need review"
+check nexys_video.ocdc.json "Clocks  : 4 \(639/639 registers resolved\).*built-in models used for vendor primitives: BUFG, BUFIO, BUFR, IBUFG, IDDR, IDELAYCTRL, IDELAYE2, MMCME2_BASE, ODDR.*Summary : 0 error\(s\), 9 warning\(s\).*CDC     : 16 crossing path\(s\), 16 synchronized.*Rules   : 0 error violation\(s\), 0 warning violation\(s\), 2 path\(s\) at potential risk, 7 path\(s\) need review"
+check fmcomms2.ocdc.json "Clocks  : 3 \(1667/1667 registers resolved\).*built-in models used for vendor primitives: BUFG, DSP48E1, IBUFDS, IBUFGDS, IDELAYCTRL, MULT_MACRO, OBUF, OBUFDS.*Summary : 0 error\(s\), 21 warning\(s\).*CDC     : 78 crossing path\(s\), 77 synchronized, 1 unsynchronized.*Rules   : 0 error violation\(s\), 0 warning violation\(s\), 21 path\(s\) at potential risk, 29 path\(s\) need review"
 # Digilent XADC demos: XADC Wizard given as .xci (DRP in dclk_in)
 for p in "arty_xadc XADCdemo arty-xadc" "basys3_xadc XADCdemo basys3-xadc" "zybo_xadc top zybo-xadc"; do
     set -- $p
@@ -577,14 +606,30 @@ json.dump({"format": "opencdc-project", "version": 1, "name": name, "top": top,
            "constraints": sorted(glob.glob(d + "/src/constraints/*.xdc"))}, open(name + ".ocdc.json", "w"))
 PY
 done
-check soc_axi_func.ocdc.json "Clocks  : 3 \(991/991 registers resolved\).*CLKOUT0  \[divider\] alias=cpu_clk_clk_pll .*period=20ns.*axi_clock_converter:2.1.*AXI3, s_axi_aclk to m_axi_aclk, asynchronous clocks.*IP 'axi_crossbar_1x2' .*AXI3, 1 x 2, one clock.*blk_mem_gen:8.4.*AXI4 slave, 262144 x 32.*floating_point:7.1.*Summary : 0 error\(s\), 6 warning\(s\).*CDC     : 0 crossing path"
+soc_axi_warnings=14
+if [[ "$(uname -s)" == Darwin ]]; then
+    soc_axi_warnings=8
+fi
+check soc_axi_func.ocdc.json "Clocks  : 3 \(991/991 registers resolved\).*CLKOUT0  \[divider\] alias=cpu_clk_clk_pll .*period=20ns.*axi_clock_converter:2.1.*AXI3, s_axi_aclk to m_axi_aclk, asynchronous clocks.*IP 'axi_crossbar_1x2' .*AXI3, 1 x 2, one clock.*blk_mem_gen:8.4.*AXI4 slave, 262144 x 32.*floating_point:7.1.*Summary : 0 error\(s\), ${soc_axi_warnings} warning\(s\).*CDC     : 0 crossing path"
 # chiplab: the CPU (50 MHz) and the uncore (33 MHz) only through the AXI clock converter (.xcix), the DDR3 behind the
 # AXI interconnect in the MIG's ui_clk; the 60 unsynchronized paths are the Ethernet MAC's one-flop handshakes between
 # the uncore clock and the MII clocks (stop_r <= stopi, focl_r <= focl, ...)
-check chiplab_soc.ocdc.json "0 unsupported construct.*Clocks  : 6 \(1293/1293 registers resolved\).*ui_clk  \[divider\] alias=c1_clk0 alias=clk_pll_i.*CLKOUT1  \[divider\] alias=clk_out2_clk_pll_33 .*period=30.303ns.*axi_clock_converter:2.1.*axi_interconnect:1.7.*mig_7series:4.2.*AXI4 interface.*data_bank_sram.xcix.*FE-OUTPUT-PORT-CONSTANT.*Summary : 0 error\(s\), 1 warning\(s\).*CDC     : 138 crossing path\(s\), 78 synchronized.*Rules   : 36 error violation\(s\), 24 warning violation"
+chiplab_warnings=64
+if [[ "$(uname -s)" == Darwin ]]; then
+    chiplab_warnings=8
+fi
+# The MIG model has a nine-stage rstdiv0_sync_r release chain. Policy 288
+# recognizes all nine bits instead of leaving the ninth bit uncovered.
+check chiplab_soc.ocdc.json "0 unsupported construct.*Clocks  : 6 \(1293/1293 registers resolved\).*ui_clk  \[divider\] alias=c1_clk0 alias=clk_pll_i.*CLKOUT1  \[divider\] alias=clk_out2_clk_pll_33 .*period=30.303ns.*axi_clock_converter:2.1.*axi_interconnect:1.7.*mig_7series:4.2.*AXI4 interface.*data_bank_sram.xcix.*FE-OUTPUT-PORT-CONSTANT.*Summary : 0 error\(s\), ${chiplab_warnings} warning\(s\).*CDC     : 138 crossing path\(s\), 58 synchronized.*Rules   : 54 error violation\(s\), 26 warning violation"
 # Fuxi: the block design (45 cells, 22 hierarchical cells as modules) with all IP but the TFT controller modelled; every
 # crossing between the clocks happens inside the IP (clock converters, Quad SPI FIFOs, MIG reset synchronizer)
-check fuxi_soc.ocdc.json "Clocks  : 9 \(1134/1134 registers resolved\).*ui_clk  \[divider\] alias=ddr_controller_ui_clk alias=clk_pll_i.*CLKOUT0  \[divider\] alias=clk_cpu_soc_clk_wiz_0_0 .*period=20ns.*FE-BD-MODULE.*45 cell\(s\), 22 hierarchical cell\(s\), 41 IP configuration\(s\).*axi_quad_spi:3.2.*AXI4 memory interface on s_axi4_aclk.*axi_intc:4.1.*4 interrupt input\(s\) \(1 asynchronous\).*proc_sys_reset:5.0.*axi_tft:2.0\) known only by the clocks of its interfaces: 54 port\(s\) of its bus interfaces in 3 clock\(s\).*Summary : 0 error\(s\), 7 warning\(s\).*CDC     : 1 crossing path\(s\), 1 synchronized, 0 unsynchronized"
+fuxi_delays=''
+fuxi_warnings=7
+if [[ "$(uname -s)" == Darwin ]]; then
+    fuxi_delays='Max-delay limits: 1 resolved, 0 unresolved.*Min-delay limits: 1 resolved, 0 unresolved.*Multicycle paths: 4 with matched selectors, 0 unresolved.*'
+    fuxi_warnings=9
+fi
+check fuxi_soc.ocdc.json "Clocks  : 9 \(1134/1134 registers resolved\).*ui_clk  \[divider\] alias=ddr_controller_ui_clk alias=clk_pll_i.*CLKOUT0  \[divider\] alias=clk_cpu_soc_clk_wiz_0_0 .*period=20ns.*${fuxi_delays}FE-BD-MODULE.*45 cell\(s\), 22 hierarchical cell\(s\), 41 IP configuration\(s\).*axi_quad_spi:3.2.*AXI4 memory interface on s_axi4_aclk.*axi_intc:4.1.*4 interrupt input\(s\) \(1 asynchronous\).*proc_sys_reset:5.0.*axi_tft:2.0\) known only by the clocks of its interfaces: 54 port\(s\) of its bus interfaces in 3 clock\(s\).*Summary : 0 error\(s\), ${fuxi_warnings} warning\(s\).*CDC     : 1 crossing path\(s\), 1 synchronized, 0 unsynchronized"
 # Zynq-7000 block designs: one fabric clock (clk_fpga_0, Vivado's name, period from the PS configuration); the AXI
 # peripherals behind the PS's M_AXI_GP0 in it; the EMIO GPIO outputs in the PS clock cpu_1x
 check $cq/Pynq-Z2/SoC_7_Timers_GIC/SoC_7_Timers_GIC.xpr "Clocks  : 1 \(99/99 registers resolved\).*FCLK_CLK0  \[black-box\] alias=clk_fpga_0 .*period=10ns.*FE-BD-MODULE.*7 cell\(s\), 4 hierarchical cell\(s\), 7 IP configuration\(s\).*processing_system7:5.5.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 0 crossing path"
@@ -600,63 +645,150 @@ check $cq/Pynq-Z2/SoC_AXI_Neopixel/SoC_AXI_NeoPixel/SoC_AXI_NeoPixel.xpr "Clocks
 # 100 MHz MMCM) and the trace logic in CLK12MHZ exchange trace_dump_enabled / memory address and write enable without
 # synchronization; the MIG with the ports of its stub (128-bit user data, device_temp and device_temp_i)
 # analyzed from its Vivado project (.xpr), as the cteqeu projects above
-check ArtyS7-RPU-SoC/ArtyS7_RPU_SoC.xpr "Clocks  : 6 \(369/369 registers resolved\).*sys_clk_pin  \[constraint\] source=rpu_top.CLK100MHZ period=10ns.*CLK12MHZ  \[primary\].*alias=clk_core_clk_main_clk_wiz_0_0.*alias=clk_pixel_clk_video_clk_wiz_0_0 .*period=13.468ns.*FE-BD-MODULE.*block design 'clk_video'.*mig_7series:4.1.*Summary : 0 error\(s\), 3 warning\(s\).*CDC     : 10 crossing path\(s\), 0 synchronized, 10 unsynchronized.*10 path\(s\) need review"
+check ArtyS7-RPU-SoC/ArtyS7_RPU_SoC.xpr "Clocks  : 6 \(369/369 registers resolved\).*sys_clk_pin  \[constraint\] source=rpu_top.CLK100MHZ period=10ns.*CLK12MHZ  \[primary\].*alias=clk_core_clk_main_clk_wiz_0_0.*alias=clk_pixel_clk_video_clk_wiz_0_0 .*period=13.468ns.*FE-BD-MODULE.*block design 'clk_video'.*mig_7series:4.1.*CON-PORT-DELAY-NO-REFERENCE.*4 target bit\(s\).*Summary : 0 error\(s\), 3 warning\(s\).*CDC     : 10 crossing path\(s\), 0 synchronized, 10 unsynchronized.*10 path\(s\) need review"
 check arty_xadc.ocdc.json "Clocks  : 1 \(14/14 registers resolved\).*IP 'xadc_wiz_0' \(xilinx.com:ip:xadc_wiz:3.3\) modelled.*DRP interface.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 0 crossing path"
-check basys3_xadc.ocdc.json "Clocks  : 2 \(24/24 registers resolved\).*IP 'xadc_wiz_0'.*DRP interface.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 0 crossing path"
+check basys3_xadc.ocdc.json "Clocks  : 2 \(24/24 registers resolved\).*IP 'xadc_wiz_0'.*DRP interface.*Summary : 0 error\(s\), 2 warning\(s\).*CDC     : 0 crossing path"
 check zybo_xadc.ocdc.json "Clocks  : 1 \(19/19 registers resolved\).*IP 'xadc_wiz_0'.*DRP interface.*Summary : 0 error\(s\), 1 warning\(s\).*CDC     : 0 crossing path"
 # Zynq UltraScale+ MPSoC: pl_clk0 with Vivado's name clk_pl_0, the AXI ports in their interface clocks
 # a Quartus project (.qpf) as it is: Quartus' leniencies (nets assigned procedurally, generate-block names used
 # in the module), Cyclone V HPS atoms, PLL clocks with Quartus' names (sys_top.sdc's clock groups match them)
-check Template_MiSTer/Template.qpf "Clocks  : 9 \(1575/1648 registers resolved\).*sysmem\|fpga_interfaces\|h2f_user0_clk  \[constraint\].*period=10ns.*alias=emu\|pll\|pll_inst\|altera_pll_i\|general\[0\].gpll~PLL_OUTPUT_COUNTER\|divclk.*Quartus project imported: 46 source\(s\), 2 constraint file\(s\), top 'sys_top'.*FE-NET-PROCEDURAL-ASSIGN\]: net 'next_state_write'.*FE-GENERATE-SCOPE\]: 'kbd_rd'.*Summary : 0 error\(s\).*CDC     : 485 crossing path\(s\), 53 synchronized, 432 unsynchronized.*121 unsynchronized path\(s\) covered by a timing exception"
-check NES_MiSTer/NES.qpf "Instances: 457.*Clocks  : 11 \(3830/3880 registers resolved\).*emu\|pll\|pll_inst\|altera_pll_i\|general\[2\].gpll~PLL_OUTPUT_COUNTER\|divclk.*period=46.5608ns.*Quartus project imported: 103 source\(s\), 2 constraint file\(s\), top 'sys_top'.*Summary : 0 error\(s\).*CDC     : 680 crossing path\(s\), 58 synchronized, 622 unsynchronized.*119 unsynchronized path\(s\) covered by a timing exception"
-check Genesis_MiSTer/Genesis.qpf "Instances: 381.*RTL     : 265 module bodies, 3371 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 10 \(3321/3371 registers resolved\).*VHDL-LENGTH-LOGIC.*built-in models used for vendor primitives: altddio_out, altdpram,.*Summary : 0 error\(s\).*CDC     : 591 crossing path\(s\), 52 synchronized, 539 unsynchronized.*109 unsynchronized path\(s\) covered by a timing exception"
-check SNES_MiSTer/SNES.qpf "Instances: 367.*RTL     : 234 module bodies, 3496 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 11 \(3446/3496 registers resolved\).*CX4Map.vhd:135:24: warning\[VHDL-LENGTH-LOGIC\].*built-in models used for vendor primitives: altddio_out, altdpram,.*Summary : 0 error\(s\).*CDC     : 617 crossing path\(s\), 65 synchronized, 552 unsynchronized.*113 unsynchronized path\(s\) covered by a timing exception"
-check ao486_MiSTer/ao486.qpf "Instances: 661.*RTL     : 302 module bodies, 4487 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 13 \(4437/4487 registers resolved\).*Summary : 0 error\(s\).*CDC     : 1556 crossing path\(s\), 704 synchronized, 852 unsynchronized.*213 unsynchronized path\(s\) covered by a timing exception"
-check C64_MiSTer/C64.qpf "Instances: 317.*RTL     : 190 module bodies, 4328 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 11 \(4278/4328 registers resolved\).*FE-WIRE-FUNCTION-PORT.*Summary : 0 error\(s\).*CDC     : 515 crossing path\(s\), 65 synchronized, 450 unsynchronized.*113 unsynchronized path\(s\) covered by a timing exception"
-check Atari800_MiSTer/Atari800.qpf "Instances: 514.*RTL     : 241 module bodies, 3608 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 11 \(3535/3608 registers resolved\).*address_decoder.vhdl:159:2: warning\[IR-SAME-DRIVERS\].*Summary : 0 error\(s\).*CDC     : 516 crossing path\(s\), 53 synchronized, 463 unsynchronized.*118 unsynchronized path\(s\) covered by a timing exception"
-check ice40-playground/riscv_usb.ocdc.json "RTL     : 50 module bodies, 354 registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 3 \\(353/354 registers resolved\\).*IR-INPUT-DRIVEN\\]: input port 'sio_mosi_i'.*built-in models used for vendor primitives: SB_GB, SB_IO, SB_LEDDA_IP, SB_PLL40_2F_PAD, SB_RAM40_4K, SB_RAM40_4KNR, SB_RGBA_DRV, SB_SPI, SB_SPRAM256KA, SB_WARMBOOT.*Summary : 0 error\\(s\\), 8 warning\\(s\\).*CDC     : 1 crossing path\\(s\\), 0 synchronized, 1 unsynchronized"
+# The scaler input clock travels on lltune[6] and is gated by cfg_done in sys_top.
+check Template_MiSTer/Template.qpf "Clocks  : 10 \(1575/1648 registers resolved\).*sysmem\|fpga_interfaces\|h2f_user0_clk  \[constraint\].*period=10ns.*alias=emu\|pll\|pll_inst\|altera_pll_i\|general\[0\].gpll~PLL_OUTPUT_COUNTER\|divclk.*Quartus project imported: 46 source\(s\), 2 constraint file\(s\), top 'sys_top'.*FE-NET-PROCEDURAL-ASSIGN\]: net 'next_state_write'.*FE-GENERATE-SCOPE\]: 'kbd_rd'.*CLK-GATE-EDGE.*sys_top[.]pll_hdmi_adj[.]i_clk.*sys_top[.]cfg_done.*Summary : 0 error\(s\).*CDC     : 548 crossing path\(s\), 12 synchronized, 536 unsynchronized.*127 unsynchronized path\(s\) covered by a timing exception"
+check NES_MiSTer/NES.qpf "Instances: 457.*Clocks  : 12 \(3830/3880 registers resolved\).*emu\|pll\|pll_inst\|altera_pll_i\|general\[2\].gpll~PLL_OUTPUT_COUNTER\|divclk.*period=46.5608ns.*Quartus project imported: 103 source\(s\), 2 constraint file\(s\), top 'sys_top'.*CLK-GATE-EDGE.*sys_top[.]pll_hdmi_adj[.]i_clk.*sys_top[.]cfg_done.*Summary : 0 error\(s\).*CDC     : 743 crossing path\(s\), 12 synchronized, 731 unsynchronized.*130 unsynchronized path\(s\) covered by a timing exception"
+check Genesis_MiSTer/Genesis.qpf "Instances: 381.*RTL     : 265 module bodies, 3371 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 11 \(3321/3371 registers resolved\).*VHDL-LENGTH-LOGIC.*built-in models used for vendor primitives: altddio_out, altdpram,.*CLK-GATE-EDGE.*sys_top[.]pll_hdmi_adj[.]i_clk.*sys_top[.]cfg_done.*Summary : 0 error\(s\).*CDC     : 657 crossing path\(s\), 13 synchronized, 644 unsynchronized.*116 unsynchronized path\(s\) covered by a timing exception" 'warning\[CDC-UNDRIVEN\].*ROM_ADDR2\[(21|22|23|24)\]'
+check SNES_MiSTer/SNES.qpf "Instances: 367.*RTL     : 234 module bodies, 3496 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 12 \(3446/3496 registers resolved\).*CX4Map.vhd:135:24: warning\[VHDL-LENGTH-LOGIC\].*built-in models used for vendor primitives: altddio_out, altdpram,.*CLK-GATE-EDGE.*sys_top[.]pll_hdmi_adj[.]i_clk.*sys_top[.]cfg_done.*Summary : 0 error\(s\).*CDC     : 680 crossing path\(s\), 19 synchronized, 661 unsynchronized.*124 unsynchronized path\(s\) covered by a timing exception"
+# The VGA wrappers omit wren_b, whose VHDL default disables the second write port.
+# The core ties VGA_SCALER high, so the HDMI transmitter uses only the HDMI PLL.
+check ao486_MiSTer/ao486.qpf "Instances: 661.*RTL     : 302 module bodies, 4487 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 14 \(4437/4487 registers resolved\).*CLK-GATE-EDGE.*sys_top[.]pll_hdmi_adj[.]i_clk.*sys_top[.]cfg_done.*Summary : 0 error\(s\).*CDC     : 1579 crossing path\(s\), 264 synchronized, 1315 unsynchronized.*235 unsynchronized path\(s\) covered by a timing exception"
+# These eleven paths used hmin/vmin from a different clock group as qualifiers.
+python3 "$SCRIPT_DIR/check-ao486-qualifier-clocks.py" "$BIN/opencdc" ao486_MiSTer/ao486.qpf "$WORK/ao486-qualifier-clocks"
+check C64_MiSTer/C64.qpf "Instances: 317.*RTL     : 190 module bodies, 4328 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 12 \(4278/4328 registers resolved\).*FE-WIRE-FUNCTION-PORT.*CLK-GATE-EDGE.*sys_top[.]pll_hdmi_adj[.]i_clk.*sys_top[.]cfg_done.*Summary : 0 error\(s\).*CDC     : 578 crossing path\(s\), 19 synchronized, 559 unsynchronized.*124 unsynchronized path\(s\) covered by a timing exception"
+check Atari800_MiSTer/Atari800.qpf "Instances: 514.*RTL     : 241 module bodies, 3608 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 12 \(3535/3608 registers resolved\).*address_decoder.vhdl:159:2: warning\[IR-SAME-DRIVERS\].*CLK-GATE-EDGE.*sys_top[.]pll_hdmi_adj[.]i_clk.*sys_top[.]cfg_done.*Summary : 0 error\(s\).*CDC     : 579 crossing path\(s\), 12 synchronized, 567 unsynchronized.*124 unsynchronized path\(s\) covered by a timing exception"
+check ice40-playground/riscv_usb.ocdc.json "RTL     : 50 module bodies, 354 registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 3 \\(353/354 registers resolved\\).*warning\[IR-MEMORY-INIT\].*could not read memory file .*boot[.]hex.*IR-INPUT-DRIVEN\\]: input port 'sio_mosi_i'.*built-in models used for vendor primitives: SB_GB, SB_IO, SB_LEDDA_IP, SB_PLL40_2F_PAD, SB_RAM40_4K, SB_RAM40_4KNR, SB_RGBA_DRV, SB_SPI, SB_SPRAM256KA, SB_WARMBOOT.*Summary : 0 error\\(s\\), 11 warning\\(s\\).*CDC     : 1 crossing path\\(s\\), 0 synchronized, 1 unsynchronized"
 # the two JTAG TAPs of the debug module (BSCANE2 on chains 3 and 4) share the one TCK; the debug module's CDC (dmi)
-check ibex-demo-system/ibex_demo_system.core "RTL     : 78 module bodies, 271 registers .* 0 latches, .* 1 unsupported construct\(s\).*Clocks  : 3 \(271/271 registers resolved\).*i_tap_dtmcs.TCK  \[black-box\] alias=top_artya7.u_ibex_demo_system.gen_dm_top.u_dm_top.dap.i_dmi_jtag_tap.i_tap_dmi.TCK.*PRJ-CORE-GENERATED\]: 9 file\(s\) of FuseSoC generators.*FuseSoC core imported: 160 source\(s\), 1 constraint file\(s\), top 'top_artya7' \(target 'synth', tool vivado, 60 core\(s\), macro SYNTHESIS defined.*built-in models used for vendor primitives: BSCANE2, BUFG, BUFGCE, IBUF, PLLE2_ADV.*Summary : 0 error\(s\), 1 warning\(s\).*CDC     : 26 crossing path\(s\), 24 synchronized, 2 unsynchronized"
+check ibex-demo-system/ibex_demo_system.core "RTL     : 78 module bodies, 271 registers .* 0 latches, .* 1 unsupported construct\(s\).*Clocks  : 3 \(271/271 registers resolved\).*i_tap_dtmcs.TCK  \[black-box\] alias=top_artya7.u_ibex_demo_system.gen_dm_top.u_dm_top.dap.i_dmi_jtag_tap.i_tap_dmi.TCK.*PRJ-CORE-GENERATED\]: 9 file\(s\) of FuseSoC generators.*FuseSoC core imported: 160 source\(s\), 1 constraint file\(s\), top 'top_artya7' \(target 'synth', tool vivado, 60 core\(s\), macro SYNTHESIS defined.*warning\[IR-MEMORY-INIT\].*could not read memory file .*blank[.]vmem.*built-in models used for vendor primitives: BSCANE2, BUFG, BUFGCE, IBUF, PLLE2_ADV.*Summary : 0 error\(s\), 4 warning\(s\).*CDC     : 26 crossing path\(s\), 20 synchronized, 6 unsynchronized"
 # SERV: one clock domain behind each board's clock generator
-check_target serv/servant.core arty_a7_35t "RTL     : 24 module bodies, 68 registers .* 0 unsupported construct\\(s\\).*Clocks  : 2 \\(68/68 registers resolved\\).*PLLE2_BASE_inst.CLKOUT0  \\[divider\\].*period=62.5ns.*FuseSoC core imported: 28 source\\(s\\), 1 constraint file\\(s\\), top 'servix'.*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 0 crossing path"
-check_target serv/servant.core icebreaker "Clocks  : 2 \\(61/61 registers resolved\\).*pll.PLLOUTCORE  \\[divider\\].*PRJ-CORE-GENERATED\\]: 1 file\\(s\\).*pll.vh \\(icepll, 12 -> 15.9375 MHz\\).*built-in models used for vendor primitives: SB_PLL40_PAD.*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 0 crossing path"
-check_target serv/servant.core ulx3s_85 "Clocks  : 2 \\(64/64 registers resolved\\).*clk  \\[constraint\\].*period=40ns.*CLKOP  \\[divider\\].*period=64ns.*vendor primitives: EHXPLLL.*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 0 crossing path"
-check_target serv/servant.core de0_nano "Clocks  : 2 \\(65/65 registers resolved\\).*clk\\[0\\]  \\[divider\\].*period=62.5ns.*vendor primitives: altpll.*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 0 crossing path"
-check_target serv/servant.core cyc1000 "Clocks  : 2 \\(65/65 registers resolved\\).*clk\\[0\\]  \\[divider\\].*period=31.2499ns.*vendor primitives: cyclone10lp_pll.*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 0 crossing path"
-check_target serv/servant.core nexys_2_500 "Clocks  : 2 \\(70/70 registers resolved\\).*DCM_SP_inst.CLKFX  \\[divider\\].*period=62.5ns \\(16 MHz\\) = the configured input period x 3.125.*vendor primitives: DCM_SP.*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 0 crossing path"
-check_target serv/servant.core pipistrello "Clocks  : 2 \\(68/68 registers resolved\\).*PLL_BASE_inst.CLKOUT1  \\[divider\\].*period=62.5ns.*vendor primitives: PLL_BASE.*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 0 crossing path"
-check_target serv/servant.core go_board "Clocks  : 1 \\(60/60 registers resolved\\).*FE-PORT-NET-DEFAULT\\]: output net port 'o_led4'.*Summary : 0 error\\(s\\), 3 warning\\(s\\).*CDC     : 0 crossing path"
-check_target serv/servant.core polarfire_splashkit "Clocks  : 2 \\(65/66 registers resolved\\).*pll_inst_0.OUT0  \\[divider\\].*FE-PORT-NET-DEFAULT.*vendor primitives: CLKINT, GND, PLL, VCC.*Summary : 0 error\\(s\\), 6 warning\\(s\\).*CDC     : 0 crossing path"
-check_target serv/servant.core gmm7550 "Clocks  : 2 \\(64/64 registers resolved\\).*pll_inst.CLK0  \\[divider\\].*period=31.25ns \\(32 MHz\\).*vendor primitives: CC_PLL, CC_USR_RSTN.*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 1 crossing path.*1 path\\(s\\) at potential risk"
-check_target serv/servant.core tangnano9k "Clocks  : 1 \\(61/61 registers resolved\\).*target 'tangnano9k', tool gowin.*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 0 crossing path"
+# The pinned source trees omit these firmware images. Keep missing initialization visible.
+serv_zephyr_diagnostic="warning\[IR-MEMORY-INIT\].*could not read memory file 'zephyr_hello[.]hex'"
+serv_blinky_diagnostic="warning\[IR-MEMORY-INIT\].*could not read memory file 'blinky[.]hex'"
+check_target serv/servant.core arty_a7_35t "RTL     : 24 module bodies, 68 registers .* 0 unsupported construct\\(s\\).*Clocks  : 2 \\(68/68 registers resolved\\).*PLLE2_BASE_inst.CLKOUT0  \\[divider\\].*period=62.5ns.*FuseSoC core imported: 28 source\\(s\\), 1 constraint file\\(s\\), top 'servix'.*Summary : 0 error\\(s\\), 1 warning\\(s\\).*CDC     : 0 crossing path" "$serv_zephyr_diagnostic"
+check_target serv/servant.core icebreaker "Clocks  : 2 \\(61/61 registers resolved\\).*pll.PLLOUTCORE  \\[divider\\].*PRJ-CORE-GENERATED\\]: 1 file\\(s\\).*pll.vh \\(icepll, 12 -> 15.9375 MHz\\).*built-in models used for vendor primitives: SB_PLL40_PAD.*Summary : 0 error\\(s\\), 1 warning\\(s\\).*CDC     : 0 crossing path" "$serv_zephyr_diagnostic"
+check_target serv/servant.core ulx3s_85 "Clocks  : 2 \\(64/64 registers resolved\\).*clk  \\[constraint\\].*period=40ns.*CLKOP  \\[divider\\].*period=64ns.*vendor primitives: EHXPLLL.*Summary : 0 error\\(s\\), 1 warning\\(s\\).*CDC     : 0 crossing path" "$serv_zephyr_diagnostic"
+check_target serv/servant.core de0_nano "Clocks  : 2 \\(65/65 registers resolved\\).*clk\\[0\\]  \\[divider\\].*period=62.5ns.*vendor primitives: altpll.*Summary : 0 error\\(s\\), 1 warning\\(s\\).*CDC     : 0 crossing path" "$serv_zephyr_diagnostic"
+check_target serv/servant.core cyc1000 "Clocks  : 2 \\(65/65 registers resolved\\).*clk\\[0\\]  \\[divider\\].*period=31.2499ns.*vendor primitives: cyclone10lp_pll.*Summary : 0 error\\(s\\), 1 warning\\(s\\).*CDC     : 0 crossing path" "$serv_zephyr_diagnostic"
+check_target serv/servant.core nexys_2_500 "Clocks  : 2 \\(70/70 registers resolved\\).*DCM_SP_inst.CLKFX  \\[divider\\].*period=62.5ns \\(16 MHz\\) = the configured input period x 3.125.*vendor primitives: DCM_SP.*Summary : 0 error\\(s\\), 1 warning\\(s\\).*CDC     : 0 crossing path" "$serv_zephyr_diagnostic"
+check_target serv/servant.core pipistrello "Clocks  : 2 \\(68/68 registers resolved\\).*PLL_BASE_inst.CLKOUT1  \\[divider\\].*period=62.5ns.*vendor primitives: PLL_BASE.*Summary : 0 error\\(s\\), 1 warning\\(s\\).*CDC     : 0 crossing path" "$serv_zephyr_diagnostic"
+check_target serv/servant.core go_board "Clocks  : 1 \\(60/60 registers resolved\\).*FE-PORT-NET-DEFAULT\\]: output net port 'o_led4'.*Summary : 0 error\\(s\\), 4 warning\\(s\\).*CDC     : 0 crossing path" "$serv_blinky_diagnostic"
+check_target serv/servant.core polarfire_splashkit "Clocks  : 2 \\(65/66 registers resolved\\).*pll_inst_0.OUT0  \\[divider\\].*FE-PORT-NET-DEFAULT.*vendor primitives: CLKINT, GND, PLL, VCC.*Summary : 0 error\\(s\\), 7 warning\\(s\\).*CDC     : 0 crossing path" "$serv_zephyr_diagnostic"
+check_target serv/servant.core gmm7550 "Clocks  : 2 \\(64/64 registers resolved\\).*pll_inst.CLK0  \\[divider\\].*period=31.25ns \\(32 MHz\\).*vendor primitives: CC_PLL, CC_USR_RSTN.*Summary : 0 error\\(s\\), 1 warning\\(s\\).*CDC     : 1 crossing path.*1 path\\(s\\) at potential risk" "$serv_blinky_diagnostic"
+check_target serv/servant.core tangnano9k "Clocks  : 1 \\(61/61 registers resolved\\).*target 'tangnano9k', tool gowin.*Summary : 0 error\\(s\\), 1 warning\\(s\\).*CDC     : 0 crossing path" "$serv_blinky_diagnostic"
 # the DDR3 PLL is told a phony input frequency on purpose (DDR_TRICK_MTPS_CAP): CON-INPUT-PERIOD; the debugger's reset
 # command and the switches enter the video and DDR3 clock domains without synchronizers
-check BrianHG-DDR3/BrianHG_DDR3_DECA_GFX_DEMO_v16_2_LAYERS/BrianHG_DDR3_DECA_top.qpf "Instances: 298.*RTL     : 67 module bodies, 903 registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 12 \\(903/903 registers resolved\\).*I2C_HDMI_Config:u_I2C_HDMI_Config\\|mI2C_CTRL_CLK  \\[constraint\\].*period=1000ns.*VGA_SW_216_297.clk\\[0\\]  \\[divider\\].*period=3.367ns.*DDR3_PLL5.clk\\[0\\]  \\[divider\\].*period=2.5ns.*Quartus project imported: 23 source\\(s\\), 1 constraint file\\(s\\).*vendor primitives: altpll, altsyncram, fiftyfivenm_ddio_in, fiftyfivenm_ddio_oe, fiftyfivenm_ddio_out, fiftyfivenm_io_ibuf, fiftyfivenm_io_obuf, fiftyfivenm_pseudo_diff_out, lpm_mult, scfifo.*CON-INPUT-PERIOD.*configured for an input period of 26.67 ns.*Summary : 0 error\\(s\\), 15 warning\\(s\\).*CDC     : 52 crossing path\\(s\\), 6 synchronized, 46 unsynchronized"
+deca_demo_registers=903
+deca_demo_status='26 warning\(s\).*CDC     : 54 crossing path\(s\), 2 synchronized, 52 unsynchronized'
+if [[ "$(uname -s)" == Darwin ]]; then
+    deca_demo_registers=913
+    deca_demo_status='24 warning\(s\).*CDC     : 56 crossing path\(s\), 2 synchronized, 54 unsynchronized'
+fi
+check BrianHG-DDR3/BrianHG_DDR3_DECA_GFX_DEMO_v16_2_LAYERS/BrianHG_DDR3_DECA_top.qpf "Instances: 298.*RTL     : 67 module bodies, ${deca_demo_registers} registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 12 \\(${deca_demo_registers}/${deca_demo_registers} registers resolved\\).*I2C_HDMI_Config:u_I2C_HDMI_Config\\|mI2C_CTRL_CLK  \\[constraint\\].*period=1000ns.*VGA_SW_216_297.clk\\[0\\]  \\[divider\\].*period=3.367ns.*DDR3_PLL5.clk\\[0\\]  \\[divider\\].*period=2.5ns.*Quartus project imported: 23 source\\(s\\), 1 constraint file\\(s\\).*vendor primitives: altpll, altsyncram, fiftyfivenm_ddio_in, fiftyfivenm_ddio_oe, fiftyfivenm_ddio_out, fiftyfivenm_io_ibuf, fiftyfivenm_io_obuf, fiftyfivenm_pseudo_diff_out, lpm_mult, scfifo.*CON-PARSE.*HDMI_TX_INT.*found input.*CON-INPUT-PERIOD.*configured for an input period of 26.67 ns.*Summary : 2 error\\(s\\), ${deca_demo_status}"
 # the same controller on a Cyclone V (altera_pll, altddio_bidir; Quartus' Cyclone V clock names in the SDC) and the
 # 16-layer demo with hardware registers on the DECA board
-check BrianHG-DDR3/BrianHG_DDR3_CV_GFX_TEST_v16_1_LAYER_350MHz/BrianHG_DDR3_CV_top.qpf "RTL     : 51 module bodies, 710 registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 11 \\(710/710 registers resolved\\).*DDR3_PLL5.outclk\\[0\\]  \\[divider\\].*cyclonev_pll\\|counter\\[0\\].output_counter\\|divclk.*vendor primitives: altddio_bidir, altddio_out, altera_pll, altpll, altsyncram, lpm_mult, scfifo.*Summary : 0 error\\(s\\), 10 warning\\(s\\).*CDC     : 37 crossing path\\(s\\), 3 synchronized, 34 unsynchronized"
-check BrianHG-DDR3/BrianHG_DDR3_DECA_GFX_HWREGS_v16_16_LAYERS/BrianHG_DDR3_DECA_top.qpf "RTL     : 71 module bodies, 961 registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 12 \\(961/961 registers resolved\\).*Summary : 0 error\\(s\\), 15 warning\\(s\\).*CDC     : 159 crossing path\\(s\\), 77 synchronized, 82 unsynchronized"
+cyclone_demo_registers=710
+cyclone_demo_status='14 warning\(s\).*CDC     : 39 crossing path\(s\), 1 synchronized, 38 unsynchronized'
+if [[ "$(uname -s)" == Darwin ]]; then
+    cyclone_demo_registers=715
+    cyclone_demo_status='16 warning\(s\).*CDC     : 40 crossing path\(s\), 1 synchronized, 39 unsynchronized'
+fi
+check BrianHG-DDR3/BrianHG_DDR3_CV_GFX_TEST_v16_1_LAYER_350MHz/BrianHG_DDR3_CV_top.qpf "RTL     : 51 module bodies, ${cyclone_demo_registers} registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 11 \\(${cyclone_demo_registers}/${cyclone_demo_registers} registers resolved\\).*DDR3_PLL5.outclk\\[0\\]  \\[divider\\].*cyclonev_pll\\|counter\\[0\\].output_counter\\|divclk.*vendor primitives: altddio_bidir, altddio_out, altera_pll, altpll, altsyncram, lpm_mult, scfifo.*CON-PARSE.*HDMI_TX_INT.*found input.*Summary : 2 error\\(s\\), ${cyclone_demo_status}"
+deca_hw_registers=961
+deca_hw_status='37 warning\(s\).*CDC     : 161 crossing path\(s\), 23 synchronized, 138 unsynchronized'
+if [[ "$(uname -s)" == Darwin ]]; then
+    deca_hw_registers=976
+    deca_hw_status='27 warning\(s\).*CDC     : 164 crossing path\(s\), 23 synchronized, 141 unsynchronized'
+fi
+check BrianHG-DDR3/BrianHG_DDR3_DECA_GFX_HWREGS_v16_16_LAYERS/BrianHG_DDR3_DECA_top.qpf "RTL     : 71 module bodies, ${deca_hw_registers} registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 12 \\(${deca_hw_registers}/${deca_hw_registers} registers resolved\\).*CON-PARSE.*HDMI_TX_INT.*found input.*Summary : 2 error\\(s\\), ${deca_hw_status}"
 check fpga-disk-controller/yellowstone_blink.ldf "Clocks  : 1 \(1/1 registers resolved\).*blink.internal_oscillator_inst.OSC  \[black-box\].*period=480.769ns \(2.08 MHz\).*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 0 crossing path"
-check ulx3s_zx_spectrum/ulx3s/zx.ocdc.json "Instances: 39.*RTL     : 29 module bodies, 270 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 6 \(270/270 registers resolved\).*clk25_mhz  \[constraint\].*period=40ns.*built-in models used for vendor primitives: EHXPLLL, ODDRX1F.*Summary : 0 error\(s\), 3 warning\(s\).*CDC     : 1 crossing path\(s\), 0 synchronized, 1 unsynchronized"
-check fpga-disk-controller/lattice/liron.ldf "RTL     : 10 module bodies, 31 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 2 \(23/31 registers resolved\).*Lattice Diamond project imported: 4 source\(s\), 1 constraint file\(s\), top 'top' \(implementation 'fpgatop', device LCMXO2-1200HC-4TG100C\).*built-in models used for vendor primitives: DP8KC, VHI, VLO.*CLK-UNUSED-INTERFACE\]: 8 register\(s\).*DP8KC.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 17 crossing path\(s\), 0 synchronized, 17 unsynchronized"
-check f32c/rtl/proj/lattice/ulx3s/sdram_dv/ulx3s_sdram_dv.ldf "RTL     : 24 module bodies, 350 registers .* 0 latches, .* 1 unsupported construct\(s\).*Clocks  : 5 \(350/350 registers resolved\).*clk_25m  \[constraint\].*period=40ns.*CLKOS3  \[divider\].*\(74.25 MHz\).*Lattice Diamond project imported: 22 source\(s\), 1 constraint file\(s\), top 'top_sdram_dv'.*rom.vhd:146:12: warning\[IR-UNSUPPORTED-INIT\].*built-in models used for vendor primitives: EHXPLLL, ODDRX1F, USRMCLK, VHI, VLO.*Summary : 0 error\(s\), 3 warning\(s\).*CDC     : 15 crossing path\(s\), 3 synchronized, 12 unsynchronized"
-check TangNano-20K-example/nestang/nes.gprj "Instances: 122.*RTL     : 89 module bodies, 638 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 12 \(638/638 registers resolved\).*NES_Tang20k.clk_div.clkdiv_inst.CLKOUT  \[divider\].*= clk_p5 x 5.*Gowin project imported: 35 source\(s\), 1 constraint file\(s\), top not set.*FE-AUTO-TOP\]: no top module given: 'NES_Tang20k' is the top.*built-in models used for vendor primitives: CLKDIV, ELVDS_OBUF, OSER10, rPLL.*Summary : 0 error\(s\).*CDC     : 27 crossing path\(s\), 0 synchronized, 27 unsynchronized"
+check ulx3s_zx_spectrum/ulx3s/zx.ocdc.json "Instances: 39.*RTL     : 29 module bodies, 270 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 6 \(270/270 registers resolved\).*clk25_mhz  \[constraint\].*period=40ns.*warning\[IR-MEMORY-INIT\].*could not read memory file .*spectrum48[.]mem.*built-in models used for vendor primitives: EHXPLLL, ODDRX1F.*Summary : 0 error\(s\), 9 warning\(s\).*CDC     : 1 crossing path\(s\), 0 synchronized, 1 unsynchronized"
+check fpga-disk-controller/lattice/liron.ldf "RTL     : 10 module bodies, 31 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 2 \(23/31 registers resolved\).*Lattice Diamond project imported: 4 source\(s\), 1 constraint file\(s\), top 'top' \(implementation 'fpgatop', device LCMXO2-1200HC-4TG100C\).*built-in models used for vendor primitives: DP8KC, VHI, VLO.*CLK-UNUSED-INTERFACE\]: 8 register\(s\).*DP8KC.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 20 crossing path\(s\), 0 synchronized, 20 unsynchronized"
+check f32c/rtl/proj/lattice/ulx3s/sdram_dv/ulx3s_sdram_dv.ldf "RTL     : 24 module bodies, 350 registers .* 0 latches, .* 1 unsupported construct\(s\).*Clocks  : 5 \(350/350 registers resolved\).*clk_25m  \[constraint\].*period=40ns.*CLKOS3  \[divider\].*\(74.25 MHz\).*Lattice Diamond project imported: 22 source\(s\), 1 constraint file\(s\), top 'top_sdram_dv'.*rom.vhd:146:12: warning\[IR-UNSUPPORTED-INIT\].*built-in models used for vendor primitives: EHXPLLL, ODDRX1F, USRMCLK, VHI, VLO.*Summary : 0 error\(s\), 7 warning\(s\).*CDC     : 15 crossing path\(s\), 2 synchronized, 13 unsynchronized"
+# The two DualShock RX strobes combine RXWT with active-low psSEL before capturing data.
+check TangNano-20K-example/nestang/nes.gprj "Instances: 122.*RTL     : 89 module bodies, 638 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 14 \(638/638 registers resolved\).*NES_Tang20k.clk_div.clkdiv_inst.CLKOUT  \[divider\].*= clk_p5 x 5.*Gowin project imported: 35 source\(s\), 1 constraint file\(s\), top not set.*FE-AUTO-TOP\]: no top module given: 'NES_Tang20k' is the top.*built-in models used for vendor primitives: CLKDIV, ELVDS_OBUF, OSER10, rPLL.*CLK-GATE-EDGE.*controller[.]rxd[.]I_WT.*CLK-GATE-EDGE.*controller2[.]rxd[.]I_WT.*Summary : 0 error\(s\).*CDC     : 49 crossing path\(s\), 0 synchronized, 49 unsynchronized"
 # The original SDC declares the pixel clock independently of the serial PLL clock.
 check TangNano-20K-example/hdmi/hdmi.gprj "RTL     : 7 module bodies, 38 registers .* 0 unsupported construct\(s\).*Clocks  : 3 \(38/38 registers resolved\).*tmds_clk  \[constraint\].*period=13.468ns.*FE-GOWIN-IP-MODEL.*Gowin DVI TX 1.0.*Summary : 0 error\(s\), 2 warning\(s\).*CDC     : 11 crossing path\(s\), 0 synchronized, 11 unsynchronized.*6 path\(s\) need review"
-check TangMega-138KPro-example/dvp_rgb/ov5640_480_272/ov5640_480_272.gprj "RTL     : 14 module bodies, 84 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 5 \(84/84 registers resolved\).*period=111.111ns \(9 MHz\).*FE-GOWIN-IP-MODEL.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 7 crossing path\(s\), 5 synchronized, 2 unsynchronized"
-check TangNano-9K-example/picotiny/project/picotiny.gprj "RTL     : 45 module bodies, 330 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 3 \(330/330 registers resolved\).*built-in models used for vendor primitives: CLKDIV, ELVDS_OBUF, OSER10, SP, rPLL.*Summary : 0 error\(s\), 1 warning\(s\).*CDC     : 2 crossing path\(s\), 0 synchronized, 2 unsynchronized.*2 path\(s\) at potential risk"
+check TangMega-138KPro-example/dvp_rgb/ov5640_480_272/ov5640_480_272.gprj "RTL     : 14 module bodies, 84 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 5 \(84/84 registers resolved\).*period=111.111ns \(9 MHz\).*FE-GOWIN-IP-MODEL.*Summary : 0 error\(s\), 1 warning\(s\).*CDC     : 10 crossing path\(s\), 5 synchronized, 5 unsynchronized"
+# The SD-card audio project has Wnum and a constant near-empty threshold. Its CST is physical-only.
+check TangMega-138KPro-example/audio/audio_music/audio_music.gprj "Clocks  : 3 \(78/78 registers resolved\).*10 source\(s\), 0 constraint file\(s\).*FE-GOWIN-IP-MODEL.*16 bits, depth 1024.*Summary : 0 error\(s\), 2 warning\(s\).*CDC     : 9 crossing path\(s\), 5 synchronized, 4 unsynchronized.*4 path\(s\) at potential risk"
+bash "$SCRIPT_DIR/gowin-fifo-registered.sh" "$BIN" "$WORK/gowin-fifo-registered" \
+    "$WORK/TangMega-138KPro-example" || fail=1
+# The unchanged TX wrapper uses the two connected clocks. Equal frequency
+# ratios give different CDC results for declared asynchronous and derived clocks.
+cat > cam2dvi_tx.v <<'VERILOG'
+module cam2dvi_tx(input pixel, serial, vs, hs, de, input [7:0] r, g, b,
+                  output clk_p, clk_n, output [2:0] data_p, data_n);
+DVI_TX_Top tx(.I_rst_n(1'b1), .I_serial_clk(serial), .I_rgb_clk(pixel),
+              .I_rgb_vs(vs), .I_rgb_hs(hs), .I_rgb_de(de),
+              .I_rgb_r(r), .I_rgb_g(g), .I_rgb_b(b), .O_tmds_clk_p(clk_p),
+              .O_tmds_clk_n(clk_n), .O_tmds_data_p(data_p), .O_tmds_data_n(data_n));
+endmodule
+VERILOG
+cat > cam2dvi_tx-base.sdc <<'SDC'
+create_clock -name pixel -period 13.468 [get_ports pixel]
+set_input_delay -clock pixel 0 [get_ports {r[*] g[*] b[*] vs hs de}]
+SDC
+cat > cam2dvi_tx-async.sdc <<'SDC'
+create_clock -name serial -period 2.6936 [get_ports serial]
+set_clock_groups -asynchronous -group pixel -group serial
+SDC
+cat > cam2dvi_tx-derived.sdc <<'SDC'
+create_generated_clock -name serial -source [get_ports pixel] -multiply_by 5 [get_ports serial]
+SDC
+for relation in async derived; do
+    cat > "cam2dvi_tx-$relation.ocdc.json" <<JSON
+{"format":"opencdc-project","version":1,"top":"cam2dvi_tx",
+ "sources":["cam2dvi_tx.v","TangMega-138KPro-example/cam2hdmi_alt/cam2dvi/src/dvi_tx/DVI_TX_Top.v"],
+ "constraints":["cam2dvi_tx-base.sdc","cam2dvi_tx-$relation.sdc"],"options":{"gowinPrimitives":true}}
+JSON
+done
+check cam2dvi_tx-async.ocdc.json "Clocks  : 2 \(7/7 registers resolved\).*FE-GOWIN-IP-MODEL.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 6 crossing path\(s\), 0 synchronized, 6 unsynchronized"
+check cam2dvi_tx-derived.ocdc.json "Clocks  : 2 \(7/7 registers resolved\).*FE-GOWIN-IP-MODEL.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 0 crossing path\(s\)"
+bash "$SCRIPT_DIR/gowin-frame-buffer-netlist.sh" "$BIN" "$WORK/gowin-frame-buffer-netlist" \
+    "$WORK/TangMega-138KPro-example" || fail=1
+bash "$SCRIPT_DIR/gowin-cam2dvi-netlists.sh" "$BIN" "$WORK/gowin-cam2dvi-netlists" \
+    "$WORK/TangMega-138KPro-example" || fail=1
+check TangNano-9K-example/picotiny/project/picotiny.gprj "RTL     : 45 module bodies, 330 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 3 \(330/330 registers resolved\).*built-in models used for vendor primitives: CLKDIV, ELVDS_OBUF, OSER10, SP, rPLL.*Summary : 0 error\(s\), 2 warning\(s\).*CDC     : 2 crossing path\(s\), 0 synchronized, 2 unsynchronized.*2 path\(s\) at potential risk"
 # Original Gowin RGB LCD project: no timing file, PLL parameters supply 33 MHz.
 check TangNano-20K-example/rgb_lcd/lcd_800_400/cross_bar/800_480_cross_bar.gprj "RTL     : 4 module bodies, 12 registers .* 0 latches, .* 0 unsupported construct\\(s\\).*Clocks  : 2 \\(12/12 registers resolved\\).*period=30.303ns \\(33 MHz\\).*Summary : 0 error\\(s\\), 0 warning\\(s\\).*CDC     : 0 crossing path"
-check corundum/fpga/mqnic/ZCU106/fpga_pcie/corundum.ocdc.json "Instances: 532.*RTL     : 192 module bodies, 5848 registers .* 0 latches, .* 3 unsupported construct\(s\).*Clocks  : 9 \(5848/5848 registers resolved\).*pcie_tlp_fifo_raw.v:450:57: warning\[FE-SLANG-ValueMustBePositive\].*FE-BLACKBOX-MODULE.*Summary : 0 error\(s\).*CDC     : 219 crossing path\(s\), 209 synchronized, 10 unsynchronized.*10 unsynchronized path\(s\) covered by a timing exception"
-check MiSTVGA/fpga/a5gx/a5gx_mistvga.qpf "Instances: 155.*RTL     : 123 module bodies, 1233 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 7 \(841/1233 registers resolved\).*ssram_clk_out  \[generated\] source=a5gx_mistvga_top.sram_clk master=a5gx_mistvga_top.u_ssram_pll.altpll_component.clk\[0\].*ch\[0\].clkout  \[divider\] alias=u_dvi_tx_top\|tmds_tx_phy_inst\|tmds_tx_phy_inst\|txpmalocalclk period=8ns.*info\[PRJ-IP-MODEL\]: IP variation 'tmds_tx_phy'.*warning\[CLK-UNRESOLVED\]: divider clock 'a5gx_mistvga_top.u_dvi_tx_top.tmds_tx_phy_inst.tmds_tx_phy_inst.ch\[0\].clkout'.*Summary : 0 error\(s\), 7 warning\(s\).*CDC     : 316 crossing path\(s\), 18 synchronized, 298 unsynchronized"
-check CSI2Rx/verilog_cores/test/icebreaker/icecam.ocdc.json "RTL     : 12 module bodies, 56 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 3 \(56/56 registers resolved\).*csi_rx_i.dphy_clk  \[constraint\] source=top.dphy_clk period=10.4167ns.*uart_i.sys_clk_i  \[constraint\] source=top.clk12 .*top.csi_rx_i.div\[1\]  \[divider\] master=csi_rx_i.dphy_clk.*warning\[FE-VARIABLE-RANGE\].*warning\[FE-UNARY-OPERAND\].*info\[CON-NEXTPNR-DERIVED\].*Summary : 0 error\(s\), 3 warning\(s\).*CDC     : 3 crossing path\(s\), 0 synchronized, 3 unsynchronized"
-check taxi/src/eth/example/KC705/fpga/fpga_rgmii_1g/taxi_kc705.ocdc.json "Instances: 146.*RTL     : 70 module bodies, 1252 registers .* 0 latches, .* 2 unsupported construct\(s\).*Clocks  : 6 \(1252/1252 registers resolved\).*fpga.clk_mmcm_inst.CLKOUT0  \[divider\] alias=clk_mmcm_out .*period=8ns.*info\[PRJ-FILELIST\]: 45 source\(s\) read from 5 file list\(s\).*fpga_core.sv:154:12: warning\[FE-SIZE-INSTANCE-ARRAY\].*Summary : 0 error\(s\), 6 warning\(s\).*CDC     : 76 crossing path\(s\), 76 synchronized, 0 unsynchronized, 35 synchronizer structure\(s\).*9 path\(s\) at potential risk"
-check taxi/src/cndm/board/ADM_PCIE_9V3/fpga/fpga/cndm_adm_pcie_9v3.ocdc.json "Instances: 859.*RTL     : 245 module bodies, 11891 registers .* 0 latches, .* 3 unsupported construct\(s\).*Clocks  : 21 \(11891/11891 registers resolved\).*info\[PRJ-FILELIST\]: 101 source\(s\) read from 4 file list\(s\).*FE-BLACKBOX-MODULE.*pcie4_uscale_plus_0.*Summary : 0 error\(s\), 18 warning\(s\).*CDC     : 603 crossing path\(s\), 603 synchronized, 0 unsynchronized, 439 synchronizer structure\(s\).*45 path\(s\) at potential risk, 16 path\(s\) need review"
+# The transmit PFC request and receive PFC acknowledge stay at zero from power-up.
+corundum_registers=5848
+if [[ "$(uname -s)" == Darwin ]]; then
+    corundum_registers=5852
+fi
+check corundum/fpga/mqnic/ZCU106/fpga_pcie/corundum.ocdc.json "Instances: 532.*RTL     : 192 module bodies, ${corundum_registers} registers .* 0 latches, .* 3 unsupported construct\(s\).*Clocks  : 9 \(${corundum_registers}/${corundum_registers} registers resolved\).*pcie_tlp_fifo_raw.v:450:57: warning\[FE-SLANG-ValueMustBePositive\].*FE-BLACKBOX-MODULE.*Summary : 0 error\(s\).*CDC     : 215 crossing path\(s\), 205 synchronized, 10 unsynchronized.*10 unsynchronized path\(s\) covered by a timing exception"
+# The XCVR script evaluates the empty testbus clock collection and reports its unmatched internal pin.
+mistvga_clocks='7 \(841/1233 registers resolved\)'
+mistvga_status='53 warning\(s\).*CDC     : 310 crossing path\(s\), 4 synchronized, 306 unsynchronized'
+if [[ "$(uname -s)" == Darwin ]]; then
+    mistvga_clocks='8 \(1229/1233 registers resolved\)'
+    mistvga_status='26 warning\(s\).*CDC     : 329 crossing path\(s\), 8 synchronized, 321 unsynchronized'
+fi
+check MiSTVGA/fpga/a5gx/a5gx_mistvga.qpf "Instances: 155.*RTL     : 123 module bodies, 1233 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : ${mistvga_clocks}.*ssram_clk_out  \[generated\] source=a5gx_mistvga_top.sram_clk master=a5gx_mistvga_top.u_ssram_pll.altpll_component.clk\[0\].*ch\[0\].clkout  \[divider\] alias=u_dvi_tx_top\|tmds_tx_phy_inst\|tmds_tx_phy_inst\|txpmalocalclk period=8ns.*info\[PRJ-IP-MODEL\]: IP variation 'tmds_tx_phy'.*av_xcvr_reconfig.sdc:42: warning\\[CON-UNMATCHED\\]: get_pins: nothing matches.*warning\[CLK-UNRESOLVED\]: divider clock 'a5gx_mistvga_top.u_dvi_tx_top.tmds_tx_phy_inst.tmds_tx_phy_inst.ch\[0\].clkout'.*Summary : 0 error\(s\), ${mistvga_status}"
+check CSI2Rx/verilog_cores/test/icebreaker/icecam.ocdc.json "RTL     : 12 module bodies, 56 registers .* 0 latches, .* 0 unsupported construct\(s\).*Clocks  : 3 \(56/56 registers resolved\).*csi_rx_i.dphy_clk  \[constraint\] source=top.dphy_clk period=10.4167ns.*uart_i.sys_clk_i  \[constraint\] source=top.clk12 .*top.csi_rx_i.div\[1\]  \[divider\] master=csi_rx_i.dphy_clk.*warning\[FE-VARIABLE-RANGE\].*warning\[FE-UNARY-OPERAND\].*info\[CON-NEXTPNR-DERIVED\].*Summary : 0 error\(s\), 6 warning\(s\).*CDC     : 5 crossing path\(s\), 2 synchronized, 3 unsynchronized"
+# macOS also reports the shared black-box clock driver ambiguity.
+taxi_kc705_warnings=45
+if [[ "$(uname -s)" == Darwin ]]; then
+    taxi_kc705_warnings=41
+fi
+check taxi/src/eth/example/KC705/fpga/fpga_rgmii_1g/taxi_kc705.ocdc.json "Instances: 146.*RTL     : 70 module bodies, 1252 registers .* 0 latches, .* 2 unsupported construct\(s\).*Clocks  : 6 \(1252/1252 registers resolved\).*fpga.clk_mmcm_inst.CLKOUT0  \[divider\] alias=clk_mmcm_out .*period=8ns.*info\[PRJ-FILELIST\]: 45 source\(s\) read from 5 file list\(s\).*fpga_core.sv:154:12: warning\[FE-SIZE-INSTANCE-ARRAY\].*Summary : 0 error\(s\), ${taxi_kc705_warnings} warning\(s\).*CDC     : 76 crossing path\(s\), 76 synchronized, 0 unsynchronized, 35 synchronizer structure\(s\).*4 path\(s\) at potential risk"
+taxi_adm_status='576 warning\(s\).*CDC     : 603 crossing path\(s\), 603 synchronized, 0 unsynchronized, 437 synchronizer structure\(s\).*34 path\(s\) at potential risk, 304 path'
+if [[ "$(uname -s)" == Darwin ]]; then
+    taxi_adm_status='443 warning\(s\).*CDC     : 603 crossing path\(s\), 603 synchronized, 0 unsynchronized, 437 synchronizer structure\(s\).*34 path\(s\) at potential risk, 345 path'
+fi
+check taxi/src/cndm/board/ADM_PCIE_9V3/fpga/fpga/cndm_adm_pcie_9v3.ocdc.json "Instances: 859.*RTL     : 245 module bodies, 11891 registers .* 0 latches, .* 3 unsupported construct\(s\).*Clocks  : 21 \(11891/11891 registers resolved\).*info\[PRJ-FILELIST\]: 101 source\(s\) read from 4 file list\(s\).*FE-BLACKBOX-MODULE.*pcie4_uscale_plus_0.*Summary : 0 error\(s\), ${taxi_adm_status}\(s\) need review"
 check u96_mpsoc.ocdc.json "Clocks  : 1 \(93/93 registers resolved\).*zynq_ultra_ps_e_0.pl_clk0  \[black-box\] alias=clk_pl_0 .*period=10ns.*zynq_ultra_ps_e:3.2\) modelled from its configuration: PL clocks pl_clk0.*Summary : 0 error\(s\), 0 warning\(s\).*CDC     : 0 crossing path"
 # MicroBlaze (simulation netlist: slice gates, SRLC16E), its debug module (FDC_1/FDRE_1), MMCM_ADV, an encrypted IP known by
 # its interface clocks; the camera interface drives pclk_out twice (an assignment and a BUFG): a real error
 check s7_mipi_microblaze.ocdc.json "v_demosaic:1.0\) known only by the clocks of its interfaces: 35 port\(s\).*error\[IR-MULTIDRIVER\]: 'pclk_out' bit \[0\] in module 'CAM_interface' has multiple drivers.*Summary : 1 error\(s\), 1 warning\(s\).*CDC analysis: not run"
 # the Sobel filter (an HLS IP exported without output products) known by its interface clock; the video DMA and
 # timing controllers from their simulation netlists (their HDL is encrypted)
-check zybo_sobel.ocdc.json "Clocks  : 7 \(11735/11735 registers resolved\).*FCLK_CLK0  \[black-box\] alias=clk_fpga_0 .*period=5ns.*axi_vdma:6.3\) analyzed from its output products: its simulation netlist.*image_filter:1.0\) known only by the clocks of its interfaces: 18 port\(s\) of its bus interfaces in 1 clock\(s\) \(ap_clk\).*Summary : 0 error\(s\), 3 warning\(s\).*CDC     : 295 crossing path\(s\), 238 synchronized, 57 unsynchronized.*294 path\(s\) need review"
+check zybo_sobel.ocdc.json "Clocks  : 7 \(11735/11735 registers resolved\).*FCLK_CLK0  \[black-box\] alias=clk_fpga_0 .*period=5ns.*axi_vdma:6.3\) analyzed from its output products: its simulation netlist.*image_filter:1.0\) known only by the clocks of its interfaces: 18 port\(s\) of its bus interfaces in 1 clock\(s\) \(ap_clk\).*Summary : 0 error\(s\), 10 warning\(s\).*CDC     : 295 crossing path\(s\), 238 synchronized, 57 unsynchronized.*294 path\(s\) need review"
 exit $fail

@@ -24,9 +24,36 @@ namespace {
 std::tuple<std::uint32_t, std::uint32_t, std::uint32_t> padKey(InstanceId inst, NetId net, std::uint32_t bit) {
     return {static_cast<std::uint32_t>(inst.index()), static_cast<std::uint32_t>(net.index()), bit};
 }
+
+bool hasInputPulldown(const ModuleBody& body, NetId id) {
+    if (!body.vendorModel)
+        return false;
+    const Net& net = body.net(id);
+    return net.dir == PortDir::In && net.width == 1 && net.findAttr("OPENCDC_INPUT_PULLDOWN");
+}
+
+// Brent's cycle detection keeps driver lookup allocation-free, including when a
+// wide bus is followed as a run. The anchor advances at exponentially longer intervals.
+struct AliasWalk {
+    BitRef anchor;
+    std::size_t interval = 1;
+    std::size_t remaining = 1;
+
+    bool repeats(const BitRef& next) {
+        if (next == anchor)
+            return true;
+        if (--remaining == 0) {
+            anchor = next;
+            interval *= 2;
+            remaining = interval;
+        }
+        return false;
+    }
+};
 } // namespace
 
-DesignView::DesignView(const Design& design) : design_(design) {
+DesignView::DesignView(const Design& design, const CancellationToken& cancel) : design_(design) {
+    cancel.checkpoint();
     bodies_.resize(design.bodies.size());
     // inout ports: driven from inside where the body (or a child, through its own
     // inout port) drives the bit, from outside otherwise (resolved below)
@@ -35,11 +62,13 @@ DesignView::DesignView(const Design& design) : design_(design) {
     };
     std::vector<InoutBinding> inoutBindings;
     for (std::size_t b = 0; b < design.bodies.size(); ++b) {
+        cancel.checkpoint();
         const ModuleBody& body = design.bodies[b];
         auto& idx = bodies_[b].drivers;
         idx.resize(body.nets.size());
 
         auto addSig = [&](const SigSpec& s, EntryKind kind, std::uint32_t index, std::uint32_t sub) {
+            cancel.checkpoint();
             std::uint32_t pos = 0;
             for (const auto& c : s.chunks()) {
                 if (!c.isConst())
@@ -68,9 +97,8 @@ DesignView::DesignView(const Design& design) : design_(design) {
                     inoutBindings.push_back({b, c, p});
             }
         }
-        // A Verilog instance of an unknown module (a black box) has ports of unknown
-        // direction: the bits connected to one that nothing else drives are its
-        // outputs (corundum: the PCIe IP's user_clk, the transceivers' user clocks)
+        // Undriven bits on ports of unknown direction form opaque sources. A
+        // shared bit stays opaque without proving which instance drives it.
         for (std::size_t c = 0; c < body.children.size(); ++c) {
             const auto& ch = body.children[c];
             if (ch.body.valid())
@@ -83,9 +111,24 @@ DesignView::DesignView(const Design& design) : design_(design) {
                     if (!k.isConst()) {
                         auto& list = idx[k.net.index()];
                         std::vector<bool> covered(k.width, false);
-                        for (const auto& e : list)
-                            for (std::uint32_t i = std::max(e.lo, k.offset); i < std::min(e.hi, k.offset + k.width); ++i)
-                                covered[i - k.offset] = true;
+                        const auto existing = list.size();
+                        for (std::size_t n = 0; n < existing; ++n) {
+                            const auto e = list[n];
+                            const auto lo = std::max(e.lo, k.offset);
+                            const auto hi = std::min(e.hi, k.offset + k.width);
+                            if (lo >= hi)
+                                continue;
+                            std::fill(covered.begin() + (lo - k.offset), covered.begin() + (hi - k.offset), true);
+                            if (e.kind != EntryKind::ChildOut || e.index == c ||
+                                body.children[e.index].ports[e.sub].dir != PortDir::None)
+                                continue;
+                            // Keep the unaffected ends as separate driver runs.
+                            if (e.lo < lo)
+                                list.push_back({e.lo, lo, e.kind, e.index, e.sub, e.pos, 0});
+                            if (hi < e.hi)
+                                list.push_back({hi, e.hi, e.kind, e.index, e.sub, e.pos + (hi - e.lo), 0});
+                            list[n] = {lo, hi, EntryKind::AmbiguousChildOut, e.index, e.sub, e.pos + (lo - e.lo), 0};
+                        }
                         for (std::uint32_t i = 0; i < k.width;) {
                             if (covered[i]) {
                                 ++i;
@@ -117,6 +160,7 @@ DesignView::DesignView(const Design& design) : design_(design) {
     for (bool changed = true; changed;) {
         changed = false;
         for (std::size_t k = 0; k < inoutBindings.size(); ++k) {
+            cancel.checkpoint();
             const auto& ib = inoutBindings[k];
             const auto& ch = design.bodies[ib.body].children[ib.child];
             const auto& pb = ch.ports[ib.port];
@@ -140,6 +184,7 @@ DesignView::DesignView(const Design& design) : design_(design) {
     }
     // the other bits of inout ports come from outside
     for (std::size_t b = 0; b < design.bodies.size(); ++b) {
+        cancel.checkpoint();
         const ModuleBody& body = design.bodies[b];
         for (const auto& p : body.ports) {
             if (p.dir != PortDir::InOut)
@@ -160,6 +205,7 @@ DesignView::DesignView(const Design& design) : design_(design) {
     }
     for (auto& body : bodies_)
         for (auto& v : body.drivers) {
+            cancel.checkpoint();
             std::ranges::sort(v, {}, &Entry::lo);
             std::uint32_t running = 0;
             for (auto& e : v) {
@@ -170,22 +216,26 @@ DesignView::DesignView(const Design& design) : design_(design) {
 
     children_.resize(design.instances.size());
     for (std::size_t i = 0; i < design.instances.size(); ++i) {
+        cancel.checkpoint();
         const auto& node = design.instances[i];
         children_[i].assign(design.body(node.body).children.size(), InstanceId{});
         totalRegisters_ += design.body(node.body).registers.size();
     }
     latchBase_.resize(design.instances.size());
     for (std::size_t i = 0; i < design.instances.size(); ++i) {
+        cancel.checkpoint();
         latchBase_[i] = totalLatches_;
         totalLatches_ += design.body(design.instances[i].body).latches.size();
     }
     for (std::size_t i = 0; i < design.instances.size(); ++i) {
+        cancel.checkpoint();
         const auto& node = design.instances[i];
         if (node.parent.valid())
             children_[node.parent.index()][node.childIndex] = InstanceId{static_cast<std::uint32_t>(i)};
     }
-    // tristate pads: bits of a top instance's inout ports assigned 'z or (oe ? d : 'z)
+    // Some vendor I/O models provide separate external-read and drive paths.
     for (std::size_t i = 0; i < design.instances.size(); ++i) {
+        cancel.checkpoint();
         const auto& node = design.instances[i];
         if (node.parent.valid())
             continue;
@@ -194,32 +244,58 @@ DesignView::DesignView(const Design& design) : design_(design) {
         for (const auto& p : body.ports) {
             if (p.dir != PortDir::InOut)
                 continue;
-            for (std::uint32_t bit = 0; bit < body.net(p.net).width; ++bit) {
-                const Entry* e = find(bodies_[node.body.index()], p.net, bit);
-                if (!e || e->kind != EntryKind::Conn)
-                    continue;
-                const SigSpec& rhs = body.connections[e->index].rhs;
-                const std::uint32_t pos = e->pos + (bit - e->lo);
-                if (pos >= rhs.width())
-                    continue;
-                const auto inner = bitOf(inst, rhs, pos);
-                bool tristate = !inner && constBit(rhs, pos) == Logic::Z;
-                if (inner) {
-                    const Entry* ce = find(bodies_[node.body.index()], inner->net, inner->bit);
-                    if (ce && ce->kind == EntryKind::Cell && body.cells[ce->index].kind == CellKind::Mux) {
-                        const auto& cell = body.cells[ce->index];
-                        const std::uint32_t cpos = ce->pos + (inner->bit - ce->lo);
-                        for (std::size_t k = 0; k < 2 && k < cell.inputs.size(); ++k)
-                            if (cpos < cell.inputs[k].width() && !bitOf(inst, cell.inputs[k], cpos) &&
-                                constBit(cell.inputs[k], cpos) == Logic::Z)
-                                tristate = true;
-                    }
-                }
-                if (tristate)
-                    pads_.emplace(padKey(inst, p.net, bit),
-                                  inner ? *inner : BitRef{inst, p.net, bit});
+            for (std::uint32_t bit = 0; bit < body.net(p.net).width; ++bit)
+                indexPad({inst, p.net, bit});
+        }
+    }
+}
+
+void DesignView::indexPad(const BitRef& pin) {
+    BitRef current = pin;
+    std::vector<BitRef> aliases;
+    for (;;) {
+        const auto& node = design_.instance(current.inst);
+        const auto& body = bodyOf(current.inst);
+        const auto& index = bodies_[node.body.index()];
+        const Entry* e = find(index, current.net, current.bit);
+        if (!e)
+            return;
+        const std::uint32_t pos = e->pos + (current.bit - e->lo);
+        if (e->kind == EntryKind::ChildOut) {
+            const auto& binding = body.children[e->index].ports[e->sub];
+            const auto target = child(current.inst, e->index);
+            if (binding.dir != PortDir::InOut || !target.valid() || !binding.childNet.valid() ||
+                pos >= bodyOf(target).net(binding.childNet).width)
+                return;
+            current = {target, binding.childNet, pos};
+            aliases.push_back(current);
+            continue;
+        }
+        if (e->kind != EntryKind::Conn)
+            return;
+        if (!aliases.empty() && !body.net(current.net).findAttr("OPENCDC_EXTERNAL_PAD_READ"))
+            return;
+        const auto& rhs = body.connections[e->index].rhs;
+        if (pos >= rhs.width())
+            return;
+        const auto inner = bitOf(current.inst, rhs, pos);
+        bool tristate = !inner && constBit(rhs, pos) == Logic::Z;
+        if (inner) {
+            const Entry* ce = find(index, inner->net, inner->bit);
+            if (ce && ce->kind == EntryKind::Cell && body.cells[ce->index].kind == CellKind::Mux) {
+                const auto& cell = body.cells[ce->index];
+                const auto offset = ce->pos + (inner->bit - ce->lo);
+                for (std::size_t k = 0; k < 2 && k < cell.inputs.size(); ++k)
+                    if (offset < cell.inputs[k].width() && constBit(cell.inputs[k], offset) == Logic::Z)
+                        tristate = true;
             }
         }
+        if (tristate) {
+            pads_.emplace(padKey(pin.inst, pin.net, pin.bit), inner.value_or(pin));
+            for (const auto& alias : aliases)
+                padReadAliases_.emplace(padKey(alias.inst, alias.net, alias.bit), pin);
+        }
+        return;
     }
 }
 
@@ -271,6 +347,17 @@ Logic DesignView::constBit(const SigSpec& sig, std::uint32_t index) {
     return Logic::X;
 }
 
+std::optional<BitRef> DesignView::inverterInput(const Driver& driver) const {
+    if (driver.kind != DriverKind::Cell)
+        return std::nullopt;
+    const Cell& cell = bodyOf(driver.bit.inst).cells[driver.index];
+    if (cell.kind == CellKind::Not)
+        return bitOf(driver.bit.inst, cell.inputs[0], driver.bit.bit);
+    if (cell.kind == CellKind::LogicNot && cell.inputs[0].width() == 1)
+        return bitOf(driver.bit.inst, cell.inputs[0], 0);
+    return std::nullopt;
+}
+
 std::optional<BitRef> DesignView::bitOf(InstanceId inst, const SigSpec& sig, std::uint32_t index) const {
     std::uint32_t pos = 0;
     for (const auto& c : sig.chunks()) {
@@ -287,7 +374,19 @@ std::optional<BitRef> DesignView::bitOf(InstanceId inst, const SigSpec& sig, std
 Driver DesignView::driver(const BitRef& start, const std::function<bool(const BitRef&)>& stop,
                           std::vector<BitRef>* hops) const {
     BitRef cur = start;
-    for (int steps = 0; steps < 100000; ++steps) {
+    std::optional<BitRef> pullDown;
+    const auto undriven = [&](const ModuleBody& body) {
+        if (pullDown && body.net(cur.net).floatsWhenUndriven)
+            return Driver{DriverKind::Constant, *pullDown, 0, Logic::L0};
+        return Driver{DriverKind::Undriven, cur, 0, Logic::X};
+    };
+    const auto constant = [&](Logic value) {
+        if (pullDown && value == Logic::Z)
+            return Driver{DriverKind::Constant, *pullDown, 0, Logic::L0};
+        return Driver{DriverKind::Constant, cur, 0, value};
+    };
+    AliasWalk walk{start};
+    do {
         if (hops)
             hops->push_back(cur);
         if (stop && stop(cur))
@@ -295,12 +394,22 @@ Driver DesignView::driver(const BitRef& start, const std::function<bool(const Bi
         // a tristate pad: the logic reading it sees the pin
         if (!pads_.empty() && isPad(cur))
             return {DriverKind::PrimaryInput, cur, 0, Logic::X};
+        if (!padReadAliases_.empty()) {
+            if (const auto pad = padReadAliases_.find(padKey(cur.inst, cur.net, cur.bit)); pad != padReadAliases_.end()) {
+                cur = pad->second;
+                continue;
+            }
+        }
 
         const auto& node = design_.instance(cur.inst);
         const ModuleBody& body = design_.body(node.body);
+        // A vendor input's pull can supply an open pin. Follow the full alias
+        // chain first so a connected driver still reaches the input.
+        if (hasInputPulldown(body, cur.net))
+            pullDown = cur;
         const Entry* e = find(bodies_[node.body.index()], cur.net, cur.bit);
         if (!e)
-            return {DriverKind::Undriven, cur, 0, Logic::X};
+            return undriven(body);
         const std::uint32_t pos = e->pos + (cur.bit - e->lo);
 
         switch (e->kind) {
@@ -313,7 +422,7 @@ Driver DesignView::driver(const BitRef& start, const std::function<bool(const Bi
                     return {DriverKind::Undriven, cur, 0, Logic::X};
                 auto next = bitOf(cur.inst, rhs, pos);
                 if (!next)
-                    return {DriverKind::Constant, cur, 0, constBit(rhs, pos)};
+                    return constant(constBit(rhs, pos));
                 cur = *next;
                 continue;
             }
@@ -327,17 +436,19 @@ Driver DesignView::driver(const BitRef& start, const std::function<bool(const Bi
                     if (p.childNet == cur.net)
                         pb = &p;
                 if (!pb || cur.bit >= pb->actual.width())
-                    return {DriverKind::Undriven, cur, 0, Logic::X}; // unconnected input
+                    return undriven(body); // unconnected input
                 auto next = bitOf(node.parent, pb->actual, cur.bit);
                 if (!next)
-                    return {DriverKind::Constant, cur, 0, constBit(pb->actual, cur.bit)};
+                    return constant(constBit(pb->actual, cur.bit));
                 cur = *next;
                 continue;
             }
-            case EntryKind::ChildOut: {
+            case EntryKind::ChildOut:
+            case EntryKind::AmbiguousChildOut: {
                 const InstanceId childInst = child(cur.inst, e->index);
                 if (!childInst.valid())
-                    return {DriverKind::UnresolvedInstance, cur, e->index, Logic::X};
+                    return {DriverKind::UnresolvedInstance, cur, e->index, Logic::X,
+                            e->kind == EntryKind::AmbiguousChildOut};
                 const auto& pb = body.children[e->index].ports[e->sub];
                 if (!pb.childNet.valid() || pos >= bodyOf(childInst).net(pb.childNet).width)
                     return {DriverKind::Undriven, cur, 0, Logic::X};
@@ -345,8 +456,34 @@ Driver DesignView::driver(const BitRef& start, const std::function<bool(const Bi
                 continue;
             }
         }
-    }
+    } while (!walk.repeats(cur));
     return {DriverKind::Loop, cur, 0, Logic::X};
+}
+
+BitRef DesignView::aliasLoopDependency(const BitRef& b) const {
+    return driver(b, [&](const BitRef& at) { return at != b; }).bit;
+}
+
+const SourceLocation& DesignView::aliasLocation(const BitRef& b) const {
+    const auto& node = design_.instance(b.inst);
+    const auto& body = design_.body(node.body);
+    const SourceLocation& declared = body.net(b.net).loc;
+    if (padReadAliases_.contains(padKey(b.inst, b.net, b.bit)))
+        return declared;
+    const auto* entry = find(bodies_[node.body.index()], b.net, b.bit);
+    if (!entry)
+        return declared;
+    const SourceLocation* origin = nullptr;
+    switch (entry->kind) {
+        case EntryKind::Conn: origin = &body.connections[entry->index].origin; break;
+        case EntryKind::ChildOut: origin = &body.children[entry->index].loc; break;
+        case EntryKind::InPort:
+            if (node.parent.valid())
+                origin = &bodyOf(node.parent).children[node.childIndex].loc;
+            break;
+        default: break;
+    }
+    return origin && !origin->file.empty() ? *origin : declared;
 }
 
 std::pair<Driver, std::uint32_t> DesignView::driverRun(const BitRef& start, std::uint32_t maxLen) const {
@@ -356,9 +493,13 @@ std::pair<Driver, std::uint32_t> DesignView::driverRun(const BitRef& start, std:
     auto padNet = [&](const BitRef& b) {
         if (pads_.empty())
             return false;
-        const auto it = pads_.lower_bound(padKey(b.inst, b.net, 0));
-        return it != pads_.end() && std::get<0>(it->first) == static_cast<std::uint32_t>(b.inst.index()) &&
-               std::get<1>(it->first) == static_cast<std::uint32_t>(b.net.index());
+        const auto first = padKey(b.inst, b.net, 0);
+        const auto hasNet = [&](const auto& index) {
+            const auto it = index.lower_bound(first);
+            return it != index.end() && std::get<0>(it->first) == std::get<0>(first) &&
+                   std::get<1>(it->first) == std::get<1>(first);
+        };
+        return hasNet(pads_) || hasNet(padReadAliases_);
     };
     // bits left in the chunk of `sig` that holds bit `index` (and whether it is constant)
     auto chunkLeft = [](const SigSpec& sig, std::uint32_t index) -> std::pair<std::uint32_t, bool> {
@@ -373,11 +514,14 @@ std::pair<Driver, std::uint32_t> DesignView::driverRun(const BitRef& start, std:
     std::uint32_t run = maxLen;
     BitRef cur = start;
     Driver d{DriverKind::Loop, cur, 0, Logic::X};
-    for (int steps = 0; steps < 100000; ++steps) {
+    AliasWalk walk{start};
+    do {
         if (padNet(cur))
             return {driver(start), 1};
         const auto& node = design_.instance(cur.inst);
         const ModuleBody& body = design_.body(node.body);
+        if (hasInputPulldown(body, cur.net))
+            return {driver(start), 1};
         const Entry* e = find(bodies_[node.body.index()], cur.net, cur.bit);
         if (!e) {
             d = {DriverKind::Undriven, cur, 0, Logic::X};
@@ -413,10 +557,10 @@ std::pair<Driver, std::uint32_t> DesignView::driverRun(const BitRef& start, std:
             at = cur.bit;
             viaInst = node.parent;
         }
-        else { // ChildOut
+        else { // child output
             const InstanceId childInst = child(cur.inst, e->index);
             if (!childInst.valid()) {
-                d = {DriverKind::UnresolvedInstance, cur, e->index, Logic::X};
+                d = {DriverKind::UnresolvedInstance, cur, e->index, Logic::X, e->kind == EntryKind::AmbiguousChildOut};
                 break;
             }
             const auto& pb = body.children[e->index].ports[e->sub];
@@ -441,14 +585,15 @@ std::pair<Driver, std::uint32_t> DesignView::driverRun(const BitRef& start, std:
             break;
         }
         cur = *bitOf(viaInst, *via, at);
-    }
+    } while (!walk.repeats(cur));
     if (d.kind == DriverKind::Loop)
-        return {driver(start), 1};
+        return {{DriverKind::Loop, cur, 0, Logic::X}, 1};
     // the walk follows the first bit; overlapping entries (several drivers of one bit)
     // could send a later bit elsewhere: the last bit must agree, otherwise one bit
     if (run > 1) {
         const Driver last = driver(BitRef{start.inst, start.net, start.bit + run - 1});
         const bool same = last.kind == d.kind && last.index == d.index && last.bit.inst == d.bit.inst &&
+                          last.ambiguousBlackBox == d.ambiguousBlackBox &&
                           (d.kind == DriverKind::Constant || last.bit.net == d.bit.net) &&
                           (d.kind == DriverKind::Constant || last.bit.bit == d.bit.bit + run - 1);
         if (!same)

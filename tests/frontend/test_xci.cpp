@@ -285,6 +285,7 @@ TEST_CASE("XCI: an IP without a model stays an unknown module", "[frontend][xci]
                                "\"fifo_8X4K\", \"component_reference\": \"xilinx.com:ip:mig_7series:4.1\"}}";
     test::TempDir dir;
     auto cfg = project(dir, fifoTop("fifo_8X4K"), {dir.write("fifo_8X4K.xci", clkWiz)});
+    cfg.options.blackBoxUnknownModules = false;
     auto r = run(cfg);
     const auto* w = find(*r, "FE-XCI-UNSUPPORTED");
     REQUIRE(w);
@@ -578,6 +579,97 @@ TEST_CASE("XCI: Block Memory Generator ports by memory type; two clocks cross", 
     auto rr = run(rcfg);
     REQUIRE(rr->cdc);
     CHECK(rr->cdc->stats.paths == 0);
+}
+
+TEST_CASE("XCI: Block Memory Generator preserves asymmetric native RAM lanes", "[frontend][xci][blk_mem_gen]") {
+    const auto sdp = [](const std::string& writeWidth, const std::string& readWidth) {
+        return spirit("ram", "blk_mem_gen", "8.4",
+                      {{"C_MEM_TYPE", "1"}, {"C_WRITE_WIDTH_A", writeWidth}, {"C_READ_WIDTH_B", readWidth},
+                       {"C_ADDRA_WIDTH", "10"}, {"C_ADDRB_WIDTH", "10"}, {"C_WEA_WIDTH", "1"}});
+    };
+    for (const bool narrowRead : {false, true}) {
+        CAPTURE(narrowRead);
+        const std::string sizes = narrowRead ? "[15:0] d, output [7:0] q" : "[7:0] d, output [15:0] q";
+        const auto xci = narrowRead ? sdp("16", "8") : sdp("8", "16");
+        const auto model = frontend::modelFromXciText(xci);
+        REQUIRE(model);
+        const auto& verilog = model.value().verilog;
+        CHECK(verilog.find("oc_mem_b") == std::string::npos);
+        if (narrowRead)
+            CHECK(verilog.find("oc_b_from_a[7:0] : oc_b_from_a[15:8]") != std::string::npos);
+        else {
+            const auto high = verilog.find(", 1'd1}]");
+            const auto low = verilog.find(", 1'd0}]");
+            CHECK(high < low);
+            CHECK(low != std::string::npos);
+        }
+        for (const bool fixedAddress : {false, true}) {
+            CAPTURE(fixedAddress);
+            const std::string highBit = fixedAddress ? "1'b0" : "read_high";
+            const std::string readAddress = "{" + highBit + (narrowRead ? ", 9'd1}" : ", 9'd0}");
+            test::TempDir dir;
+            auto cfg = project(dir,
+                "module top(input clk_a, input clk_b, input we, input re, input " + sizes + ");\n"
+                "  reg read_high; always @(posedge clk_a) read_high <= re;\n"
+                "  reg [9:0] addr; always @(posedge clk_a) addr <= addr + 10'd1;\n"
+                "  ram u(.clka(clk_a), .wea(we), .addra(addr), .dina(d),\n"
+                "        .clkb(clk_b), .addrb(" + readAddress + "), .doutb(q));\n"
+                "endmodule\n",
+                {dir.write("ram.xci", xci)});
+            auto r = run(cfg);
+            REQUIRE(r->cdc);
+            CHECK(count(*r, "CDC-UNDRIVEN") == 0);
+            const auto path = std::ranges::find_if(r->cdc->paths, [](const auto& p) {
+                return p.srcName.starts_with("top.u.oc_mem_a") && p.dstName == "top.u.oc_b1";
+            });
+            REQUIRE(path != r->cdc->paths.end());
+            CHECK(path->srcClockName == "a");
+            CHECK(path->dstClockName == "b");
+            CHECK(path->dstBits.size() == (narrowRead ? 8 : 16));
+            const bool indexCrosses = std::ranges::any_of(r->cdc->paths, [](const auto& p) {
+                return p.srcName == "top.read_high" && p.dstName == "top.u.oc_b1" && p.throughSelect;
+            });
+            CHECK(indexCrosses == !fixedAddress);
+            if (fixedAddress) {
+                // The ascending memory array places its first address at the high end of the IR.
+                const auto storageWidth = r->cdc->nodes[path->srcNode].width;
+                CHECK(path->srcBitLo == storageWidth - (narrowRead ? 8 : 16));
+                CHECK(path->srcBitHi == storageWidth - 1);
+                CHECK(path->fingerprintVerified);
+            }
+        }
+    }
+    auto unsupported = frontend::modelFromXciText(sdp("8", "24"));
+    REQUIRE_FALSE(unsupported);
+    CHECK(unsupported.error().code == "FE-XCI-UNSUPPORTED");
+}
+
+TEST_CASE("XCI: asymmetric true dual-port RAM retains both writer clocks", "[frontend][xci][blk_mem_gen]") {
+    const auto xci = spirit("ram", "blk_mem_gen", "8.4",
+                            {{"C_MEM_TYPE", "2"}, {"C_WRITE_WIDTH_A", "32"}, {"C_READ_WIDTH_A", "8"},
+                             {"C_WRITE_WIDTH_B", "64"}, {"C_READ_WIDTH_B", "16"}, {"C_ADDRA_WIDTH", "10"},
+                             {"C_ADDRB_WIDTH", "10"}, {"C_WEA_WIDTH", "1"}, {"C_WEB_WIDTH", "1"}});
+    test::TempDir dir;
+    auto cfg = project(dir, R"(
+module top(input clk_a, input clk_b, input d, input we, input re, output [7:0] qa, output [15:0] qb);
+  reg [31:0] a; reg [63:0] b;
+  always @(posedge clk_a) a <= {32{d}};
+  always @(posedge clk_b) b <= {64{re}};
+  ram u(.clka(clk_a), .dina(a), .wea(we), .addra(10'd3), .douta(qa),
+        .clkb(clk_b), .dinb(b), .web(1'b1), .addrb(10'd1), .doutb(qb));
+endmodule
+)", {dir.write("ram.xci", xci)});
+    auto r = run(cfg);
+    REQUIRE(r->cdc);
+    CHECK(count(*r, "CDC-UNDRIVEN") == 0);
+    const auto crosses = [&](const char* src, const char* dst, std::size_t bits) {
+        return std::ranges::any_of(r->cdc->paths, [&](const auto& p) {
+            return p.srcName.starts_with(src) && p.dstName == dst && p.dstBits.size() == bits &&
+                   p.relation == clock::ClockRelation::Asynchronous;
+        });
+    };
+    CHECK(crosses("top.u.oc_mem_a", "top.u.oc_b1", 16));
+    CHECK(crosses("top.u.oc_mem_b", "top.u.oc_a1", 8));
 }
 
 TEST_CASE("XCI: one-clock datapath IP (CORDIC) and XADC", "[frontend][xci]") {
@@ -1086,7 +1178,10 @@ void writeUserIpRepo(const test::TempDir& dir, const std::string& version = "1.0
 }
 
 std::string blinkerInstance() {
-    return spirit("u_blink_0", "blinker", "1.0", {{"MODE", "B"}, {"STAGES", "3"}, {"POLARITY", "&quot;1&quot;"}});
+    auto xci = spirit("u_blink_0", "blinker", "1.0", {{"MODE", "B"}, {"STAGES", "3"}, {"POLARITY", "&quot;1&quot;"}});
+    constexpr std::string_view library = "spirit:vendor=\"xilinx.com\" spirit:library=\"ip\"";
+    xci.replace(xci.find(library), library.size(), "spirit:vendor=\"example.com\" spirit:library=\"user\"");
+    return xci;
 }
 
 } // namespace
@@ -1094,9 +1189,8 @@ std::string blinkerInstance() {
 TEST_CASE("XCI: an IP of one's own from an IP repository", "[frontend][xci][iprepo]") {
     test::TempDir dir;
     writeUserIpRepo(dir);
-    std::string xci = blinkerInstance();
-    xci.replace(xci.find("spirit:vendor=\"xilinx.com\" spirit:library=\"ip\""), 46,
-                "spirit:vendor=\"example.com\" spirit:library=\"user\"");
+    const auto unlisted = dir.write("repo/invalid/component.xml", "<spirit:component/>");
+    const auto xci = blinkerInstance();
     dir.write("bd/u_blink_0/u_blink_0.xml", component({{"clk", "in", -1, true}, {"d", "in", -1, true},
                                                        {"q", "out", -1, true}, {"test_i", "in", -1, false},
                                                        {"test_o", "out", -1, false}}));
@@ -1112,6 +1206,13 @@ TEST_CASE("XCI: an IP of one's own from an IP repository", "[frontend][xci][ipre
     REQUIRE(m.value().extraSources.size() == 1);        // the HDL, not the .xdc
     CHECK(m.value().extraSources[0].filename() == "blinker.v");
     CHECK(m.value().ip == "example.com:user:blinker:1.0");
+    SourceFileReads reads;
+    ctx.ipInputs = &reads;
+    REQUIRE(frontend::modelFromXci(dir.path() / "bd/u_blink_0/u_blink_0.xci", ctx));
+    // The catalog was cached by a caller without tracking. Include files
+    // read during the search even when the catalog did not recognize them.
+    CHECK(reads.contains(std::filesystem::canonical(unlisted)));
+    CHECK(reads.contains(std::filesystem::canonical(dir.path() / "repo/blinker_1.0/component.xml")));
 
     // negative: no repository, another version, no instance component file
     auto none = frontend::modelFromXci(dir.path() / "bd/u_blink_0/u_blink_0.xci");
@@ -1143,7 +1244,9 @@ TEST_CASE("XCI: an IP of one's own from an IP repository", "[frontend][xci][ipre
                                             "endmodule\n",
                                             {p.write("bd/u_blink_0/u_blink_0.xci", xci)});
         cfg.ipRepositories = {p.path() / "repo"};
-        return run(cfg);
+        auto result = run(cfg);
+        CHECK(result->frontendInputs.contains(std::filesystem::canonical(p.path() / "repo/blinker_1.0/component.xml")));
+        return result;
     };
     auto same = e2e("clk_a", false);
     REQUIRE(same->cdc);
@@ -1156,6 +1259,48 @@ TEST_CASE("XCI: an IP of one's own from an IP repository", "[frontend][xci][ipre
     // an IP whose file set holds a further .xci: that one is modelled too
     auto nested = e2e("clk_a", true);
     CHECK(count(*nested, "FE-XCI-MODEL") == 2);
+}
+
+TEST_CASE("XCI: repeated analyses refresh a Vivado IP repository", "[frontend][xci][iprepo]") {
+    test::TempDir dir;
+    const auto repo = dir.path() / "repo";
+    const auto package = repo / "blinker_1.0";
+    const auto descriptor = package / "component.xml";
+    writeUserIpRepo(dir, "2.0");
+    dir.write("u_blink_0.xml", component({{"clk", "in", -1, true}, {"d", "in", -1, true}, {"q", "out", -1, true}}));
+    auto cfg = project(dir,
+                       "module top(input clk_a, input clk_b, input d, output q);\n"
+                       "  u_blink_0 u (.clk(clk_a), .d(d), .q(q));\n"
+                       "endmodule\n",
+                       {dir.write("u_blink_0.xci", blinkerInstance())});
+    cfg.ipRepositories = {repo};
+
+    auto wrongVersion = run(cfg);
+    CHECK(count(*wrongVersion, "FE-XCI-UNSUPPORTED") == 1);
+    const auto originalPath = std::filesystem::canonical(descriptor);
+    CHECK(wrongVersion->frontendInputs.contains(originalPath));
+
+    const auto stamp = std::filesystem::last_write_time(descriptor);
+    writeUserIpRepo(dir, "1.0");
+    std::filesystem::last_write_time(descriptor, stamp);
+    auto updated = run(cfg);
+    CHECK(count(*updated, "FE-XCI-MODEL") == 1);
+    CHECK(count(*updated, "FE-XCI-UNSUPPORTED") == 0);
+    CHECK(updated->frontendInputs.contains(originalPath));
+
+    const auto moved = repo / "repackaged";
+    std::filesystem::rename(package, moved);
+    auto relocated = run(cfg);
+    const auto movedPath = std::filesystem::canonical(moved / "component.xml");
+    CHECK(count(*relocated, "FE-XCI-MODEL") == 1);
+    CHECK(relocated->frontendInputs.contains(movedPath));
+    CHECK_FALSE(relocated->frontendInputs.contains(originalPath));
+
+    std::filesystem::rename(moved, dir.path() / "disabled-blinker");
+    auto removed = run(cfg);
+    CHECK(count(*removed, "FE-XCI-UNSUPPORTED") == 1);
+    CHECK(removed->frontendInputs.contains(std::filesystem::canonical(dir.path() / "u_blink_0.xci")));
+    CHECK_FALSE(removed->frontendInputs.contains(movedPath));
 }
 
 TEST_CASE("XCI: XADC Wizard, DRP interface in dclk_in", "[frontend][xci][xadc]") {
@@ -1379,6 +1524,20 @@ TEST_CASE("XCI: Transceivers Wizard user clocks in a design", "[frontend][xci][g
     CHECK(other->cdc->stats.unsynchronized == 1);
     CHECK(other->cdc->stats.unknownRelation == 0);
     CHECK(count(*other, "CON-UNMATCHED") == 0);
+
+    auto filtered = e2e("clk_a", base + R"(
+        set clocks [get_clocks -of_objects [get_pins u/gtwiz_userclk_rx_srcclk_out*] -filter {PERIOD < 4}]
+        if {[llength $clocks] == 1} {
+            set source [lindex $clocks 0]
+            set_max_delay -datapath_only [get_property PERIOD $source] -from $source -to [get_clocks a]
+        }
+    )");
+    REQUIRE(filtered->clocks);
+    CHECK(count(*filtered, constraints::kTclClockCollectionCode) == 0);
+    REQUIRE(filtered->clocks->maxDelayLimits.size() == 1);
+    REQUIRE(filtered->clocks->maxDelayLimits.front().value);
+    CHECK(*filtered->clocks->maxDelayLimits.front().value == 3.2);
+
 }
 
 TEST_CASE("XCI: VHDL component declarations give IP ports", "[frontend][xci][component]") {
@@ -2723,6 +2882,9 @@ TEST_CASE("XCI: AXI Quad SPI with the AXI4 memory interface and the STARTUP prim
     CHECK(has(v, "u_oc_tx4_fifo (.wr_clk(s_axi4_aclk), .rd_clk(ext_spi_clk)"));
     CHECK(has(v, "STARTUPE2 STARTUP2_7SERIES_inst (.CFGCLK(cfgclk), .CFGMCLK(cfgmclk), .EOS(eos), .PREQ(preq)"));
     CHECK(has(v, ".USRCCLKO(oc_sck)"));
+#if defined(__APPLE__)
+    CHECK(has(v, "OPENCDC_VIVADO_REG_ALIAS = \"SCK_O_reg_reg\""));
+#endif
     CHECK(has(m.summary, "AXI4 memory interface on s_axi4_aclk"));
     // negative: the AXI4 side is not in the AXI4-Lite clock; the STARTUP inputs are not sampled
     CHECK_FALSE(has(v, "posedge s_axi_aclk) oc_s_axi4"));
@@ -2733,6 +2895,7 @@ TEST_CASE("XCI: AXI Quad SPI with the AXI4 memory interface and the STARTUP prim
                             jsonIp("qs1", "xilinx.com:ip:axi_quad_spi:3.2",
                                    {{"Async_Clk", "1"}, {"C_USE_STARTUP", "1"}, {"C_FAMILY", "kintexu"}}, ports));
     CHECK(has(us.verilog, "STARTUPE3 STARTUP3_ULTRASCALE_inst"));
+    CHECK_FALSE(has(us.verilog, "OPENCDC_VIVADO_REG_ALIAS"));
 }
 
 TEST_CASE("XCI: the cell interface of a component file and of a JSON .xci", "[frontend][xci][bd]") {
@@ -3236,5 +3399,9 @@ TEST_CASE("XCI: the synthesis view of a generated IP with the file sets of the I
     // negative: without the library file set, sync_lib is unknown
     dir.write("bd/ip/gen_ip/gen_ip.xml", instanceComponent("gen_ip", true));
     const auto r2 = run(project(dir, kIpTop, {xci}));
-    CHECK(r2->count(Severity::Error) >= 1);
+    REQUIRE(r2->cdc);
+    CHECK(count(*r2, "FE-BLACKBOX-MODULE") == 1);
+    CHECK(std::ranges::any_of(r2->cdc->uncheckedModuleConnections, [](const auto& row) {
+        return row.module == "sync_lib";
+    }));
 }

@@ -3,6 +3,7 @@
 // Every rule has at least one positive and one negative case.
 
 #include "CdcTestUtil.h"
+#include <catch2/generators/catch_generators.hpp>
 
 using namespace opencdc;
 using namespace opencdc::cdc;
@@ -177,9 +178,15 @@ TEST_CASE("Toggle synchronizer with edge detection", "[cdc][toggle]") {
                      "endmodule\n");
     const auto& p = r.path("top.t", "top.s1");
     CHECK(p.syncType == SyncType::Toggle);
-    CHECK(p.syncStatus == SyncStatus::NecessaryConditionsVerified);
-    CHECK(noteContains(p, "detects toggles"));
+    CHECK(p.syncStatus == SyncStatus::ProtocolUnverified);
+    CHECK(p.status == AnalysisStatus::NeedsReview);
+    REQUIRE(p.unverified.size() == 1);
+    CHECK(p.unverified.front().find("minimum event spacing") != std::string::npos);
+    CHECK(noteContains(p, "possible edge detector"));
     CHECK(p.hits.empty());
+    const auto* structure = structureOf(r, p);
+    REQUIRE(structure);
+    CHECK(structure->status == SyncStatus::ProtocolUnverified);
 }
 
 TEST_CASE("Toggle without enable (t <= t ^ p) and without edge detector", "[cdc][toggle]") {
@@ -192,6 +199,8 @@ TEST_CASE("Toggle without enable (t <= t ^ p) and without edge detector", "[cdc]
     const auto& p = r.path("top.t", "top.s1");
     CHECK(p.syncType == SyncType::Toggle);
     CHECK(noteContains(p, "no register after the synchronizer compares"));
+    CHECK(p.syncStatus == SyncStatus::ProtocolUnverified);
+    CHECK(p.status == AnalysisStatus::NeedsReview);
 }
 
 TEST_CASE("Toggle negative: a level register is a plain two-flop path", "[cdc][toggle]") {
@@ -416,6 +425,35 @@ TEST_CASE("CDC-005 negative: unrelated source clocks, packed bits, one synchroni
     CHECK(analyze(reconv("y <= {sa2, m2}"), kAsync3).hits("CDC-005") == 0);
 }
 
+TEST_CASE("CDC-005 tracks a packed output path after another bit has already reconverged", "[CDC-005]") {
+    auto r = analyze(R"(
+module top(input clk_a, clk_b, x, z, enable, output same, output mixed);
+    reg a, b, a1, a2, b1, b2, gate;
+    reg [1:0] held;
+    always @(posedge clk_a) begin a <= x; b <= z; end
+    always @(posedge clk_b) begin
+        a1 <= a; a2 <= a1;
+        b1 <= b; b2 <= b1;
+        gate <= enable;
+        held <= {a2 & gate, a2 & b2};
+    end
+    assign same = held[0];
+    assign mixed = held[1] ^ b2;
+endmodule
+)", kAsync3);
+    const auto& a = r.path("top.a", "top.a1");
+    const auto& b = r.path("top.b", "top.b1");
+    for (const auto* path : {&a, &b}) {
+        REQUIRE(path->reconvergences.size() == 2);
+        CHECK(path->reconvergences[0].at == "top.held");
+        CHECK_FALSE(path->reconvergences[0].topLevelOutput);
+        CHECK(path->reconvergences[1].at == "top.mixed");
+        CHECK(path->reconvergences[1].topLevelOutput);
+        CHECK(path->reconvergences[1].depth == 1);
+    }
+    CHECK(r.cdc->stats.reconvergencePoints == 2);
+}
+
 namespace {
 
 // Analog Devices register read-back: synchronized status words of several
@@ -616,6 +654,151 @@ constexpr const char* kResetSync =
 
 } // namespace
 
+TEST_CASE("Reset chain internal readers use actual depth and preserve foreign-clock failures", "[CDC-006][reset]") {
+    for (unsigned minimum : {1U, 2U, 3U}) {
+        for (unsigned tap : {1U, 2U, 3U}) {
+            for (const bool foreign : {false, true}) {
+                CAPTURE(minimum, tap, foreign);
+                CdcOptions options;
+                options.minSyncStages = minimum;
+                const auto rtl = std::string("module top(input clk_b,clk_c,rst_n,d,output stable,output reg q);\n") +
+                    "reg s1,s2,s3;always @(posedge clk_b or negedge rst_n)if(!rst_n)begin s1<=0;s2<=0;s3<=0;end "
+                    "else begin s1<=1;s2<=s1;s3<=s2;end assign stable=s3;\n" +
+                    "always @(posedge " + (foreign ? "clk_c" : "clk_b") + " or negedge s" + std::to_string(tap) +
+                    ")if(!s" + std::to_string(tap) + ")q<=0;else q<=d;endmodule";
+                auto r = analyze(rtl, "create_clock -name B -period 13 [get_ports clk_b]\n"
+                    "create_clock -name C -period 17 [get_ports clk_c]\nset_clock_groups -asynchronous -group B -group C\n"
+                    "set_input_delay -clock B 0 [get_ports d]\n", options);
+                const auto& root = r.path("top.rst_n", "top.s1");
+                const bool tooEarly = tap < std::max(2U, minimum);
+                const bool rootFailure = tap < 3 && (tooEarly || foreign);
+                CHECK(root.syncStages == 3);
+                CHECK(hasHit(root, "CDC-006") == rootFailure);
+                if (!foreign) {
+                    CHECK(root.status == (rootFailure ? AnalysisStatus::Violation : AnalysisStatus::Safe));
+                    if (tap < 3) {
+                        CHECK(noteContains(root, "internal reader 'top.q'"));
+                        CHECK(noteContains(root, "reset stage " + std::to_string(tap)));
+                    }
+                } else {
+                    CHECK(r.hits("CDC-006") > 0);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Reset internal depth evidence keeps packed readers and rejects combinational reset taps", "[CDC-006][reset]") {
+    for (const bool packed : {false, true}) {
+        for (const bool logic : {false, true}) {
+            CAPTURE(packed, logic);
+            const auto width = packed ? "[1:0] " : "";
+            const auto bit = packed ? "[1]" : "";
+            const auto reader = std::string("s2") + bit + (logic ? " & d" : "");
+            const auto rtl = std::string("module top(input clk_b,rst_n,d,output stable,output reg q);reg ") + width +
+                "s1,s2,s3;wire r=" + reader + ";always @(posedge clk_b or negedge rst_n)if(!rst_n)begin s1<=0;s2<=0;s3<=0;end "
+                "else begin s1<=" + (packed ? "2'b11" : "1'b1") + ";s2<=s1;s3<=s2;end assign stable=" +
+                (packed ? "&s3" : "s3") + ";always @(posedge clk_b or negedge r)if(!r)q<=0;else q<=d;endmodule";
+            const auto result = analyze(rtl, "create_clock -name B -period 13 [get_ports clk_b]\n"
+                "set_input_delay -clock B 0 [get_ports d]\n");
+            const auto& root = result.path("top.rst_n", "top.s1");
+            CHECK(hasHit(root, "CDC-006") == logic);
+            CHECK(noteContains(root, "internal reader 'top.q'"));
+            CHECK(noteContains(root, "'top.s2" + std::string(bit) + "'"));
+        }
+    }
+}
+
+TEST_CASE("Reset stages check synchronous loads without rejecting delayed release", "[CDC-006][reset]") {
+    for (unsigned depth : {2U, 3U}) {
+        for (unsigned tap = 2; tap <= depth; ++tap) {
+            for (const bool asserted : {false, true}) {
+                for (const std::string kind : {"normal", "assert", "release", "qualified", "unknown", "hold", "nonbinary"}) {
+                    CAPTURE(depth, tap, asserted, kind);
+                    const std::string reset = asserted ? "1'b1" : "1'b0";
+                    const std::string release = asserted ? "1'b0" : "1'b1";
+                    std::string rtl = "module top(input clk,rst_n,ctrl,d,output y);reg s1,s2,s3;";
+                    for (unsigned stage = 1; stage <= depth; ++stage) {
+                        const auto q = "s" + std::to_string(stage);
+                        rtl += "always @(posedge clk or negedge rst_n)if(!rst_n)" + q + "<=" + reset + ";else ";
+                        if (stage == tap && kind != "normal") {
+                            const auto previous = "s" + std::to_string(stage - 1);
+                            const auto control = kind == "qualified" ? (asserted ? "!" : "") + previous : "ctrl";
+                            const auto load = kind == "assert" ? reset : kind == "nonbinary" ? std::string("1'bx") :
+                                              kind == "unknown" ? std::string("d") :
+                                              kind == "hold" ? q : release;
+                            rtl += "if(" + control + ")" + q + "<=" + load + ";else ";
+                        }
+                        rtl += q + "<=" + (stage == 1 ? release : "s" + std::to_string(stage - 1)) + ";";
+                    }
+                    rtl += "assign y=s" + std::to_string(depth) + ";endmodule";
+                    const auto r = analyze(rtl, "create_clock -name B -period 13 [get_ports clk]\n"
+                        "set_input_delay -clock B 0 [get_ports {ctrl d}]\n");
+                    const auto& p = r.path("top.rst_n", "top.s1");
+                    if (kind == "unknown" || kind == "hold") {
+                        // These lower to data/enable logic rather than an IR
+                        // synchronous load; retain the existing conservative verdict.
+                        CHECK(r.hits("CDC-006") > 0);
+                        continue;
+                    }
+                    CHECK(p.syncStages == depth);
+                    if (kind == "qualified")
+                        CHECK(std::ranges::any_of(p.conditions, [](const Condition& c) {
+                            return c.text == "synchronous stage loads cannot release reset ahead of the data chain" && c.satisfied;
+                        }));
+                    if (kind == "release") {
+                        CHECK(hasHit(p, "CDC-006"));
+                        CHECK(p.status == AnalysisStatus::Violation);
+                    } else if (kind == "nonbinary") {
+                        CHECK(p.syncStatus == SyncStatus::ProtocolUnverified);
+                        CHECK(p.status == AnalysisStatus::NeedsReview);
+                    } else {
+                        CHECK_FALSE(hasHit(p, "CDC-006"));
+                        CHECK(p.status == AnalysisStatus::Safe);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Reset recognition depth is independent of its required minimum", "[CDC-006][reset][depth]") {
+    for (unsigned depth : {7U, 8U, 9U, 16U, 64U, 65U}) {
+        for (unsigned minimum : {1U, 2U, 8U}) {
+            for (const std::string kind : {"normal", "early", "load"}) {
+                CAPTURE(depth, minimum, kind);
+                std::string rtl = "module top(input clk,rst_n,ctrl,output y,early);reg ";
+                for (unsigned stage = 0; stage < depth; ++stage)
+                    rtl += (stage ? "," : "") + std::string("r") + std::to_string(stage);
+                rtl += ";";
+                for (unsigned stage = 0; stage < depth; ++stage) {
+                    const auto name = "r" + std::to_string(stage);
+                    rtl += "always @(posedge clk or negedge rst_n)if(!rst_n)" + name + "<=0;else ";
+                    if (kind == "load" && stage + 1 == depth)
+                        rtl += "if(ctrl)" + name + "<=1;else ";
+                    rtl += name + "<=" + (stage ? "r" + std::to_string(stage - 1) : "1'b1") + ";";
+                }
+                rtl += "assign y=r" + std::to_string(depth - 1) + ";assign early=" +
+                       (kind == "early" ? std::string("r0") : std::string("1'b0")) + ";endmodule";
+                CdcOptions options;
+                options.minSyncStages = minimum;
+                const auto result = analyze(rtl, "create_clock -name B -period 13 [get_ports clk]\n"
+                    "set_input_delay -clock B 0 [get_ports ctrl]\n", options);
+                const auto& path = result.path("top.rst_n", "top.r0");
+                CHECK(path.syncStages == std::min(depth, 64U));
+                const bool knownFailure = depth < minimum || (kind == "early" && minimum > 1) || (kind == "load" && depth <= 64);
+                CHECK((path.status == AnalysisStatus::Violation) == knownFailure);
+                CHECK((path.status == AnalysisStatus::Safe) == (!knownFailure && depth <= 64));
+                CHECK(path.singleStageReviewRequired == (kind == "early" && minimum == 1));
+                const bool limited = depth > 64;
+                CHECK(std::ranges::any_of(path.unverified, [](const auto& text) {
+                    return text.find("64-stage limit") != std::string::npos && text.find("r64") != std::string::npos;
+                }) == limited);
+            }
+        }
+    }
+}
+
 TEST_CASE("CDC-006 negative: reset synchronizer recognized", "[CDC-006][reset]") {
     auto r = analyze(kResetSync, "create_clock -name clk_b -period 10 [get_ports clk_b]\n");
     CHECK(r.cdc->stats.resetSynchronizers == 1);
@@ -631,6 +814,209 @@ TEST_CASE("CDC-006 negative: reset synchronizer recognized", "[CDC-006][reset]")
     CHECK(noteContains(p, "1 register(s)")); // q is protected
     CHECK(p.hits.empty());
     CHECK(p.status == AnalysisStatus::Safe);
+}
+
+TEST_CASE("Reset output taps use the required depth and retain a failing upper-bit chain", "[CDC-006][reset]") {
+    const auto tap = GENERATE(0u, 1u, 2u, 3u, 4u, 5u);
+    const auto minimum = GENERATE(1u, 2u, 3u);
+    CAPTURE(tap, minimum);
+    auto rtl = std::string(R"(module top(input clk, rst_n, output release_n);
+        reg [5:0] stages;
+        always @(posedge clk or negedge rst_n)
+            if (!rst_n) stages <= 6'b0;
+            else stages <= {stages[4:3],1'b1,stages[1:0],1'b1};
+        assign release_n = stages[TAP];
+    endmodule)");
+    rtl.replace(rtl.find("TAP"), 3, std::to_string(tap));
+    CdcOptions options;
+    options.minSyncStages = minimum;
+    const auto run = analyze(rtl, "create_clock -name clk -period 10 [get_ports clk]\n", options);
+    REQUIRE(run.cdc->paths.size() == 1);
+    const auto& path = run.cdc->paths.front();
+    REQUIRE(path.syncType == SyncType::ResetSync);
+    CHECK(path.syncStages == 3);
+    const bool early = tap % 3 + 1 < minimum;
+    CHECK(hasHit(path, "CDC-006") == early);
+    CHECK_FALSE(hasHit(path, "CDC-002"));
+    CHECK(path.syncStatus == (early ? SyncStatus::StructureRecognized : SyncStatus::NecessaryConditionsVerified));
+    CHECK(path.status == (early ? AnalysisStatus::Violation : AnalysisStatus::Safe));
+    if (early) {
+        CHECK(noteContains(path, "top-level output 'top.release_n'"));
+        CHECK(std::ranges::find(path.syncRegisters, tap < 3 ? "top.stages[0]" : "top.stages[3]") != path.syncRegisters.end());
+    }
+}
+
+TEST_CASE("Reset output logic checks actual stage bits across a non-contiguous dependency", "[CDC-006][reset]") {
+    const auto early = GENERATE(false, true);
+    auto rtl = std::string(R"(module top(input clk, rst_n, output release_n);
+        reg [5:0] stages;
+        always @(posedge clk or negedge rst_n)
+            if (!rst_n) stages <= 6'b0;
+            else stages <= {stages[4:3],1'b1,stages[1:0],1'b1};
+        assign release_n = stages[TAP] ^ stages[5];
+    endmodule)");
+    rtl.replace(rtl.find("TAP"), 3, early ? "0" : "2");
+    const auto run = analyze(rtl, "create_clock -name clk -period 10 [get_ports clk]\n");
+    REQUIRE(run.cdc->paths.size() == 1);
+    const auto& path = run.cdc->paths.front();
+    CHECK(hasHit(path, "CDC-006") == early);
+    CHECK(path.status == (early ? AnalysisStatus::Violation : AnalysisStatus::Safe));
+}
+
+TEST_CASE("Reset groups retain a failing packed member after a passing scalar stage", "[CDC-006][reset]") {
+    const auto keepTail = GENERATE(false, true);
+    auto rtl = std::string(R"(module top(input clk, rst_n, output release_n);
+        reg seed;
+        reg [1:0] stages;
+        reg tail;
+        always @(posedge clk or negedge rst_n)
+            if (!rst_n) begin seed<=0; stages<=0; tail<=0; end
+            else begin seed<=1; stages<={1'b1,seed}; tail<=stages[1]; end
+        assign release_n = stages[1];
+    endmodule)");
+    if (keepTail) {
+        rtl.replace(rtl.find("output release_n"), std::string_view("output release_n").size(), "output release_n, last_n");
+        rtl.insert(rtl.find("endmodule"), "assign last_n=tail;\n");
+    }
+    const auto run = analyze(rtl, "create_clock -name clk -period 10 [get_ports clk]\n");
+    REQUIRE(run.cdc->paths.size() == (keepTail ? 2 : 1));
+    for (const auto& path : run.cdc->paths) {
+        CAPTURE(path.dstName, keepTail);
+        CHECK(path.syncType == SyncType::ResetSync);
+        CHECK(hasHit(path, "CDC-006"));
+        CHECK(path.status == AnalysisStatus::Violation);
+        CHECK(noteContains(path, "top-level output 'top.release_n'"));
+    }
+}
+
+TEST_CASE("Packed reset outputs retain unknown release values without flagging a constant output", "[CDC-006][reset]") {
+    const auto release = GENERATE("1'b0", "1'bx", "1'bz");
+    auto rtl = std::string(R"(module top(input clk, rst_n, output release_n);
+        reg seed;
+        reg [1:0] stages;
+        always @(posedge clk or negedge rst_n)
+            if (!rst_n) begin seed<=0; stages<=0; end
+            else begin seed<=1; stages<={VALUE,seed}; end
+        assign release_n = stages[1];
+    endmodule)");
+    rtl.replace(rtl.find("VALUE"), 5, release);
+    const auto run = analyze(rtl, "create_clock -name clk -period 10 [get_ports clk]\n");
+    REQUIRE(run.cdc->paths.size() == 1);
+    const auto& path = run.cdc->paths.front();
+    const bool unknown = std::string_view(release) != "1'b0";
+    CHECK(path.status == (unknown ? AnalysisStatus::Violation : AnalysisStatus::Safe));
+    CHECK(hasHit(path, "CDC-006") == unknown);
+    CHECK(path.unverified.empty() == !unknown);
+}
+
+TEST_CASE("A large internal reset bank retains an isolated exposed stage", "[CDC-006][reset]") {
+    const auto exposed = GENERATE(false, true);
+    auto rtl = std::string(R"(module top(input clk,rst_n,input [6:0] addr,output reg q,output early);
+        reg [127:0] bank;
+        always @(posedge clk or negedge rst_n)
+            if (!rst_n) bank <= 128'b0;
+            else bank <= {128{1'b1}};
+        always @(posedge clk) q <= bank[addr];
+        assign early = EARLY;
+    endmodule)");
+    rtl.replace(rtl.find("EARLY"), 5, exposed ? "bank[73]" : "1'b0");
+    const auto run = analyze(rtl, "create_clock -name clk -period 10 [get_ports clk]\n"
+                                  "set_input_delay -clock clk 0 [get_ports addr]\n");
+    REQUIRE(run.cdc->paths.size() == 1);
+    const auto& path = run.cdc->paths.front();
+    CHECK(hasHit(path, "CDC-006"));
+    CHECK(path.status == (exposed ? AnalysisStatus::Violation : AnalysisStatus::PotentialRisk));
+    if (exposed) {
+        CHECK(path.syncType == SyncType::ResetSync);
+        CHECK(path.syncStages == 1);
+        CHECK(path.syncRegisters == std::vector<std::string>{"top.bank[73]"});
+        CHECK(noteContains(path, "top-level output 'top.early'"));
+    }
+}
+
+TEST_CASE("A reset chain covers only its actual asynchronously loaded register bits", "[CDC-006][reset]") {
+    const auto mode = GENERATE("chain", "data", "zero", "hold", "unreset", "scalar-first");
+    const auto clockedReset = GENERATE(false, true);
+    const auto shifted = GENERATE(false, true);
+    CAPTURE(mode, clockedReset, shifted);
+    std::string rtl = R"(module top(input clk,reset_clk,rst_n,d,output release_n,q);
+        reg [2:0] stages;
+        always @(posedge clk or negedge rst_n)
+            if (!rst_n) stages <= RESET; else stages <= {UPPER,stages[0],1'b1};
+        assign release_n=stages[1];assign q=stages[2];
+    endmodule)";
+    const std::string_view kind(mode);
+    const auto upper = kind == "chain" ? "stages[1]" : kind == "zero" ? "1'b0" : kind == "hold" ? "stages[2]" : "d";
+    rtl.replace(rtl.find("UPPER"), 5, upper);
+    rtl.replace(rtl.find("RESET"), 5, kind == "unreset" ? "{stages[2],2'b0}" : "3'b0");
+    if (kind == "scalar-first")
+        rtl = R"(module top(input clk,reset_clk,rst_n,d,output release_n,q);
+            reg seed;reg [1:0] stages;
+            always @(posedge clk or negedge rst_n)
+                if(!rst_n)begin seed<=0;stages<=0;end
+                else begin seed<=1;stages<={d,seed};end
+            assign release_n=stages[0];assign q=stages[1];
+        endmodule)";
+    if (shifted) {
+        const auto replace = [&](std::string_view before, std::string_view after) {
+            std::size_t offset = 0;
+            while ((offset = rtl.find(before, offset)) != std::string::npos) {
+                rtl.replace(offset, before.size(), after);
+                offset += after.size();
+            }
+        };
+        if (kind == "scalar-first") {
+            replace("[1:0]", "[7:6]");
+            replace("stages[1]", "stages[7]");
+            replace("stages[0]", "stages[6]");
+        }
+        else {
+            replace("[2:0]", "[5:3]");
+            replace("stages[2]", "stages[5]");
+            replace("stages[1]", "stages[4]");
+            replace("stages[0]", "stages[3]");
+        }
+    }
+    auto sdc = std::string("create_clock -name B -period 10 [get_ports clk]\n"
+                          "set_input_delay -clock B 0 [get_ports d]\n");
+    if (clockedReset)
+        sdc += "create_clock -name A -period 13 [get_ports reset_clk]\n"
+               "set_input_delay -clock A 0 [get_ports rst_n]\n"
+               "set_clock_groups -asynchronous -group A -group B\n";
+    auto run = analyze(rtl, sdc);
+    REQUIRE(run.cdc->paths.size() == (kind == "unreset" && clockedReset ? 2 : 1));
+    const auto reset = std::ranges::find_if(run.cdc->paths, [](const auto& p) { return p.pin == Pin::AsyncReset; });
+    REQUIRE(reset != run.cdc->paths.end());
+    const auto& path = *reset;
+    if (kind == "unreset") {
+        // Partial reset assignment becomes an independent asynchronous enable
+        // on the unaffected bit. Keep its existing CDC/coverage warning.
+        if (clockedReset)
+            CHECK(std::ranges::any_of(run.cdc->paths, [](const auto& p) {
+                return hasHit(p, "CDC-001") && !hasHit(p, "CDC-006");
+            }));
+        else
+            CHECK(run.cdc->stats.excludedNoDomainSources > 0);
+    }
+    const bool partial = kind == "data" || kind == "scalar-first";
+    CHECK(path.syncType == SyncType::ResetSync);
+    CHECK(hasHit(path, "CDC-006") == partial);
+    CHECK(path.status == (partial ? (clockedReset ? AnalysisStatus::Violation : AnalysisStatus::PotentialRisk)
+                                 : AnalysisStatus::Safe));
+    CHECK(path.unverified.empty());
+    if (partial) {
+        const auto missing = kind == "scalar-first" ? (shifted ? 7 : 1) : (shifted ? 5 : 2);
+        CHECK(noteContains(path, "top.stages[" + std::to_string(missing) + "]"));
+        CHECK(path.syncStatus == SyncStatus::StructureRecognized);
+        WaiverRecord waiver;
+        waiver.id="WORD-REVIEW";
+        waiver.rule="CDC-006";
+        waiver.destination="top.*";
+        CollectingDiagnosticSink sink;
+        rules::applyWaivers({waiver}, *run.cdc, "2026-12-10", sink);
+        CHECK(path.status == AnalysisStatus::Safe);
+        CHECK(run.cdc->stats.waivedHits == 1);
+    }
 }
 
 TEST_CASE("CDC-006 positive: external reset used directly", "[CDC-006][reset]") {
@@ -726,6 +1112,28 @@ TEST_CASE("CDC-007 without clock periods needs review", "[CDC-007]") {
     CHECK(p.hits.front().status == AnalysisStatus::NeedsReview);
 }
 
+TEST_CASE("CDC-007 cannot clear a pulse using an impossible destination period", "[CDC-007]") {
+    const auto result = analyze(R"(
+        module top(input clk_a, ref_clk, x, z, output reg s2);
+          reg divided = 0, p, s1;
+          always @(posedge ref_clk) divided <= ~divided;
+          always @(posedge clk_a) p <= x & ~z;
+          always @(posedge divided) begin s1 <= p; s2 <= s1; end
+        endmodule
+    )", R"(
+        create_clock -name clk_a -period 40 [get_ports clk_a]
+        create_clock -name ref -period 20 [get_ports ref_clk]
+        create_clock -name clk_b -period 20 [get_pins divided_reg/Q]
+        set_clock_groups -asynchronous -group clk_a -group clk_b
+    )");
+    const auto& path = result.path("top.p", "top.s1");
+    CHECK(path.sourceMayPulse);
+    CHECK(path.relation == clock::ClockRelation::Asynchronous);
+    const auto hit = std::ranges::find(path.hits, "CDC-007", &RuleHit::ruleId);
+    REQUIRE(hit != path.hits.end());
+    CHECK(hit->status == AnalysisStatus::NeedsReview);
+}
+
 TEST_CASE("CDC-007 negative: slow source, level with hold, toggle, copied input", "[CDC-007]") {
     CHECK(analyze(kPulse, clocks("20", "8")).hits("CDC-007") == 0);
     // A register with an enable holds its value.
@@ -799,6 +1207,27 @@ TEST_CASE("CDC-008 needs review when the bits are never read together", "[CDC-00
     CHECK(p.status == AnalysisStatus::NeedsReview);
 }
 
+TEST_CASE("CDC-008 top-level read distinguishes source bits from duplicate chains", "[CDC-008][CDC-005]") {
+    auto r = analyze(R"(
+module top(input clk_a, clk_b, input [1:0] d, output compare, separate);
+    reg [1:0] source;
+    reg a1,a2,b1,b2,c1,c2;
+    always @(posedge clk_a) source <= d;
+    always @(posedge clk_b) begin
+        a1 <= source[0]; a2 <= a1;
+        b1 <= source[0]; b2 <= b1;
+        c1 <= source[1]; c2 <= c1;
+    end
+    assign compare = a2 ^ b2;
+    assign separate = c2;
+endmodule
+)");
+    CHECK(r.hits("CDC-008") == 3);
+    CHECK(r.hits("CDC-005") == 2);
+    for (const auto& p : r.cdc->paths)
+        CHECK_FALSE(p.bitsCombined);
+}
+
 TEST_CASE("CDC-008 negative: Gray-coded value, one bit synchronized twice", "[CDC-008]") {
     auto gray = analyze("module top(input clk_a, input clk_b, output reg [3:0] y);\n"
                         "  reg [3:0] bin, gray, s1, s2;\n"
@@ -827,7 +1256,7 @@ TEST_CASE("CDC-009 positive: logic mixes two foreign clock domains before a sync
                      "  always @(posedge clk_a) a <= x;\n"
                      "  always @(posedge clk_c) c <= z;\n"
                      "  always @(posedge clk_b) begin s1 <= a | c; s2 <= s1; end\n"
-                     "  assign y = s2;\n"
+                        "  assign y = s2 ^ {4{^s2}};\n"
                      "endmodule\n",
                      kAsync3);
     const auto& p = r.path("top.a", "top.s1");
@@ -1000,7 +1429,10 @@ TEST_CASE("Toggle vector: independent event bits are not a multi-bit value", "[c
     const auto& p = r.path("top.t", "top.s1");
     CHECK(p.width == 2);
     CHECK(p.syncType == SyncType::Toggle);
-    CHECK(p.unverified.empty());
+    CHECK(p.syncStatus == SyncStatus::ProtocolUnverified);
+    CHECK(p.status == AnalysisStatus::NeedsReview);
+    REQUIRE(p.unverified.size() == 1);
+    CHECK(p.unverified.front().find("minimum event spacing") != std::string::npos);
     CHECK(r.hits("CDC-008") == 0);
 }
 
@@ -1115,5 +1547,36 @@ TEST_CASE("CDC-005 through a memory: wide memories keep the label union", "[CDC-
         auto n = analyze(design(depth, false), kAsync3);
         CHECK(n.hits("CDC-005") == 0);
         CHECK(n.cdc->stats.reconvergencePoints == 0);
+    }
+}
+
+TEST_CASE("FIFO structure scopes separate neighboring names and preserve outside synchronizers", "[cdc][fifo]") {
+    for (const bool reverse : {false, true}) {
+        CAPTURE(reverse);
+        auto source = frameFifo(true);
+        const std::string a = "fifo a_fifo (.clk_a(clk_b), .clk_b(clk_a), .din(din), .we(we), .last(last), .re(re), .dout(), .st());\n";
+        const std::string b = "fifo u_fifo_more (.clk_a(clk_a), .clk_b(clk_b), .din(din), .we(we), .last(last), .re(re), .dout(), .st());\n";
+        source.insert(source.rfind("endmodule"), reverse ? b + a : a + b);
+        const auto result = analyze(source);
+        std::vector<std::size_t> fifoIds;
+        for (const auto* scope : {"top.u_fifo.", "top.a_fifo.", "top.u_fifo_more."}) {
+            const auto& memory = result.path(std::string(scope) + "mem", std::string(scope) + "dout");
+            REQUIRE(memory.syncType == SyncType::AsyncFifo);
+            REQUIRE(memory.structure < result.cdc->structures.size());
+            CHECK(std::ranges::find(fifoIds, memory.structure) == fifoIds.end());
+            fifoIds.push_back(memory.structure);
+            const auto* structure = structureOf(result, memory);
+            REQUIRE(structure);
+            for (const auto id : structure->paths) {
+                CHECK(result.cdc->paths.at(id).srcName.starts_with(scope));
+                CHECK(result.cdc->paths.at(id).dstName.starts_with(scope));
+            }
+            for (const auto& path : result.cdc->paths)
+                if (path.srcName.starts_with(scope) && path.dstName.starts_with(scope))
+                    CHECK(path.structure == memory.structure);
+        }
+        const auto& independent = result.path("top.xa", "top.x1");
+        CHECK(std::ranges::find(fifoIds, independent.structure) == fifoIds.end());
+        CHECK(result.hits("CDC-005") == 2);
     }
 }

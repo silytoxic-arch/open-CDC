@@ -24,6 +24,9 @@ public:
     void update(std::string_view, double) override {}
 };
 
+/// Unwinds a worker's unfinished operation to its cancellation boundary.
+struct OperationCancelled {};
+
 /// Cooperative cancellation flag shared between the caller and the engine.
 class CancellationToken {
 public:
@@ -33,6 +36,11 @@ public:
 
     void cancel() noexcept { cancelled_.store(true, std::memory_order_relaxed); }
     [[nodiscard]] bool cancelled() const noexcept { return cancelled_.load(std::memory_order_relaxed); }
+
+    void checkpoint() const {
+        if (cancelled())
+            throw OperationCancelled{};
+    }
 
 private:
     std::atomic<bool> cancelled_{false};

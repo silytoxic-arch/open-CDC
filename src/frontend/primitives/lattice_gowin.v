@@ -11,7 +11,11 @@ module EHXPLLL #(parameter CLKI_DIV = 1, parameter CLKFB_DIV = 1, parameter CLKO
                  parameter CLKOP_ENABLE = "ENABLED", parameter CLKOS_ENABLE = "DISABLED",
                  parameter CLKOS2_ENABLE = "DISABLED", parameter CLKOS3_ENABLE = "DISABLED",
                  parameter FEEDBK_PATH = "CLKOP", parameter CLKOP_CPHASE = 0, parameter CLKOP_FPHASE = 0,
-                 parameter real FREQUENCY_PIN_CLKI = 0.0)
+                 parameter real FREQUENCY_PIN_CLKI = 0.0,
+                 parameter OUTDIVIDER_MUXA = "DIVA", parameter OUTDIVIDER_MUXB = "DIVB",
+                 parameter OUTDIVIDER_MUXC = "DIVC", parameter OUTDIVIDER_MUXD = "DIVD",
+                 parameter PLLRST_ENA = "DISABLED", parameter STDBY_ENABLE = "DISABLED",
+                 parameter INTFB_WAKE = "DISABLED", parameter DPHASE_SOURCE = "DISABLED")
                 (input CLKI, input CLKFB, input PHASESEL1, input PHASESEL0, input PHASEDIR, input PHASESTEP,
                  input PHASELOADREG, input STDBY, input PLLWAKESYNC, input RST, input ENCLKOP, input ENCLKOS,
                  input ENCLKOS2, input ENCLKOS3, output CLKOP, output CLKOS, output CLKOS2, output CLKOS3,
@@ -22,13 +26,26 @@ module EHXPLLL #(parameter CLKI_DIV = 1, parameter CLKFB_DIV = 1, parameter CLKO
                            : (FEEDBK_PATH == "CLKOS3" || FEEDBK_PATH == "INT_OS3") ? CLKOS3_DIV
                                                                                    : CLKOP_DIV;
     localparam real VCO = (1.0 * CLKI_DIV) / (1.0 * CLKFB_DIV * FBD); // period ratio of the VCO
-    (* OPENCDC_CLOCK_PIN = "CLKOP", OPENCDC_CLOCK_RATIO = VCO * CLKOP_DIV, OPENCDC_CLOCK_INPUT_PERIOD = INP *)
+    localparam VALID_OP = CLKOP_ENABLE == "ENABLED" && OUTDIVIDER_MUXA == "DIVA" && CLKOP_DIV > 0;
+    localparam VALID_OS = CLKOS_ENABLE == "ENABLED" && OUTDIVIDER_MUXB == "DIVB" && CLKOS_DIV > 0;
+    localparam VALID_OS2 = CLKOS2_ENABLE == "ENABLED" && OUTDIVIDER_MUXC == "DIVC" && CLKOS2_DIV > 0;
+    localparam VALID_OS3 = CLKOS3_ENABLE == "ENABLED" && OUTDIVIDER_MUXD == "DIVD" && CLKOS3_DIV > 0;
+    // The LPF ancestry check additionally verifies the external loop in the netlist.
+    localparam STATIC_LOOP = CLKI_DIV > 0 && CLKFB_DIV > 0 && PLLRST_ENA == "DISABLED" &&
+                            STDBY_ENABLE == "DISABLED" && INTFB_WAKE == "DISABLED" && DPHASE_SOURCE == "DISABLED" &&
+                            ((FEEDBK_PATH == "CLKOP" && VALID_OP) || (FEEDBK_PATH == "CLKOS" && VALID_OS) ||
+                             (FEEDBK_PATH == "CLKOS2" && VALID_OS2) || (FEEDBK_PATH == "CLKOS3" && VALID_OS3));
+    (* OPENCDC_CLOCK_PIN = "CLKOP", OPENCDC_CLOCK_RATIO = VCO * CLKOP_DIV, OPENCDC_CLOCK_INPUT_PERIOD = INP,
+       OPENCDC_ECP5_LPF_FEEDBACK = STATIC_LOOP && VALID_OP ? FEEDBK_PATH : "" *)
     reg op = 1'b0;
-    (* OPENCDC_CLOCK_PIN = "CLKOS", OPENCDC_CLOCK_RATIO = VCO * CLKOS_DIV, OPENCDC_CLOCK_INPUT_PERIOD = INP *)
+    (* OPENCDC_CLOCK_PIN = "CLKOS", OPENCDC_CLOCK_RATIO = VCO * CLKOS_DIV, OPENCDC_CLOCK_INPUT_PERIOD = INP,
+       OPENCDC_ECP5_LPF_FEEDBACK = STATIC_LOOP && VALID_OS ? FEEDBK_PATH : "" *)
     reg os = 1'b0;
-    (* OPENCDC_CLOCK_PIN = "CLKOS2", OPENCDC_CLOCK_RATIO = VCO * CLKOS2_DIV, OPENCDC_CLOCK_INPUT_PERIOD = INP *)
+    (* OPENCDC_CLOCK_PIN = "CLKOS2", OPENCDC_CLOCK_RATIO = VCO * CLKOS2_DIV, OPENCDC_CLOCK_INPUT_PERIOD = INP,
+       OPENCDC_ECP5_LPF_FEEDBACK = STATIC_LOOP && VALID_OS2 ? FEEDBK_PATH : "" *)
     reg os2 = 1'b0;
-    (* OPENCDC_CLOCK_PIN = "CLKOS3", OPENCDC_CLOCK_RATIO = VCO * CLKOS3_DIV, OPENCDC_CLOCK_INPUT_PERIOD = INP *)
+    (* OPENCDC_CLOCK_PIN = "CLKOS3", OPENCDC_CLOCK_RATIO = VCO * CLKOS3_DIV, OPENCDC_CLOCK_INPUT_PERIOD = INP,
+       OPENCDC_ECP5_LPF_FEEDBACK = STATIC_LOOP && VALID_OS3 ? FEEDBK_PATH : "" *)
     reg os3 = 1'b0;
     always @(posedge CLKI) begin op <= ~op; os <= ~os; os2 <= ~os2; os3 <= ~os3; end
     assign CLKOP = op;
@@ -371,11 +388,11 @@ endmodule
 // ---- Lattice constants and configuration ports ---------------------------
 
 // VHI / VLO: constant 1 / 0 (the "scuba" constants of IPexpress and Clarity modules)
-module VHI (output Z);
+module VHI ((* OPENCDC_CONSTANT_OUTPUT = 1 *) output Z);
     assign Z = 1'b1;
 endmodule
 
-module VLO (output Z);
+module VLO ((* OPENCDC_CONSTANT_OUTPUT = 1 *) output Z);
     assign Z = 1'b0;
 endmodule
 
@@ -399,6 +416,19 @@ module ODDRX1F (input D0, input D1, input SCLK, input RST, output Q);
         if (RST) begin r0 <= 1'b0; r1 <= 1'b0; end
         else begin r0 <= D0; r1 <= D1; end
     assign Q = SCLK ? r0 : r1;
+endmodule
+
+// MachXO2/MachXO3L generic DDR x1 output. Both data inputs are sampled
+// on the rising edge. The second sample transfers on the falling edge.
+module ODDRXE #(parameter GSR = "ENABLED") (input D0, input D1, input SCLK, input RST, output Q);
+    reg q_pos, d1_pos, q_neg;
+    always @(posedge SCLK or posedge RST)
+        if (RST) begin q_pos <= 1'b0; d1_pos <= 1'b0; end
+        else begin q_pos <= D0; d1_pos <= D1; end
+    always @(negedge SCLK or posedge RST)
+        if (RST) q_neg <= 1'b0;
+        else q_neg <= d1_pos;
+    assign Q = SCLK ? q_pos : q_neg;
 endmodule
 
 // MachXO2/XO3 true dual-port 9 kbit RAM (EBR): port A on CLKA, port B on CLKB, per-port write
@@ -490,6 +520,177 @@ module DP16KD #(parameter DATA_WIDTH_A = 18, parameter DATA_WIDTH_B = 18,
     always @(posedge CLKB) if (CEB) dob <= mem_a[adb] ^ mem_b[adb];
     assign {DOA17, DOA16, DOA15, DOA14, DOA13, DOA12, DOA11, DOA10, DOA9, DOA8, DOA7, DOA6, DOA5, DOA4, DOA3, DOA2, DOA1, DOA0} = doa;
     assign {DOB17, DOB16, DOB15, DOB14, DOB13, DOB12, DOB11, DOB10, DOB9, DOB8, DOB7, DOB6, DOB5, DOB4, DOB3, DOB2, DOB1, DOB0} = dob;
+endmodule
+
+// ECP5 CMOS input buffer and fixed I/O delay. Both preserve the digital signal
+// for CDC analysis; pad and delay-cell propagation times are checked by STA.
+module IB (input I, output O);
+    assign O = I;
+endmodule
+
+module DELAYG #(parameter DEL_MODE = "USER_DEFINED", parameter DEL_VALUE = 0)
+              (input A, output Z);
+    assign Z = A;
+endmodule
+
+// ECP5 pseudo-dual-port EBR: 512 x 36 on the write port, with 9-bit byte lanes.
+// The read port has its own clock and a separate optional output register.
+module PDPW16KD #(parameter DATA_WIDTH_W = 36, parameter DATA_WIDTH_R = 36,
+                  parameter REGMODE = "NOREG", parameter RESETMODE = "SYNC",
+                  parameter ASYNC_RESET_RELEASE = "SYNC", parameter GSR = "ENABLED",
+                  parameter CSDECODE_W = "0b000", parameter CSDECODE_R = "0b000",
+                  parameter INIT_DATA = "STATIC",
+    parameter INITVAL_00 = 0, parameter INITVAL_01 = 0, parameter INITVAL_02 = 0, parameter INITVAL_03 = 0, parameter INITVAL_04 = 0, parameter INITVAL_05 = 0,
+    parameter INITVAL_06 = 0, parameter INITVAL_07 = 0, parameter INITVAL_08 = 0, parameter INITVAL_09 = 0, parameter INITVAL_0A = 0, parameter INITVAL_0B = 0,
+    parameter INITVAL_0C = 0, parameter INITVAL_0D = 0, parameter INITVAL_0E = 0, parameter INITVAL_0F = 0, parameter INITVAL_10 = 0, parameter INITVAL_11 = 0,
+    parameter INITVAL_12 = 0, parameter INITVAL_13 = 0, parameter INITVAL_14 = 0, parameter INITVAL_15 = 0, parameter INITVAL_16 = 0, parameter INITVAL_17 = 0,
+    parameter INITVAL_18 = 0, parameter INITVAL_19 = 0, parameter INITVAL_1A = 0, parameter INITVAL_1B = 0, parameter INITVAL_1C = 0, parameter INITVAL_1D = 0,
+    parameter INITVAL_1E = 0, parameter INITVAL_1F = 0, parameter INITVAL_20 = 0, parameter INITVAL_21 = 0, parameter INITVAL_22 = 0, parameter INITVAL_23 = 0,
+    parameter INITVAL_24 = 0, parameter INITVAL_25 = 0, parameter INITVAL_26 = 0, parameter INITVAL_27 = 0, parameter INITVAL_28 = 0, parameter INITVAL_29 = 0,
+    parameter INITVAL_2A = 0, parameter INITVAL_2B = 0, parameter INITVAL_2C = 0, parameter INITVAL_2D = 0, parameter INITVAL_2E = 0, parameter INITVAL_2F = 0,
+    parameter INITVAL_30 = 0, parameter INITVAL_31 = 0, parameter INITVAL_32 = 0, parameter INITVAL_33 = 0, parameter INITVAL_34 = 0, parameter INITVAL_35 = 0,
+    parameter INITVAL_36 = 0, parameter INITVAL_37 = 0, parameter INITVAL_38 = 0, parameter INITVAL_39 = 0, parameter INITVAL_3A = 0, parameter INITVAL_3B = 0,
+    parameter INITVAL_3C = 0, parameter INITVAL_3D = 0, parameter INITVAL_3E = 0, parameter INITVAL_3F = 0) (
+    input DI0, DI1, DI2, DI3, DI4, DI5, DI6, DI7, DI8,
+    input DI9, DI10, DI11, DI12, DI13, DI14, DI15, DI16, DI17,
+    input DI18, DI19, DI20, DI21, DI22, DI23, DI24, DI25, DI26,
+    input DI27, DI28, DI29, DI30, DI31, DI32, DI33, DI34, DI35,
+    input ADW0, ADW1, ADW2, ADW3, ADW4, ADW5, ADW6, ADW7, ADW8,
+    input BE0, BE1, BE2, BE3, CEW, CLKW, CSW0, CSW1, CSW2,
+    input ADR0, ADR1, ADR2, ADR3, ADR4, ADR5, ADR6, ADR7, ADR8,
+    input ADR9, ADR10, ADR11, ADR12, ADR13,
+    input CER, OCER, CLKR, CSR0, CSR1, CSR2, RST,
+    output DO0, DO1, DO2, DO3, DO4, DO5, DO6, DO7, DO8,
+    output DO9, DO10, DO11, DO12, DO13, DO14, DO15, DO16, DO17,
+    output DO18, DO19, DO20, DO21, DO22, DO23, DO24, DO25, DO26,
+    output DO27, DO28, DO29, DO30, DO31, DO32, DO33, DO34, DO35
+);
+    function [2:0] chip_select(input [23:0] code);
+        chip_select = {code[23:16] == "1", code[15:8] == "1", code[7:0] == "1"};
+    endfunction
+
+    function valid_chip_select(input [39:0] code);
+        valid_chip_select = (code[39:24] == "0b" || code[39:24] == 0)
+            && (code[23:16] == "0" || code[23:16] == "1")
+            && (code[15:8] == "0" || code[15:8] == "1")
+            && (code[7:0] == "0" || code[7:0] == "1");
+    endfunction
+
+    // Accept a numeric zero or Diamond's hexadecimal string for an empty
+    // initialization block. A preset image changes the modeled data.
+    function zero_init(input [655:0] value);
+        integer digits;
+        reg suffix_is_zero;
+        begin
+            zero_init = value === 0;
+            suffix_is_zero = 1'b1;
+            if (!zero_init) begin
+                for (digits = 1; digits <= 80; digits = digits + 1) begin
+                    suffix_is_zero = suffix_is_zero && value[8*(digits-1) +: 8] === "0";
+                    if (suffix_is_zero && ((value >> (8*digits)) === "0x" ||
+                                           (value >> (8*digits)) === "0X"))
+                        zero_init = 1'b1;
+                end
+            end
+        end
+    endfunction
+
+    localparam ZERO_INITIALIZATION = INIT_DATA == "STATIC" &&
+        zero_init(INITVAL_00) && zero_init(INITVAL_01) && zero_init(INITVAL_02) && zero_init(INITVAL_03) &&
+        zero_init(INITVAL_04) && zero_init(INITVAL_05) && zero_init(INITVAL_06) && zero_init(INITVAL_07) &&
+        zero_init(INITVAL_08) && zero_init(INITVAL_09) && zero_init(INITVAL_0A) && zero_init(INITVAL_0B) &&
+        zero_init(INITVAL_0C) && zero_init(INITVAL_0D) && zero_init(INITVAL_0E) && zero_init(INITVAL_0F) &&
+        zero_init(INITVAL_10) && zero_init(INITVAL_11) && zero_init(INITVAL_12) && zero_init(INITVAL_13) &&
+        zero_init(INITVAL_14) && zero_init(INITVAL_15) && zero_init(INITVAL_16) && zero_init(INITVAL_17) &&
+        zero_init(INITVAL_18) && zero_init(INITVAL_19) && zero_init(INITVAL_1A) && zero_init(INITVAL_1B) &&
+        zero_init(INITVAL_1C) && zero_init(INITVAL_1D) && zero_init(INITVAL_1E) && zero_init(INITVAL_1F) &&
+        zero_init(INITVAL_20) && zero_init(INITVAL_21) && zero_init(INITVAL_22) && zero_init(INITVAL_23) &&
+        zero_init(INITVAL_24) && zero_init(INITVAL_25) && zero_init(INITVAL_26) && zero_init(INITVAL_27) &&
+        zero_init(INITVAL_28) && zero_init(INITVAL_29) && zero_init(INITVAL_2A) && zero_init(INITVAL_2B) &&
+        zero_init(INITVAL_2C) && zero_init(INITVAL_2D) && zero_init(INITVAL_2E) && zero_init(INITVAL_2F) &&
+        zero_init(INITVAL_30) && zero_init(INITVAL_31) && zero_init(INITVAL_32) && zero_init(INITVAL_33) &&
+        zero_init(INITVAL_34) && zero_init(INITVAL_35) && zero_init(INITVAL_36) && zero_init(INITVAL_37) &&
+        zero_init(INITVAL_38) && zero_init(INITVAL_39) && zero_init(INITVAL_3A) && zero_init(INITVAL_3B) &&
+        zero_init(INITVAL_3C) && zero_init(INITVAL_3D) && zero_init(INITVAL_3E) && zero_init(INITVAL_3F);
+
+    localparam VALID_READ_WIDTH = DATA_WIDTH_R == 36 || DATA_WIDTH_R == 18 || DATA_WIDTH_R == 9
+                              || DATA_WIDTH_R == 4 || DATA_WIDTH_R == 2 || DATA_WIDTH_R == 1;
+    localparam VALID_RESET = RESETMODE == "SYNC" || (RESETMODE == "ASYNC" && ASYNC_RESET_RELEASE == "ASYNC");
+
+    generate if (!ZERO_INITIALIZATION) begin : unsupported_initialization
+        opencdc_unsupported_ecp5_pdpw16kd_initialization configuration();
+    end else if (DATA_WIDTH_W == 36 && VALID_READ_WIDTH && VALID_RESET
+                 && (REGMODE == "NOREG" || REGMODE == "OUTREG")
+                 && valid_chip_select(CSDECODE_W) && valid_chip_select(CSDECODE_R)) begin : ram
+        wire [35:0] data_in = {DI35, DI34, DI33, DI32, DI31, DI30, DI29, DI28, DI27,
+                    DI26, DI25, DI24, DI23, DI22, DI21, DI20, DI19, DI18,
+                    DI17, DI16, DI15, DI14, DI13, DI12, DI11, DI10, DI9,
+                    DI8, DI7, DI6, DI5, DI4, DI3, DI2, DI1, DI0};
+        wire [8:0] write_address = {ADW8, ADW7, ADW6, ADW5, ADW4, ADW3, ADW2, ADW1, ADW0};
+        wire [13:0] read_address = {ADR13, ADR12, ADR11, ADR10, ADR9, ADR8, ADR7, ADR6, ADR5,
+                    ADR4, ADR3, ADR2, ADR1, ADR0};
+        wire [3:0] byte_enable = {BE3, BE2, BE1, BE0};
+        wire write_selected = CEW && {CSW2, CSW1, CSW0} == chip_select(CSDECODE_W[23:0]);
+        wire read_selected = CER && {CSR2, CSR1, CSR0} == chip_select(CSDECODE_R[23:0]);
+
+        wire [35:0] word;
+        for (genvar lane = 0; lane < 4; lane = lane + 1) begin : bytes
+            reg [8:0] storage [0:511];
+            always @(posedge CLKW)
+                if (write_selected && byte_enable[lane])
+                    storage[write_address] <= data_in[9*lane +: 9];
+            assign word[9*lane +: 9] = storage[read_address[13:5]];
+        end
+
+        wire [DATA_WIDTH_R-1:0] read_data;
+        if (DATA_WIDTH_R == 36) begin : whole_word
+            // The two 18-bit halves are exchanged at the primitive's Q pins.
+            assign read_data = {word[17:0], word[35:18]};
+        end else if (DATA_WIDTH_R == 18) begin : half_word
+            assign read_data = read_address[4] ? word[35:18] : word[17:0];
+        end else if (DATA_WIDTH_R == 9) begin : parity_byte
+            assign read_data = word[9*read_address[4:3] +: 9];
+        end else begin : narrow_word
+            // Widths 1, 2 and 4 address the 32 data bits without their parity bits.
+            localparam ADDRESS_SHIFT = DATA_WIDTH_R == 4 ? 2 : DATA_WIDTH_R == 2 ? 1 : 0;
+            wire [31:0] payload = {word[34:27], word[25:18], word[16:9], word[7:0]};
+            assign read_data = payload[DATA_WIDTH_R*read_address[4:ADDRESS_SHIFT] +: DATA_WIDTH_R];
+        end
+
+        reg [DATA_WIDTH_R-1:0] captured;
+        if (RESETMODE == "ASYNC") begin : async_capture
+            always @(posedge CLKR or posedge RST)
+                if (RST) captured <= 0;
+                else if (read_selected) captured <= read_data;
+        end else begin : sync_capture
+            always @(posedge CLKR)
+                if (RST) captured <= 0;
+                else if (read_selected) captured <= read_data;
+        end
+
+        wire [DATA_WIDTH_R-1:0] output_data;
+        if (REGMODE == "OUTREG") begin : registered_output
+            reg [DATA_WIDTH_R-1:0] q;
+            if (RESETMODE == "ASYNC") begin : async_output
+                always @(posedge CLKR or posedge RST)
+                    if (RST) q <= 0;
+                    else if (OCER) q <= captured;
+            end else begin : sync_output
+                always @(posedge CLKR)
+                    if (RST) q <= 0;
+                    else if (OCER) q <= captured;
+            end
+            assign output_data = q;
+        end else begin : unregistered_output
+            assign output_data = captured;
+        end
+        assign {DO35, DO34, DO33, DO32, DO31, DO30, DO29, DO28, DO27,
+                    DO26, DO25, DO24, DO23, DO22, DO21, DO20, DO19, DO18,
+                    DO17, DO16, DO15, DO14, DO13, DO12, DO11, DO10, DO9,
+                    DO8, DO7, DO6, DO5, DO4, DO3, DO2, DO1, DO0} = output_data;
+    end else begin : unsupported_configuration
+        opencdc_unsupported_ecp5_pdpw16kd_configuration configuration();
+    end endgenerate
 endmodule
 
 // ---- Lattice iCE40 block RAM ----------------------------------------------

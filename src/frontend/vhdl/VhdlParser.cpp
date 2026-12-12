@@ -483,9 +483,21 @@ private:
             u.kind = UnitKind::Configuration;
             u.name = identifier();
             expectKw(Kw::Of);
-            u.entity = identifier();
+            const auto entityName = simpleOrSelectedName();
+            u.entity = entityName->ident;
+            if (entityName->kind == ExprKind::Selected) {
+                if (entityName->prefix->kind != ExprKind::Simple)
+                    throw err("expected a simple or library-qualified entity name");
+                u.configurationEntityLibrary = entityName->prefix->ident;
+            }
             expectKw(Kw::Is);
-            skipConfigurationBody();
+            while (atKw(Kw::Use) || atKw(Kw::Attribute) || atKw(Kw::Group)) {
+                if (!skipVerificationBinding())
+                    u.decls.push_back(declaration());
+            }
+            u.configuration = blockConfiguration(nullptr);
+            expectKw(Kw::End);
+            endTail({Kw::Configuration});
         }
         else if (atWord("context")) {
             advance();
@@ -505,36 +517,54 @@ private:
         return u;
     }
 
-    /// Configuration declarations select architectures; synthesis of the
-    /// default binding does not need them. Their body is skipped.
-    void skipConfigurationBody() {
-        int depth = 0;
-        while (!at(Tok::End)) {
-            if (atKw(Kw::For)) {
-                ++depth;
-                advance();
-            }
-            else if (atKw(Kw::End)) {
-                if (atKw(Kw::For, 1)) {
-                    --depth;
-                    advance();
-                    advance();
+    bool skipVerificationBinding() {
+        if (!atKw(Kw::Use) || !atWord("vunit", 1))
+            return false;
+        skipToSemicolon();
+        return true;
+    }
+
+    std::unique_ptr<BlockConfiguration> blockConfiguration(const BlockConfiguration* parent, unsigned depth = 0) {
+        if (depth >= 256)
+            throw err("configuration nesting exceeds 256 blocks");
+        auto block = std::make_unique<BlockConfiguration>();
+        block->loc = loc();
+        block->parent = parent;
+        expectKw(Kw::For);
+        block->label = identifier();
+        if (accept(Tok::Dot)) {
+            block->library = block->label;
+            block->label = identifier();
+        }
+        if (accept(Tok::LParen)) {
+            block->selector = discreteRange();
+            expect(Tok::RParen);
+        }
+        while (atKw(Kw::Use))
+            block->uses.push_back(declaration());
+        while (atKw(Kw::For)) {
+            if (atKw(Kw::All, 1) || atKw(Kw::Others, 1) || at(Tok::Colon, 2) || at(Tok::Comma, 2)) {
+                auto component = componentSpecification();
+                if ((atKw(Kw::Use) && !atWord("vunit", 1)) || atKw(Kw::Generic) || atKw(Kw::Port)) {
+                    bindingIndication(*component);
                     expect(Tok::Semicolon);
                 }
-                else if (depth <= 0) {
-                    advance();
-                    endTail({Kw::Configuration});
-                    return;
-                }
-                else {
-                    advance();
-                }
+                while (skipVerificationBinding()) {}
+                if (atKw(Kw::For))
+                    component->block = blockConfiguration(block.get(), depth + 1);
+                expectKw(Kw::End);
+                expectKw(Kw::For);
+                expect(Tok::Semicolon);
+                block->components.push_back(std::move(component));
             }
             else {
-                advance();
+                block->blocks.push_back(blockConfiguration(block.get(), depth + 1));
             }
         }
-        throw err("unterminated configuration declaration");
+        expectKw(Kw::End);
+        expectKw(Kw::For);
+        expect(Tok::Semicolon);
+        return block;
     }
 
     // ------------------------------------------------------------------
@@ -576,10 +606,12 @@ private:
         }
         if (atKw(Kw::Function) || atKw(Kw::Procedure) || atKw(Kw::Pure) || atKw(Kw::Impure)) {
             d.cls = atKw(Kw::Procedure) ? InterfaceDecl::Class::Procedure : InterfaceDecl::Class::Function;
-            auto sub = subprogramSpec();
-            d.names.push_back(sub->designator);
+            d.subprogram = subprogramSpec();
+            d.names.push_back(d.subprogram->designator);
             if (acceptKw(Kw::Is)) {
-                if (!accept(Tok::Box))
+                if (at(Tok::Box))
+                    d.init = std::make_unique<Expr>(ExprKind::Box, advance().loc);
+                else
                     d.init = name();
             }
             return d;
@@ -592,14 +624,15 @@ private:
             d.init = name();
             expectKw(Kw::Generic);
             expectKw(Kw::Map);
-            expect(Tok::LParen);
-            int depth = 1;
-            while (depth > 0 && !at(Tok::End)) {
-                if (at(Tok::LParen))
-                    ++depth;
-                else if (at(Tok::RParen))
-                    --depth;
+            if (at(Tok::LParen) && (at(Tok::Box, 1) || atWord("default", 1))) {
                 advance();
+                d.packageMap = accept(Tok::Box) ? InterfaceDecl::PackageMap::Box : InterfaceDecl::PackageMap::Default;
+                if (d.packageMap == InterfaceDecl::PackageMap::Default)
+                    advance();
+                expect(Tok::RParen);
+            }
+            else {
+                d.packageActuals = associationList();
             }
             return d;
         }
@@ -725,8 +758,7 @@ private:
                     }
                 }
                 else {
-                    if (acceptKw(Kw::Register) || acceptKw(Kw::Bus)) {
-                    }
+                    d->guardedSignal = acceptKw(Kw::Register) || acceptKw(Kw::Bus);
                     if (accept(Tok::VarAssign))
                         d->init = expression();
                 }
@@ -883,15 +915,8 @@ private:
                 skipToSemicolon();
                 return d;
             case Kw::For: {
-                // configuration specification: for L : C use entity ...;
-                d->kind = DeclKind::Ignored;
-                d->what = "configuration specification";
-                skipToSemicolon();
-                if (atKw(Kw::End) && atKw(Kw::For, 1)) {
-                    advance();
-                    advance();
-                    expect(Tok::Semicolon);
-                }
+                d->kind = DeclKind::ConfigurationSpec;
+                d->configuration = configurationSpecification();
                 return d;
             }
             default: break;
@@ -899,11 +924,84 @@ private:
         throw err("expected a declaration but found " + describe(tok()));
     }
 
+    std::unique_ptr<ConfigurationSpec> componentSpecification() {
+        auto spec = std::make_unique<ConfigurationSpec>();
+        spec->loc = loc();
+        expectKw(Kw::For);
+        if (acceptKw(Kw::All))
+            spec->selection = ConfigurationSpec::Selection::All;
+        else if (acceptKw(Kw::Others))
+            spec->selection = ConfigurationSpec::Selection::Others;
+        else {
+            spec->labels.push_back(identifier());
+            while (accept(Tok::Comma))
+                spec->labels.push_back(identifier());
+        }
+        expect(Tok::Colon);
+        spec->component = simpleOrSelectedName();
+        return spec;
+    }
+
+    void bindingIndication(ConfigurationSpec& spec) {
+        if (acceptKw(Kw::Use)) {
+            if (acceptKw(Kw::Entity)) {
+                spec.aspect = ConfigurationSpec::Aspect::Entity;
+                spec.unit = simpleOrSelectedName();
+                if (accept(Tok::LParen)) {
+                    spec.architecture = identifier();
+                    expect(Tok::RParen);
+                }
+            }
+            else if (acceptKw(Kw::Configuration)) {
+                spec.aspect = ConfigurationSpec::Aspect::Configuration;
+                spec.unit = simpleOrSelectedName();
+            }
+            else {
+                expectKw(Kw::Open);
+                spec.aspect = ConfigurationSpec::Aspect::Open;
+            }
+        }
+        if (acceptKw(Kw::Generic)) {
+            expectKw(Kw::Map);
+            spec.genericMap = associationList();
+        }
+        if (acceptKw(Kw::Port)) {
+            expectKw(Kw::Map);
+            spec.portMap = associationList();
+        }
+    }
+
+    std::unique_ptr<ConfigurationSpec> configurationSpecification() {
+        auto spec = componentSpecification();
+        bindingIndication(*spec);
+        expect(Tok::Semicolon);
+        if (atKw(Kw::End) && atKw(Kw::For, 1)) {
+            advance();
+            advance();
+            expect(Tok::Semicolon);
+        }
+        return spec;
+    }
+
     void skipSignature() {
         expect(Tok::LBracket);
         while (!at(Tok::RBracket) && !at(Tok::End))
             advance();
         expect(Tok::RBracket);
+    }
+
+    std::unique_ptr<Signature> subprogramSignature() {
+        auto signature = std::make_unique<Signature>();
+        expect(Tok::LBracket);
+        if (!atKw(Kw::Return) && !at(Tok::RBracket)) {
+            do {
+                signature->params.push_back(name());
+            } while (accept(Tok::Comma));
+        }
+        if (acceptKw(Kw::Return))
+            signature->result = name();
+        expect(Tok::RBracket);
+        return signature;
     }
 
     std::unique_ptr<Subprogram> subprogramSpec() {
@@ -1225,7 +1323,7 @@ private:
                 n = std::move(c);
             }
             else if (at(Tok::LBracket)) {
-                skipSignature(); // signature in an alias/attribute name
+                n->signature = subprogramSignature();
             }
             else {
                 return n;
@@ -1484,7 +1582,7 @@ private:
                 return nameSuffixes(std::move(e));
             }
             case Tok::StringLiteral: {
-                if (at(Tok::LParen, 1)) // operator symbol call: "and"(a, b)
+                if (at(Tok::LParen, 1) || at(Tok::LBracket, 1)) // operator symbol name
                     return name();
                 auto e = std::make_unique<Expr>(ExprKind::String, l);
                 e->text = advance().text;

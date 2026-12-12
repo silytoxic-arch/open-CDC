@@ -136,6 +136,30 @@ TEST_CASE("Asynchronous set and reset with priority", "[extract][reset]") {
     CHECK(e.has("reg q <= d @(posedge clk) arst(rst -> 1'b0) arst(set -> 1'b1)"));
 }
 
+TEST_CASE("Exact asynchronous predicates preserve the event pin and nonbinary activity", "[extract][reset]") {
+    auto e = extract("module m(input clk, rst, d, output reg a,b,c,g,h);\n"
+                     "  always @(posedge clk or posedge rst) if (rst === 32'd1) a<=0; else a<=d;\n"
+                     "  always @(posedge clk or posedge rst) if (rst !== 1'b0) b<=0; else b<=d;\n"
+                     "  always @(posedge clk or negedge rst) if (!(1'b1 === rst)) c<=0; else c<=d;\n"
+                     "  always @(posedge clk or posedge rst) if (rst == 1'b1) g<=0; else g<=d;\n"
+                     "  always @(posedge clk or posedge (rst === 1'b1)) if (rst === 1'b1) h<=0; else h<=d;\n"
+                     "endmodule\n");
+    CHECK(e.countCode("IR-RESET-POLARITY") == 0);
+    CHECK(e.countCode("IR-AMBIGUOUS-CLOCK") == 0);
+    const auto& regs = e.design->bodies.front().registers;
+    REQUIRE(regs.size() == 5);
+    for (const auto& reg : regs)
+        REQUIRE(reg.asyncResets.size() == 1);
+    CHECK(regs[0].asyncResets.front().nonBinaryActive == false);
+    CHECK(regs[1].asyncResets.front().nonBinaryActive == true);
+    CHECK(regs[2].asyncResets.front().nonBinaryActive == true);
+    CHECK_FALSE(regs[2].asyncResets.front().activeHigh);
+    CHECK_FALSE(regs[3].asyncResets.front().nonBinaryActive.has_value());
+    CHECK_FALSE(regs[4].asyncResets.front().nonBinaryActive.has_value());
+    CHECK(e.contains("reg a <= d @(posedge clk) arst(rst -> 1'b0)"));
+    CHECK(e.contains("reg h <= d @(posedge clk) arst($case_eq$"));
+}
+
 TEST_CASE("Reset polarity mismatch is reported", "[extract][reset]") {
     auto e = extract("module m(input clk, input rst, input d, output reg q);\n"
                      "  always @(posedge clk or posedge rst)\n"
@@ -154,15 +178,14 @@ TEST_CASE("Two edges without reset structure are not guessed", "[extract][reset]
     CHECK(e.design->unsupported.size() == 1);
 }
 
-TEST_CASE("Registers without reset keep the reset branch out of D", "[extract][reset]") {
-    // 'r2' is not reset: it must still be a register clocked by clk, without arst.
+TEST_CASE("An unwritten register holds during another register's asynchronous reset", "[extract][reset]") {
     auto e = extract("module m(input clk, input rst_n, input d, output reg r1, output reg r2);\n"
                      "  always @(posedge clk or negedge rst_n)\n"
                      "    if (!rst_n) r1 <= 1'b0;\n"
                      "    else begin r1 <= d; r2 <= r1; end\n"
                      "endmodule\n");
     CHECK(e.has("reg r1 <= d @(posedge clk) arst(!rst_n -> 1'b0)"));
-    CHECK(e.has("reg r2 <= r1 @(posedge clk)"));
+    CHECK(e.has("reg r2 <= r1 @(posedge clk) en(rst_n)"));
 }
 
 TEST_CASE("Bits with different reset behaviour become separate registers", "[extract][reset]") {
@@ -172,7 +195,22 @@ TEST_CASE("Bits with different reset behaviour become separate registers", "[ext
                      "    else if (en) p <= d;\n"
                      "endmodule\n");
     CHECK(e.has("reg p[3:0] <= d[3:0] @(posedge clk) arst(rst -> 4'b0000) en(en)"));
-    CHECK(e.has("reg p[7:4] <= d[7:4] @(posedge clk) en(en)"));
+    const auto& body = e.body("m");
+    const auto high = std::ranges::find_if(body.registers, [&](const ir::Register& reg) {
+        return ir::formatSig(body, reg.q) == "p[7:4]";
+    });
+    REQUIRE(high != body.registers.end());
+    CHECK(high->asyncResets.empty());
+    CHECK(ir::formatSig(body, high->d) == "d[7:4]");
+    REQUIRE(high->enable);
+    const auto gate = std::ranges::find(body.cells, high->enable->chunks().front().net, &ir::Cell::output);
+    REQUIRE(gate != body.cells.end());
+    CHECK(gate->kind == ir::CellKind::And);
+    CHECK(ir::formatSig(body, gate->inputs[1]) == "en");
+    const auto negate = std::ranges::find(body.cells, gate->inputs[0].chunks().front().net, &ir::Cell::output);
+    REQUIRE(negate != body.cells.end());
+    CHECK(negate->kind == ir::CellKind::Not);
+    CHECK(ir::formatSig(body, negate->inputs[0]) == "rst");
 }
 
 TEST_CASE("Synchronous reset (active high and active low)", "[extract][srst]") {
@@ -359,16 +397,18 @@ TEST_CASE("Writing mem[i][j] with both indexes variable", "[extract]") {
                      "  reg [3:0][3:0] ram [0:3];\n"
                      "  always @(posedge clk) if (we) ram[i][j] <= d;\n"
                      "  always @(posedge clk) q <= ram[i];\n"
-                     // negative: a variable part select inside the element stays unsupported
+                     // A variable part-select inside the element also writes back the modified word.
                      "  reg [15:0] mem [0:3];\n"
                      "  always @(posedge clk) if (we) mem[i][j*4 +: 4] <= d;\n"
                      "  always @(posedge clk) p <= mem[i];\n"
                      "endmodule\n",
                      LanguageStd::SystemVerilog2017, "m");
-    CHECK(e.countCode("IR-UNSUPPORTED-LVALUE") == 1);
+    CHECK(e.countCode("IR-UNSUPPORTED-LVALUE") == 0);
     // the element is read, j's part replaced, and written back
     CHECK(e.contains("= dyn_insert<4@3:0>(A=$dyn_select"));
     CHECK(e.contains("reg ram <= "));
+    CHECK(e.contains("= dyn_insert<1@15:0>(A=$dyn_select"));
+    CHECK(e.contains("reg mem <= "));
 }
 
 TEST_CASE("case: items covering every value of a computed selector, a constant selector", "[extract][case]") {
@@ -507,20 +547,69 @@ TEST_CASE("A case missing a selector value without default infers a latch", "[ex
                      "  always @* case (s) 2'b00: y = a; 2'b01: y = b; 2'b10: y = c; endcase\n"
                      "endmodule\n");
     CHECK(e.countCode("IR-LATCH-INFERRED") == 1);
-    // casez: a wildcard item covers both values of its '?' bits
-    auto w = extract("module m(input [1:0] s, input a, b, output reg y);\n"
-                     "  always @* casez (s) 2'b0?: y = a; 2'b10: y = b; 2'b11: y = a; endcase\n"
-                     "endmodule\n");
-    CHECK(w.countCode("IR-LATCH-INFERRED") == 0);
-    auto w2 = extract("module m(input [1:0] s, input a, b, output reg y);\n"
-                      "  always @* casez (s) 2'b0?: y = a; 2'b10: y = b; endcase\n"
-                      "endmodule\n");
-    CHECK(w2.countCode("IR-LATCH-INFERRED") == 1);
-    // plain case: an x bit never matches, so it covers nothing
+    // A plain case's X label does not cover the missing binary value.
     auto x = extract("module m(input [1:0] s, input a, b, output reg y);\n"
                      "  always @* case (s) 2'b0x: y = a; 2'b00: y = b; 2'b10: y = b; 2'b11: y = a; endcase\n"
                      "endmodule\n");
     CHECK(x.countCode("IR-LATCH-INFERRED") == 1);
+}
+
+TEST_CASE("Ordinary case tracks exact four-state coverage", "[extract][case][latch]") {
+    auto exact = extract("module m(input s, input a, b, output reg y);\n"
+                         "  always @* case (s) 1'b0,1'bx: y = a; 1'b1,1'bz: y = b; endcase\n"
+                         "endmodule\n");
+    CHECK(exact.countCode("IR-LATCH-INFERRED") == 0);
+    CHECK(exact.contains("= case_eq(A=s"));
+    CHECK_FALSE(exact.contains("= case_inferred_default("));
+
+    auto binary = extract("module m(input s, input a, b, output reg y);\n"
+                          "  always @* case (s) 1'b0: y = a; 1'b1: y = b; endcase\n"
+                          "endmodule\n");
+    CHECK(binary.countCode("IR-LATCH-INFERRED") == 0);
+    CHECK(binary.contains("= case_inferred_default("));
+
+    // The temporary is read within the same branch after an exhaustive
+    // hardware decode; retaining the conditional hold must not keep a latch.
+    auto local = extract("module m(input clk, input d, en, output reg y);\n"
+                         "  reg s, locked, t;\n"
+                         "  always @(posedge clk) begin s <= d; locked <= en; end\n"
+                         "  always @* begin\n"
+                         "    y = 0;\n"
+                         "    if (en) begin\n"
+                         "      case (s && !locked) 1'b0: t = d; 1'b1: t = !d; endcase\n"
+                         "      y = t;\n"
+                         "    end\n"
+                         "  end\n"
+                         "endmodule\n");
+    CHECK(local.countCode("IR-LATCH-INFERRED") == 0);
+    CHECK(local.contains("reg s <= d"));
+}
+
+TEST_CASE("casez coverage accounts for X and repeated selector bits", "[extract][case][latch]") {
+    auto partial = extract("module m(input [1:0] s, input a, b, output reg y);\n"
+                           "  always @* casez (s) 2'b0?: y = a; 2'b10: y = b; 2'b11: y = a; endcase\n"
+                           "endmodule\n");
+    CHECK(partial.countCode("IR-LATCH-INFERRED") == 0);
+    CHECK(partial.contains("= casez_inferred_default("));
+    auto missing = extract("module m(input [1:0] s, input a, b, output reg y);\n"
+                           "  always @* casez (s) 2'b0?: y = a; 2'b10: y = b; endcase\n"
+                           "endmodule\n");
+    CHECK(missing.countCode("IR-LATCH-INFERRED") == 1);
+    auto exact = extract("module m(input [1:0] s, input a, b, output reg y);\n"
+                         "  always @* casez (s) 2'b0?,2'bx?: y = a; 2'b1?: y = b; endcase\n"
+                         "endmodule\n");
+    CHECK(exact.countCode("IR-LATCH-INFERRED") == 0);
+    CHECK_FALSE(exact.contains("= casez_inferred_default("));
+    auto repeated = extract("module m(input s, input a, b, output reg y);\n"
+                            "  always @* casez ({s,s}) 2'b00,2'bxx: y = a; 2'b11: y = b; endcase\n"
+                            "endmodule\n");
+    CHECK(repeated.countCode("IR-LATCH-INFERRED") == 0);
+    CHECK_FALSE(repeated.contains("= casez_inferred_default("));
+    auto binary = extract("module m(input bit [1:0] s, input a, b, output logic y);\n"
+                          "  always_comb casez (s) 2'b0?: y = a; 2'b10: y = b; 2'b11: y = a; endcase\n"
+                          "endmodule\n", LanguageStd::SystemVerilog2017);
+    CHECK(binary.countCode("IR-LATCH-INFERRED") == 0);
+    CHECK_FALSE(binary.contains("= casez_inferred_default("));
 }
 
 TEST_CASE("always_latch infers a latch without warning", "[extract][latch]") {
@@ -771,8 +860,8 @@ TEST_CASE("casez items become wildcard comparisons", "[extract][case]") {
                      "    endcase\n"
                      "  end\n"
                      "endmodule\n");
-    CHECK(e.contains("= eq_wild(A=r, B=3'b1zz)"));
-    CHECK(e.contains("= eq_wild(A=r, B=3'b01z)"));
+    CHECK(e.contains("= casez_eq(A=r, B=3'b1zz)"));
+    CHECK(e.contains("= casez_eq(A=r, B=3'b01z)"));
     CHECK(e.contains("comb  g = $mux$"));
 }
 
@@ -1115,7 +1204,7 @@ TEST_CASE("IR: always without an event control is combinational logic, as synthe
                      "  end\nendmodule\n");
     CHECK(e.countCode("IR-ALWAYS-NO-EVENT") == 1);
     CHECK(e.countCode("IR-UNSUPPORTED-PROCESS") == 0);
-    CHECK(e.has("cell $mux$1 [1] = mux(A=1'b0, B=r, S=$eq$0)"));
+    CHECK(e.has("cell $mux$1 [1] = mux(A=1'b0, B=r, S=$case_eq$0)"));
     CHECK(e.has("comb  m = $mux$1"));
 }
 
@@ -1250,8 +1339,8 @@ TEST_CASE("IR: a case whose selector has constant bits needs no item for the val
     // NES_MiSTer Mapper162: case ({state[3][2], 1'b0, state[3][0]}) 0: 1: 4: 5:
     auto e = extract("module t(input [3:0] st, input [7:0] a, b, c, d, output logic [7:0] p, output logic [7:0] n);\n"
                      "  always_comb case ({st[2], 1'b0, st[0]}) 0: p = a; 1: p = b; 4: p = c; 5: p = d; endcase\n"
-                     // negative: the middle bit is 1, the items never match
-                     "  always_comb case ({st[2], 1'b1, st[0]}) 0: n = a; 1: n = b; 4: n = c; 5: n = d; endcase\n"
+                     // Negative: 5 is reachable; the item for 7 never matches.
+                     "  always_comb case ({st[2], 1'b0, st[0]}) 0: n = a; 1: n = b; 4: n = c; 7: n = d; endcase\n"
                      "endmodule\n",
                      LanguageStd::SystemVerilog2017);
     CHECK_FALSE(e.contains("latch p "));
@@ -1466,7 +1555,7 @@ TEST_CASE("inside expressions compare with each item", "[extract][inside]") {
                      "endmodule\n",
                      LanguageStd::SystemVerilog2017);
     CHECK(e.countCode("IR-UNSUPPORTED-EXPR") == 0);
-    CHECK(e.contains("= eq_wild(A=a, B=4'b1z00)")); // ? bits match anything
+    CHECK(e.contains("= eq(A={a[3], a[1:0]}, B=3'b100)")); // The wildcard removes a[2].
     CHECK(e.contains("= ge(A=a, B=b)"));
     CHECK(e.contains("= le(A=a, B=4'b1100)"));
     CHECK(e.contains("= eq(A=a, B=4'b0001)"));
@@ -1497,7 +1586,7 @@ TEST_CASE("case inside items are ranges and wildcard values", "[extract][inside]
                      LanguageStd::SystemVerilog2017);
     CHECK(e.countCode("IR-UNSUPPORTED-STMT") == 0);
     CHECK(e.contains("= ge(A={28'b0000000000000000000000000000, a}, B=32'b00000000000000000000000000000100)"));
-    CHECK(e.contains("= eq_wild(A={28'b0000000000000000000000000000, a}, B=32'b000000000000000000000000000011zz)"));
+    CHECK(e.contains("= eq(A={28'b0000000000000000000000000000, a[3:2]}, B=30'b000000000000000000000000000011)"));
     CHECK(e.countCode("IR-LATCH-INFERRED") == 0); // the items cover all 16 values
     // negative: a value not covered keeps the previous value (a latch)
     auto l = extract("module m(input logic [3:0] a, output logic [1:0] z);\n"

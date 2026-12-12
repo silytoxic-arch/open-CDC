@@ -2,8 +2,10 @@
 
 #include "cdc/CdcModel.h"
 #include "core/Diagnostic.h"
+#include "core/Progress.h"
 
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 namespace opencdc::engine {
@@ -11,7 +13,7 @@ namespace opencdc::engine {
 inline constexpr const char* kWaiverFormatName = "opencdc-waivers";
 inline constexpr int kWaiverFormatVersion = 1;
 
-/// Reads a waiver file (JSON):
+/// Reads the project waiver files (JSON):
 /// {
 ///   "format":  "opencdc-waivers",
 ///   "version": 1,
@@ -26,13 +28,20 @@ inline constexpr int kWaiverFormatVersion = 1;
 ///      "expires":     "2027-06-30"}                 (optional, YYYY-MM-DD)
 ///   ]
 /// }
-/// Invalid entries are reported (WAIVER-OPEN, WAIVER-SCHEMA, WAIVER-INVALID,
-/// errors) and skipped; valid ones are appended to `out`. Each waiver's
-/// location is the line of its "id".
-void readWaiverFile(const std::filesystem::path& file, std::vector<cdc::WaiverRecord>& out, DiagnosticSink& sink);
+/// Returns valid, uniquely identified entries in project and file order.
+/// Each conflicting id is rejected everywhere, including when a definition is invalid.
+[[nodiscard]] std::vector<cdc::WaiverRecord> readProjectWaivers(
+    const std::vector<std::filesystem::path>& files, DiagnosticSink& sink, const CancellationToken& cancel = {});
 
-/// Problems that would make readWaiverFile skip `w` (missing id or reason,
-/// no selector, malformed expiry date, id already in `taken`); empty if none.
+struct WaiverDefinition {
+    std::string id;
+    SourceLocation loc;
+};
+
+/// All named entries in readable project waiver files, including invalid ones.
+[[nodiscard]] std::vector<WaiverDefinition> projectWaiverDefinitions(const std::vector<std::filesystem::path>& files);
+
+/// Validates an entry's required fields, date and uniqueness against `taken`.
 [[nodiscard]] std::string waiverProblem(const cdc::WaiverRecord& w, const std::vector<std::string>& taken);
 
 /// Appends a waiver to a waiver file. A missing file is created; an existing
@@ -45,13 +54,17 @@ void readWaiverFile(const std::filesystem::path& file, std::vector<cdc::WaiverRe
 
 /// Replaces waiver `id` in `file` by `w` (its id may change; `taken` as for
 /// appendWaiver, `id` itself excluded). Fields other than the waiver's
-/// (e.g. "comment") and the entry's position are kept. Returns an error
+/// (e.g. "comment") and the entry's position are kept. When supplied, the
+/// revision must still match the selected definition. Returns an error
 /// message, empty on success.
 [[nodiscard]] std::string updateWaiver(const std::filesystem::path& file, const std::string& id,
-                                       const cdc::WaiverRecord& w, const std::vector<std::string>& taken);
+                                       const cdc::WaiverRecord& w, const std::vector<std::string>& taken,
+                                       const std::optional<cdc::WaiverRevision>& revision = std::nullopt);
 
-/// Removes waiver `id` from `file`. Returns an error message, empty on success.
-[[nodiscard]] std::string removeWaiver(const std::filesystem::path& file, const std::string& id);
+/// Removes waiver `id` from `file`, checking the revision when supplied.
+/// Returns an error message, empty on success.
+[[nodiscard]] std::string removeWaiver(const std::filesystem::path& file, const std::string& id,
+                                       const std::optional<cdc::WaiverRevision>& revision = std::nullopt);
 
 /// The first id "W-<n>" (n = 1, 2, ...) not in `taken`.
 [[nodiscard]] std::string nextWaiverId(const std::vector<std::string>& taken);
@@ -73,6 +86,7 @@ struct AddedWaiver {
     std::string id;             ///< the waiver's id (generated when it had none)
     std::filesystem::path file; ///< the waiver file written
     bool projectChanged = false; ///< the file was added to the project's waiver files (save the project)
+    std::optional<Diagnostic> projectError;
 };
 
 /// Adds a waiver to a project: to `file`, or (empty) to the project's first
@@ -82,5 +96,10 @@ struct AddedWaiver {
 /// project's waiver files).
 [[nodiscard]] AddedWaiver addProjectWaiver(ProjectConfig& cfg, cdc::WaiverRecord w,
                                            std::filesystem::path file = {});
+
+/// Adds a waiver to a saved project and saves a new file reference when needed.
+/// On success, cfg holds the current project configuration.
+[[nodiscard]] AddedWaiver addAndSaveProjectWaiver(ProjectConfig& cfg, cdc::WaiverRecord w,
+                                                 std::filesystem::path file = {});
 
 } // namespace opencdc::engine

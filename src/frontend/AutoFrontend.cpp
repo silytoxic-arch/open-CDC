@@ -20,6 +20,7 @@
 #include "frontend/XciModels.h"
 #include "core/Version.h"
 #include "frontend/vhdl/VhdlElab.h"
+#include "ir/BodyEditor.h"
 
 #include <algorithm>
 #include <atomic>
@@ -197,7 +198,8 @@ public:
     std::vector<Diagnostic> diags;
 };
 
-InstanceInfo makeInfo(const ir::Design& d, ir::InstanceId id) {
+InstanceInfo makeInfo(const ir::Design& d, ir::InstanceId id, const FrontendInput& input) {
+    input.checkpoint();
     const auto& n = d.instance(id);
     InstanceInfo info;
     info.name = n.name;
@@ -212,13 +214,14 @@ InstanceInfo makeInfo(const ir::Design& d, ir::InstanceId id) {
         info.location = d.body(n.body).loc;
     }
     for (auto c : n.children)
-        info.children.push_back(makeInfo(d, c));
+        info.children.push_back(makeInfo(d, c, input));
     return info;
 }
 
 /// New design with only the bodies reachable from `tops` (wrapper and stale
 /// rounds dropped), and the instance trees of the tops.
-std::shared_ptr<ir::Design> compact(const ir::Design& d, const std::vector<ir::ModuleId>& tops) {
+std::shared_ptr<ir::Design> compact(const ir::Design& d, const std::vector<ir::ModuleId>& tops,
+                                    const FrontendInput& input) {
     auto out = std::make_shared<ir::Design>();
     std::map<std::size_t, ir::ModuleId> remap;
     std::vector<std::size_t> work;
@@ -232,6 +235,7 @@ std::shared_ptr<ir::Design> compact(const ir::Design& d, const std::vector<ir::M
         visit(t);
     std::vector<std::size_t> order;
     while (!work.empty()) {
+        input.checkpoint();
         const std::size_t b = work.back();
         work.pop_back();
         order.push_back(b);
@@ -253,13 +257,14 @@ std::shared_ptr<ir::Design> compact(const ir::Design& d, const std::vector<ir::M
             out->unsupported.push_back(u);
     for (auto t : tops)
         if (t.valid())
-            out->addTop(remap.at(t.index()));
+            out->addTop(remap.at(t.index()), input.cancellation);
     return out;
 }
 
 class MixedLinker {
 public:
     MixedLinker(const FrontendInput& input, DiagnosticSink& sink) : input_(input), sink_(sink) {}
+    ~MixedLinker() { cleanup(); }
 
     Result<FrontendOutput> run() {
         FrontendOutput output;
@@ -271,6 +276,7 @@ public:
         std::vector<std::filesystem::path> vhdlPaths;
         std::vector<std::string> vhdlLibs;
         for (std::size_t i = 0; i < input_.sourceFiles.size(); ++i) {
+            input_.checkpoint();
             const auto& f = input_.sourceFiles[i];
             if (isVhdlFile(f)) {
                 vhdlPaths.push_back(f);
@@ -314,7 +320,7 @@ public:
             }
         }
         RoundSink parseSink;
-        auto ok = vhdl::loadSources(vhdlPaths, vhdlLibs, parseSink, files_);
+        auto ok = vhdl::loadSources(vhdlPaths, vhdlLibs, parseSink, files_, input_.cancellation, input_.frontendInputs);
         if (!ok.ok())
             return ok.error();
         for (auto& d : parseSink.diags)
@@ -324,14 +330,17 @@ public:
 
         // VHDL entity names (for slang: definitions provided elsewhere)
         std::set<std::string> vhdlEntities;
-        std::vector<DefinitionInfo> vhdlDefs;
-        {
-            RoundSink scratch;
-            vhdl::ElabOptions o;
-            vhdl::Elaborator e(files_, scratch, o);
-            vhdlDefs = e.definitions();
-            for (const auto& d : vhdlDefs)
-                vhdlEntities.insert(lower(d.name));
+        detail::VhdlPortDeclarations vhdlPorts;
+        RoundSink interfaceDiagnostics;
+        vhdl::ElabOptions interfaceOptions;
+        interfaceOptions.cancellation = input_.cancellation;
+        vhdl::Elaborator interfaces(files_, interfaceDiagnostics, interfaceOptions);
+        const bool vhdlConfigurationTop = interfaces.hasConfigurationTop(input_.top);
+        const auto vhdlDefs = interfaces.definitions();
+        for (const auto& d : vhdlDefs) {
+            const auto [it, inserted] = vhdlEntities.insert(lower(d.name));
+            if (inserted)
+                vhdlPorts.emplace(*it, interfaces.foreignPortDeclarations(*it));
         }
 
         // wrapper file (rewritten every round)
@@ -339,7 +348,6 @@ public:
         tmpDir_ = createUniqueTempDir("opencdc_mixed_");
         std::error_code ec;
         if (tmpDir_.empty()) {
-            cleanup();
             return Diagnostic{"FE-MIXED-TEMP", Severity::Error,
                               "cannot create a temporary directory for the mixed-language wrapper", {}, {}};
         }
@@ -356,8 +364,14 @@ public:
         std::vector<Diagnostic> lastDiags;
         std::shared_ptr<ir::Design> finalDesign;
         std::shared_ptr<const ir::Design> lastDesign; ///< last converged round, also with errors
+        std::vector<std::string> libraryLookups;
+        std::set<std::string, std::less<>> requestedLibraryUnits;
+        std::set<std::string> registeredVerilog;
+        std::set<std::string> reportedDuplicateUnits;
+        std::size_t previousLibraryLookups = 0;
         bool converged = false;
         for (int round = 0; round < kMaxRounds && !converged; ++round) {
+            input_.checkpoint();
             const std::string wrapperUsed = wrapperText();
             writeWrapper(wrapperPath);
             vin.sourceFiles = userVerilog;
@@ -374,11 +388,17 @@ public:
             RoundSink rs;
             detail::VerilogMixedOptions mo;
             mo.foreignModules = foreign;
+            mo.libraryLookups = libraryLookups;
+            mo.vhdlPorts = &vhdlPorts;
+            mo.vhdlInputWidths = [&interfaces](const ir::ChildInstance& instance) {
+                return interfaces.foreignInputWidths(instance);
+            };
             mo.lenientModules = models_;
             mo.blackBoxUnknown = input_.blackBoxUnknownModules;
             std::map<std::string, std::vector<std::string>> params;
             mo.moduleParams = &params;
-            const bool verilogTop = !input_.top.empty() && !vhdlEntities.contains(lower(input_.top));
+            const bool verilogTop = !input_.top.empty() && !vhdlConfigurationTop &&
+                                    !vhdlEntities.contains(lower(input_.top));
             if (verilogTop) {
                 mo.tops = {input_.top, kWrapper};
                 vin.topParameters = input_.topParameters;
@@ -388,17 +408,34 @@ public:
             }
             auto vout = detail::elaborateVerilog(vin, rs, &mo);
             if (!vout.ok()) {
-                cleanup();
                 return vout.error();
             }
             for (auto& [m, ps] : params)
                 verilogParams_[m] = ps;
+            const std::size_t knownLibraryLookups = libraryLookups.size();
+            if (round == 0 || knownLibraryLookups != previousLibraryLookups) {
+                for (const auto& d : vout.value().summary.definitions) {
+                    if (d.name == kWrapper || (round != 0 && d.location.file.starts_with(primDirUtf8)) ||
+                        !registeredVerilog.insert(d.name).second)
+                        continue;
+                    verilogDefs_.push_back(d);
+                    const auto key = lower(d.name);
+                    if (vhdlEntities.contains(key) && reportedDuplicateUnits.insert(key).second)
+                        sink_.report({"FE-MIXED-DUPLICATE", Severity::Warning,
+                                      "'" + d.name + "' is defined in Verilog and in VHDL: Verilog instances use the "
+                                      "Verilog module, VHDL instances the VHDL entity",
+                                      {}, {}});
+                }
+                searchedVerilogLibraryFiles_ = vout.value().summary.searchedVerilogLibraryFiles;
+                parsedVerilog_.clear();
+                for (const auto& f : vout.value().summary.parsedFiles) {
+                    const auto path = toUtf8(f);
+                    if (path != wrapperUtf8 && (round == 0 || !path.starts_with(primDirUtf8)))
+                        parsedVerilog_.push_back(f);
+                }
+                previousLibraryLookups = knownLibraryLookups;
+            }
             if (round == 0) {
-                for (const auto& d : vout.value().summary.definitions)
-                    if (d.name != kWrapper) {
-                        verilogDefs_.push_back(d);
-                        verilogModules_[lower(d.name)] = d.name;
-                    }
                 // modelled vendor primitives the user does not define (VHDL entities win for VHDL)
                 // Verilog is case-sensitive: only a module named exactly like the
                 // primitive replaces it (verilog-ethernet's 'iddr' wraps Xilinx 'IDDR')
@@ -407,15 +444,6 @@ public:
                         std::ranges::none_of(verilogDefs_, [&](const auto& d) { return d.name == n; }) &&
                         !vhdlEntities.contains(lower(n)))
                         primitiveModules_[lower(n)] = n;
-                for (const auto& f : vout.value().summary.parsedFiles)
-                    if (toUtf8(f) != wrapperUtf8)
-                        parsedVerilog_.push_back(f);
-                for (const auto& [key, name] : verilogModules_)
-                    if (vhdlEntities.contains(key))
-                        sink_.report({"FE-MIXED-DUPLICATE", Severity::Warning,
-                                      "'" + name + "' is defined in Verilog and in VHDL: Verilog instances use the "
-                                      "Verilog module, VHDL instances the VHDL entity",
-                                      {}, {}});
             }
             if (!vout.value().design) {
                 lastDiags = std::move(rs.diags);
@@ -423,16 +451,21 @@ public:
                 break;
             }
             auto design = std::const_pointer_cast<ir::Design>(vout.value().design);
-            // bodies of the requests in the wrapper
-            resolved_.assign(requests_.size(), ir::ModuleId{});
+            // The wrapper elaborates both the bodies and their omitted input defaults.
+            resolved_.assign(requests_.size(), ir::ChildInstance{});
             for (const auto& b : design->bodies) {
                 if (b.name != kWrapper)
                     continue;
                 for (const auto& c : b.children) {
                     if (c.name.starts_with("r") && c.name.size() > 1) {
                         const auto k = static_cast<std::size_t>(std::stoul(c.name.substr(1)));
-                        if (k < resolved_.size())
-                            resolved_[k] = c.body;
+                        if (k < resolved_.size()) {
+                            auto& resolved = resolved_[k];
+                            resolved.body = c.body;
+                            for (const auto& binding : c.ports)
+                                if (binding.dir == ir::PortDir::In && !binding.actual.empty())
+                                    resolved.ports.push_back(binding);
+                        }
                     }
                 }
             }
@@ -440,14 +473,32 @@ public:
 
             // VHDL elaborator adding to the same design
             vhdl::ElabOptions o;
+            o.cancellation = input_.cancellation;
             o.top = verilogTop ? std::string() : input_.top;
             o.generics = verilogTop ? std::vector<std::pair<std::string, std::string>>{} : input_.topParameters;
+            o.blackBoxUnknownModules = input_.blackBoxUnknownModules;
             o.design = design;
-            o.foreignModules = verilogModules_;
+            // Preserve all spellings. Only a VHDL instance that actually needs
+            // foreign binding must have a unique case-insensitive match.
+            for (const auto& d : verilogDefs_)
+                o.foreignModules[lower(d.name)].push_back(d);
+            if (!vin.verilogLibrarySearch.directories.empty())
+                o.unresolvedForeignModule = [&](std::string_view name) {
+                    if (requestedLibraryUnits.emplace(name).second)
+                        libraryLookups.emplace_back(name);
+                };
             for (const auto& [k, n] : primitiveModules_) {
-                o.foreignModules.emplace(k, n);
+                if (!o.foreignModules.contains(k))
+                    o.foreignModules[k].push_back({n, "module", {}});
                 o.lenientModules.insert(k);
             }
+            o.foreignParameterNames = [this](const std::string& module) -> const std::vector<std::string>* {
+                if (const auto found = verilogParams_.find(module); found != verilogParams_.end())
+                    return &found->second;
+                if (const auto primitive = primitiveModules_.find(lower(module)); primitive != primitiveModules_.end())
+                    models_.insert(primitive->second);
+                return nullptr;
+            };
             o.resolveForeign = [this](const std::string& module, const std::vector<ir::InstanceParam>& p) {
                 return resolve(module, p);
             };
@@ -469,15 +520,19 @@ public:
             for (std::size_t b = 0; b < slangBodies; ++b) {
                 if (!inUse[b])
                     continue;
+                bool deferredDriverChecks = false;
                 for (std::size_t ci = 0; ci < design->bodies[b].children.size(); ++ci) {
                     const ir::ChildInstance c = design->bodies[b].children[ci];
                     if (c.body.valid() || !vhdlEntities.contains(lower(c.definition)))
                         continue;
+                    deferredDriverChecks = true;
                     const ir::ModuleId id = elab.foreignEntity(c.definition, c.unresolvedParams, c.loc);
                     if (!id.valid())
                         continue;
-                    bind(*design, b, ci, id, elab.foreignPorts(id), rs);
+                    bind(*design, b, ci, id, elab, rs);
                 }
+                if (deferredDriverChecks)
+                    ir::BodyEditor(design->bodies[b]).finishDriverChecks(rs);
             }
             // vendor primitives needed by Verilog instances and by VHDL requests
             for (std::size_t b = 0; b < slangBodies; ++b)
@@ -529,14 +584,17 @@ public:
             // the parameter names of a request take the module's spelling once
             // its parameters are known (Intel megafunctions: .WIDTH for
             // `width`): the wrapper must be the one this round used
-            if (requests_.size() == knownRequests && nextSignature == modelSignature && wrapperText() == wrapperUsed) {
+            if (libraryLookups.size() == knownLibraryLookups && requests_.size() == knownRequests &&
+                nextSignature == modelSignature && wrapperText() == wrapperUsed) {
                 converged = true;
                 const bool errors =
                     std::ranges::any_of(lastDiags, [](const Diagnostic& d) { return d.isError(); });
                 if (!errors) {
-                    finalDesign = compact(*design, tops);
-                    for (auto& b : finalDesign->bodies)
+                    finalDesign = compact(*design, tops, input_);
+                    for (auto& b : finalDesign->bodies) {
                         b.vendorModel = models_.contains(b.name);
+                        b.vendorInterfaceOnly = b.vendorModel && prims.isInterfaceOnly(b.name);
+                    }
                 }
                 lastDesign = design; // for diagnostics even when the design has errors
             }
@@ -673,13 +731,40 @@ public:
                 list += (list.empty() ? "" : ", ") + m;
             sink_.report({"FE-PRIMITIVES", Severity::Info,
                           "built-in models used for vendor primitives: " + list, {}, {}});
+            if (std::ranges::any_of(finalDesign->bodies, &ir::ModuleBody::vendorInterfaceOnly)) {
+                std::set<std::pair<std::string, std::string>> seen;
+                for (const auto& body : finalDesign->bodies) {
+                    input_.checkpoint();
+                    for (const auto& child : body.children) {
+                        if (!child.body.valid())
+                            continue;
+                        const auto& primitive = finalDesign->body(child.body);
+                        if (primitive.vendorInterfaceOnly &&
+                            seen.emplace(primitive.name, toString(child.loc)).second)
+                            sink_.report({"FE-PRIMITIVE-INTERFACE", Severity::Warning,
+                                          "vendor primitive '" + primitive.name + "' at instance '" + child.name +
+                                              "' has an interface model; PHY timing and internal dependencies require review",
+                                          child.loc, {}});
+                    }
+                }
+            }
+            if (input_.gowinPrimitives) {
+                std::string ddrCells;
+                for (const auto* name : {"DDRDLL", "DQS", "IDES8_MEM", "IODELAY", "OSER8_MEM"})
+                    if (models_.contains(name))
+                        ddrCells += (ddrCells.empty() ? "" : ", ") + std::string(name);
+                if (!ddrCells.empty())
+                    sink_.report({"FE-GOWIN-DDR-TIMING", Severity::Warning,
+                                  "Gowin DDR models leave calibration and PHY timing unverified: " + ddrCells, {}, {}});
+            }
         }
         // Every instance left without a body is reported (never silently a black box)
         if (finalDesign) {
             std::set<std::pair<std::string, std::string>> seen; // definition, location
             for (const auto& b : finalDesign->bodies)
                 for (const auto& c : b.children) {
-                    if (c.body.valid() || c.definition == "?" || lower(c.definition) == "opencdc_async_source" ||
+                    if (c.body.valid() || !c.opaqueDefinition.empty() || c.definition == "?" ||
+                        lower(c.definition) == "opencdc_async_source" ||
                         mentioned.contains(lower(c.definition)))
                         continue;
                     if (!seen.emplace(c.definition, toString(c.loc)).second)
@@ -690,11 +775,11 @@ public:
                                   c.loc, {}});
                 }
         }
-        cleanup();
 
         // summary
         auto& sum = output.summary;
         sum.parsedFiles = parsedVerilog_;
+        sum.searchedVerilogLibraryFiles = searchedVerilogLibraryFiles_;
         sum.parsedFiles.insert(sum.parsedFiles.end(), vhdlPaths.begin(), vhdlPaths.end());
         sum.definitions = verilogDefs_;
         sum.definitions.insert(sum.definitions.end(), vhdlDefs.begin(), vhdlDefs.end());
@@ -703,7 +788,7 @@ public:
         if (const ir::Design* shown = finalDesign ? finalDesign.get() : lastDesign.get()) {
             for (auto t : shown->tops)
                 if (shown->instance(t).name != kWrapper)
-                    sum.topInstances.push_back(makeInfo(*shown, t));
+                    sum.topInstances.push_back(makeInfo(*shown, t, input_));
             sum.instanceCount = shown->instances.size();
         }
         output.design = finalDesign;
@@ -711,33 +796,33 @@ public:
     }
 
 private:
-    /// Body of Verilog module `module` with VHDL generic-map values `p`.
-    ir::ModuleId resolve(const std::string& module, std::vector<ir::InstanceParam> p) {
-        // identity: module and parameter values, names in any case
+    /// Wrapper instance of Verilog module `module` with VHDL generic-map values `p`.
+    const ir::ChildInstance* resolve(const std::string& module, std::vector<ir::InstanceParam> p) {
+        // User parameter spellings are canonical and case sensitive.
         std::string key = module;
         for (const auto& x : p)
-            key += "|" + lower(x.name) + "=" + verilogValue(x);
+            key += "|" + x.name + "=" + verilogValue(x);
         for (std::size_t k = 0; k < requests_.size(); ++k)
             if (requests_[k].text == key)
-                return k < resolved_.size() ? resolved_[k] : ir::ModuleId{};
+                return k < resolved_.size() && resolved_[k].body.valid() ? &resolved_[k] : nullptr;
         requests_.push_back({module, std::move(p), key});
-        return {};
+        return nullptr;
     }
 
     /// "#(...)" of a request; VHDL formals take the Verilog spelling (known
     /// once the module has been compiled).
     std::string paramText(const Request& r) const {
         std::string text;
-        const bool named = std::ranges::all_of(r.params, [](const auto& x) { return !x.name.empty(); });
         for (const auto& x : r.params) {
             std::string name = x.name;
-            if (auto it = verilogParams_.find(r.module); it != verilogParams_.end())
+            if (auto it = verilogParams_.find(r.module); it != verilogParams_.end() &&
+                std::ranges::find(it->second, name) == it->second.end())
                 for (const auto& n : it->second)
                     if (lower(n) == lower(name))
                         name = n;
             if (!text.empty())
                 text += ", ";
-            text += named ? "." + name + "(" + verilogValue(x) + ")" : verilogValue(x);
+            text += "." + name + "(" + verilogValue(x) + ")";
         }
         return text.empty() ? std::string() : "#(" + text + ")";
     }
@@ -804,11 +889,12 @@ private:
 
     /// Binds the unresolved child `ci` of body `b` to VHDL body `id`.
     static void bind(ir::Design& d, std::size_t b, std::size_t ci, ir::ModuleId id,
-                     const std::vector<vhdl::Elaborator::ForeignPort>& ports, DiagnosticSink& sink) {
+                     vhdl::Elaborator& elab, DiagnosticSink& sink) {
         ir::ChildInstance& c = d.bodies[b].children[ci];
         const auto& childPorts = d.body(id).ports;
+        const auto ports = elab.foreignPorts(id);
         std::vector<ir::SigSpec> actual(ports.size());
-        std::vector<bool> given(ports.size(), false);
+        std::vector<bool> wildcard(ports.size(), false);
         for (std::size_t k = 0; k < c.ports.size(); ++k) {
             const auto& pb = c.ports[k];
             std::optional<std::size_t> idx;
@@ -829,21 +915,44 @@ private:
                 continue;
             }
             actual[*idx] = pb.actual;
-            given[*idx] = !pb.actual.empty();
+            wildcard[*idx] = pb.implicitWildcard;
         }
         std::vector<ir::PortBinding> out;
         for (std::size_t i = 0; i < ports.size(); ++i) {
             const auto& fp = ports[i];
-            ir::SigSpec a = actual[i];
-            if (given[i] && fp.dir == ir::PortDir::In && a.width() != fp.width)
-                a = a.resized(fp.width, false); // Verilog port rule: zero extension / truncation
+            ir::SigSpec a = std::move(actual[i]);
+            if (wildcard[i]) {
+                if (!a.empty() && a.width() != fp.width) {
+                    sink.report({"FE-MIXED-PORT", Severity::Error,
+                                 "wildcard connection to VHDL port '" + fp.name + "' has " +
+                                     std::to_string(a.width()) + " bit(s), expected " + std::to_string(fp.width),
+                                 c.loc, {}});
+                    a = {};
+                }
+            }
+            else if (fp.dir == ir::PortDir::In) {
+                if (a.empty())
+                    a = elab.foreignPortDefault(id, i);
+                else if (a.width() != fp.width)
+                    a = a.resized(fp.width, false); // The Slang frontend applies widening in the assignment context.
+            }
+            else if (fp.dir == ir::PortDir::InOut && !a.empty() && a.width() != fp.width) {
+                sink.report({"FE-MIXED-PORT", Severity::Error,
+                             "bidirectional connection to VHDL port '" + fp.name + "' has " +
+                                 std::to_string(a.width()) + " bit(s), expected " + std::to_string(fp.width),
+                             c.loc, {}});
+                a = {};
+            }
+            else if (fp.dir == ir::PortDir::Out && a.width() > fp.width && !fp.pieces.empty()) {
+                a = detail::bindOutputExtension(d.bodies[b], a, fp.width, fp.isSigned, c.loc);
+            }
             for (const auto& [pi, off] : fp.pieces) {
                 ir::PortBinding pb;
                 pb.port = childPorts[pi].name;
                 pb.dir = childPorts[pi].dir;
                 pb.childNet = childPorts[pi].net;
                 const std::uint32_t w = d.body(id).net(childPorts[pi].net).width;
-                if (given[i] && off < a.width())
+                if (off < a.width())
                     pb.actual = a.extract(off, std::min(w, a.width() - off));
                 out.push_back(std::move(pb));
             }
@@ -864,12 +973,12 @@ private:
     std::vector<vhdl::SourceFileEntry> files_;
     std::filesystem::path tmpDir_;
     std::vector<Request> requests_;
-    std::vector<ir::ModuleId> resolved_;
-    std::map<std::string, std::string> verilogModules_; ///< lower-case -> as written
+    std::vector<ir::ChildInstance> resolved_;
     std::map<std::string, std::vector<std::string>> verilogParams_;
     std::map<std::string, std::set<std::string>> paramAliases_; ///< model -> parameter spellings of the design
     std::vector<DefinitionInfo> verilogDefs_;
     std::vector<std::filesystem::path> parsedVerilog_;
+    std::vector<std::filesystem::path> searchedVerilogLibraryFiles_;
     std::map<std::string, std::string> primitiveModules_; ///< modelled primitives: lower-case -> name
     std::set<std::string> models_;                        ///< primitive models in the compilation
     std::map<std::string, std::set<std::string>> generatorParams_; ///< clock generator -> parameters in use
@@ -879,16 +988,26 @@ private:
 class AutoFrontend final : public IFrontend {
 public:
     Result<FrontendOutput> elaborate(const FrontendInput& original, DiagnosticSink& sink) override {
+        XciContext context;
+        context.ipRepositories = original.ipRepositories;
+        context.ipInputs = original.frontendInputs;
+        return elaborate(original, sink, context);
+    }
+
+private:
+    Result<FrontendOutput> elaborate(const FrontendInput& original, DiagnosticSink& sink, XciContext& context) {
+        original.checkpoint();
         if (original.deepestRootTop && original.top.empty()) {
             // no top: every root is elaborated once, then only the deepest one
             FrontendInput all = original;
             all.deepestRootTop = false;
             CollectingDiagnosticSink probe;
-            auto r = elaborate(all, probe);
+            auto r = elaborate(all, probe, context);
             if (r.ok() && r.value().summary.topInstances.size() > 1) {
                 const auto& tops = r.value().summary.topInstances;
                 std::function<std::pair<std::size_t, std::size_t>(const InstanceInfo&)> measure =
                     [&](const InstanceInfo& i) -> std::pair<std::size_t, std::size_t> {
+                    original.checkpoint();
                     std::size_t depth = 0, count = 1;
                     for (const auto& c : i.children) {
                         const auto [d, n] = measure(c);
@@ -925,8 +1044,8 @@ public:
                                       t += (t.empty() ? "" : ", ") + o;
                                   return t;
                               }(),
-                              "set the project's top module to analyze another one"}});
-                return elaborate(chosen, sink);
+                              "set the project's top module explicitly to confirm which design is analyzed"}});
+                return elaborate(chosen, sink, context);
             }
             for (auto d : probe.diagnostics())
                 sink.report(std::move(d));
@@ -934,29 +1053,32 @@ public:
         }
         // Vivado IP configurations (.xci) are replaced by generated models
         FrontendInput input = original;
+        std::map<std::string, std::filesystem::path> configuredModels;
+        bool rejectedGowinConfiguration = false;
         if (input.gowinPrimitives) {
             static const std::regex gowinType(R"((^|\n)type=(fifo|dvi_tx)\r?(\n|$))");
             static const std::regex protectedSource(R"((^|\n)[ \t]*`pragma protect begin_protected)");
             for (auto& file : input.sourceFiles) {
+                input.checkpoint();
                 if (file.extension() != ".v")
                     continue;
                 auto ipc = file;
                 ipc.replace_extension(".ipc");
-                const auto config = readSourceText(ipc);
+                const auto config = readSourceText(ipc, input.frontendInputs);
                 std::smatch type;
                 if (!config || !std::regex_search(config->utf8, type, gowinType))
                     continue;
-                const auto source = readSourceText(file);
+                const auto source = readSourceText(file, input.frontendInputs);
                 if (!source || !std::regex_search(source->utf8, protectedSource))
                     continue;
                 const bool fifo = type[2] == "fifo";
                 const auto stem = toUtf8(file.stem());
-                auto model = fifo ? modelFromGowinFifoText(config->utf8)
+                auto model = fifo ? modelFromGowinFifo(config->utf8, stem, source->utf8)
                                   : modelFromGowinDviTx(config->utf8, stem, source->utf8);
-                if (!model || (fifo && model.value().module != stem)) {
-                    auto d = model ? Diagnostic{"FE-GOWIN-IP", Severity::Error, "Gowin FIFO module does not match its source filename", {}, {}}
-                                   : std::move(model).error();
+                if (!model) {
+                    auto d = std::move(model).error();
                     d.location.file = toUtf8(ipc);
+                    rejectedGowinConfiguration |= d.isError();
                     sink.report(std::move(d));
                     continue;
                 }
@@ -975,12 +1097,11 @@ public:
             const auto configuredSources = std::move(input.sourceFiles);
             input.sourceFiles.clear();
             input.sourceLibraries.clear();
-            XciContext context;
-            context.ipRepositories = original.ipRepositories;
             // VHDL component declarations give the ports of an XML .xci without a component file
+            context.vhdlComponents.clear();
             for (const auto& f : original.sourceFiles)
                 if (isVhdlFile(f))
-                    if (const auto t = readSourceText(f))
+                    if (const auto t = readSourceText(f, input.frontendInputs))
                         for (auto& [k, c] : vhdlComponentPorts(t->utf8, toUtf8(f)))
                             context.vhdlComponents.emplace(k, std::move(c));
             // sources in order; an IP from a repository adds its own files
@@ -997,7 +1118,7 @@ public:
                     continue; // the same file listed twice (an IP used by several others)
                 if (isBlockDesignFile(f)) {
                     // a block design: its module, then the configurations of its IP cells
-                    auto bd = blockDesignFromFile(f);
+                    auto bd = blockDesignFromFile(f, input.frontendInputs);
                     if (!bd) {
                         sink.report(std::move(bd).error());
                         continue;
@@ -1039,6 +1160,8 @@ public:
                     writeIfChanged(path, mv.verilog);
                     input.sourceFiles.push_back(path);
                     input.sourceLibraries.push_back(std::string());
+                    if (!mv.interfaceOnly)
+                        configuredModels.emplace(mv.module, path);
                 }
                 for (std::size_t k = 0; k < mv.extraSources.size(); ++k)
                     queue.insert(queue.begin() + static_cast<std::ptrdiff_t>(q + 1 + k),
@@ -1054,6 +1177,24 @@ public:
                 sink.report(std::move(d));
             }
         }
+        const auto recordConfiguredModels = [&](Result<FrontendOutput> result) {
+            if (rejectedGowinConfiguration && result.ok()) {
+                result.value().design.reset();
+                return result;
+            }
+            if (!configuredModels.empty() && result.ok() && result.value().design) {
+                const auto design = std::const_pointer_cast<ir::Design>(result.value().design);
+                for (auto& body : design->bodies) {
+                    input.checkpoint();
+                    const auto source = configuredModels.find(body.name);
+                    if (source == configuredModels.end() || body.loc.file.empty())
+                        continue;
+                    std::error_code ec;
+                    body.configuredIpModel = std::filesystem::equivalent(source->second, fromUtf8(body.loc.file), ec);
+                }
+            }
+            return result;
+        };
         const auto vhdl = std::ranges::count_if(input.sourceFiles, isVhdlFile);
         if (vhdl == 0) {
             // Verilog only: instances of modelled vendor primitives are
@@ -1063,31 +1204,31 @@ public:
             if (r.ok() && !r.value().design &&
                 (primitivesMissing(first.diags, input.gowinPrimitives) || (input.blackBoxUnknownModules && unknownModules(first.diags)))) {
                 MixedLinker linker(input, sink);
-                return linker.run();
+                return recordConfiguredModels(linker.run());
             }
             mergeUnconnectedPorts(first.diags);
             for (auto& d : first.diags)
                 sink.report(std::move(d));
-            return r;
+            return recordConfiguredModels(std::move(r));
         }
-        if (static_cast<std::size_t>(vhdl) == input.sourceFiles.size() && !usesVendorLibrary(input)) {
+        if (static_cast<std::size_t>(vhdl) == input.sourceFiles.size() && input.verilogLibraryFiles.empty() &&
+            input.verilogLibrarySearch.directories.empty() && !usesVendorLibrary(input)) {
             // VHDL only: a component declared locally for a modelled vendor
             // primitive (no vendor library clause) is elaborated again with the models
             RoundSink first;
             auto r = makeVhdlFrontend()->elaborate(input, first);
             if (r.ok() && unresolvedPrimitive(first.diags)) {
                 MixedLinker linker(input, sink);
-                return linker.run();
+                return recordConfiguredModels(linker.run());
             }
             for (auto& d : first.diags)
                 sink.report(std::move(d));
-            return r;
+            return recordConfiguredModels(std::move(r));
         }
         MixedLinker linker(input, sink);
-        return linker.run();
+        return recordConfiguredModels(linker.run());
     }
 
-private:
     /// Some unknown module is a modelled vendor primitive (the linker then
     /// reports the remaining unknown modules itself).
     static bool primitivesMissing(const std::vector<Diagnostic>& diags, bool gowin) {

@@ -458,15 +458,21 @@ module altpll #(parameter bandwidth_type = "AUTO", parameter compensate_clock = 
                 output [width_clock-1:0] clk, output locked, output fbout, output activeclock);
     wire ref = inclk[0];
     localparam real INP = inclk0_input_frequency / 1000.0;
+    // Real duty attributes preserve the numeric value through metadata extraction.
     (* OPENCDC_CLOCK_PIN = "clk[0]", OPENCDC_CLOCK_RATIO = (1.0 * clk0_divide_by) / clk0_multiply_by,
+       OPENCDC_CLOCK_PHASE_PS = clk0_phase_shift, OPENCDC_CLOCK_DUTY_PERCENT = 1.0 * clk0_duty_cycle,
        OPENCDC_CLOCK_INPUT_PERIOD = INP, OPENCDC_CLOCK_QUARTUS_SUFFIX = "auto_generated|pll1|clk[0];auto_generated|generic_pll1~PLL_OUTPUT_COUNTER|divclk" *) reg c0 = 1'b0;
     (* OPENCDC_CLOCK_PIN = "clk[1]", OPENCDC_CLOCK_RATIO = (1.0 * clk1_divide_by) / clk1_multiply_by,
+       OPENCDC_CLOCK_PHASE_PS = clk1_phase_shift, OPENCDC_CLOCK_DUTY_PERCENT = 1.0 * clk1_duty_cycle,
        OPENCDC_CLOCK_INPUT_PERIOD = INP, OPENCDC_CLOCK_QUARTUS_SUFFIX = "auto_generated|pll1|clk[1];auto_generated|generic_pll2~PLL_OUTPUT_COUNTER|divclk" *) reg c1 = 1'b0;
     (* OPENCDC_CLOCK_PIN = "clk[2]", OPENCDC_CLOCK_RATIO = (1.0 * clk2_divide_by) / clk2_multiply_by,
+       OPENCDC_CLOCK_PHASE_PS = clk2_phase_shift, OPENCDC_CLOCK_DUTY_PERCENT = 1.0 * clk2_duty_cycle,
        OPENCDC_CLOCK_INPUT_PERIOD = INP, OPENCDC_CLOCK_QUARTUS_SUFFIX = "auto_generated|pll1|clk[2];auto_generated|generic_pll3~PLL_OUTPUT_COUNTER|divclk" *) reg c2 = 1'b0;
     (* OPENCDC_CLOCK_PIN = "clk[3]", OPENCDC_CLOCK_RATIO = (1.0 * clk3_divide_by) / clk3_multiply_by,
+       OPENCDC_CLOCK_PHASE_PS = clk3_phase_shift, OPENCDC_CLOCK_DUTY_PERCENT = 1.0 * clk3_duty_cycle,
        OPENCDC_CLOCK_INPUT_PERIOD = INP, OPENCDC_CLOCK_QUARTUS_SUFFIX = "auto_generated|pll1|clk[3];auto_generated|generic_pll4~PLL_OUTPUT_COUNTER|divclk" *) reg c3 = 1'b0;
     (* OPENCDC_CLOCK_PIN = "clk[4]", OPENCDC_CLOCK_RATIO = (1.0 * clk4_divide_by) / clk4_multiply_by,
+       OPENCDC_CLOCK_PHASE_PS = clk4_phase_shift, OPENCDC_CLOCK_DUTY_PERCENT = 1.0 * clk4_duty_cycle,
        OPENCDC_CLOCK_INPUT_PERIOD = INP, OPENCDC_CLOCK_QUARTUS_SUFFIX = "auto_generated|pll1|clk[4];auto_generated|generic_pll5~PLL_OUTPUT_COUNTER|divclk" *) reg c4 = 1'b0;
     always @(posedge ref) begin c0 <= ~c0; c1 <= ~c1; c2 <= ~c2; c3 <= ~c3; c4 <= ~c4; end
     wire [4:0] all = {c4, c3, c2, c1, c0};

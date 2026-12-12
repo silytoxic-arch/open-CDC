@@ -9,6 +9,8 @@ add_library(opencdc_engine STATIC
     ProjectConfig.h
     Report.cpp
     Report.h
+    ReportPaths.cpp
+    ReportPaths.h
     ResultJson.cpp
     ResultJson.h
     SdcSuggest.cpp

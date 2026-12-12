@@ -17,6 +17,11 @@
 
 namespace opencdc::ir {
 
+/// Marks bits written by an asynchronous branch that can change their value.
+/// A direct assignment of a destination bit to itself is a hold.
+void addAsyncWriteMask(std::vector<std::uint32_t>& signature, std::uint32_t flag,
+                       const std::vector<bool>& written, const SigSpec& target, const SigSpec& value);
+
 class BodyEditor {
 public:
     /// `processWord` names procedural blocks in diagnostics ("always block",
@@ -47,7 +52,8 @@ public:
 
     /// Moves a synchronous reset (outermost "if (srst) q <= CONST") and a
     /// clock enable ("if (en) q <= d", other branch holds q) out of r.d.
-    void extractControls(Register& r, const SourceLocation& origin);
+    /// An optional permit qualifies both controls when an outer branch holds Q.
+    void extractControls(Register& r, const SourceLocation& origin, const SigSpec& clockWritePermit = {});
 
     /// Adds a latch; `unintended` latches that survive cleanup are warned about.
     void addLatch(Latch l, bool unintended);
@@ -56,8 +62,12 @@ public:
     /// never read (IR-DEAD-STORAGE info, IR-LATCH-INFERRED warnings for the
     /// surviving unintended latches), removes dead cells (nets are renumbered:
     /// `onRemap(old -> new)` lets the caller update its own net maps), and
-    /// reports overlapping drivers (IR-MULTIDRIVER).
-    void finish(DiagnosticSink& sink, const std::function<void(const std::vector<std::uint32_t>&)>& onRemap);
+    /// reports overlapping drivers (IR-MULTIDRIVER). Mixed-language callers
+    /// can defer that check until foreign outputs are bound.
+    void finish(DiagnosticSink& sink, const std::function<void(const std::vector<std::uint32_t>&)>& onRemap,
+                bool deferDriverChecks = false);
+    /// Reapply driver normalization and run the deferred overlap check after binding.
+    void finishDriverChecks(DiagnosticSink& sink);
 
 private:
     void pruneDeadStorage(DiagnosticSink& sink);
@@ -65,6 +75,7 @@ private:
     /// Drops bits of continuous assignments of a constant 'Z when something else
     /// drives the same bits (the other driver wins, as synthesis resolves it).
     void dropOverriddenZ();
+    void classifyDrivenInputs(DiagnosticSink& sink);
     void checkMultipleDrivers(DiagnosticSink& sink);
 
     ModuleBody& body_;

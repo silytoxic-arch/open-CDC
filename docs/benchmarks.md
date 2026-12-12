@@ -76,7 +76,7 @@ CTest 中的 `bench.generate_soc` 和 `cli.bench_soc`（标签 `bench`）生成 
 
 - 分析是单线程的。前端约占总耗时的 25–70%（取决于实例数），不在本项目控制之内。
 - 超过约 300 万个寄存器时，7 GB 内存的机器会耗尽内存（`soc --blocks 40000` 实测在约 6 GB 时被系统终止）。
-- GUI 能显示 17 万条路径，但层次树仍然为每个实例创建一个条目（34 万个实例时填充约需 2 s）。
+- 0.7.0 的 GUI 能显示 17 万条路径。当时的层次树为每个实例创建一个条目，34 万个实例时填充约需 2 s。最新 macOS 层次树的同机对照见 [层次树性能阶段记录](progress/stage-macos-hierarchy-model.md)。
 
 ## 7. 接手后的规模复测（2026-11-29）
 
@@ -102,3 +102,77 @@ CTest 中的 `bench.generate_soc` 和 `cli.bench_soc`（标签 `bench`）生成 
 | soc_1m | 1,023,456 | 177,745 | 176,380 / 1,365 | 19.53 s | 2,490.81 |
 
 两项均 0 分析错误、0 告警，退出 3。新增 resolved-net 规范化未改变这些输入的结果。单次实测，不据此推断稳定的性能提升或下降；规模语料不含新的显式多驱动总线。测量开始时另有短暂 DMG 校验读取，未做系统空载校准。日志为 `build/final-bench-soc_100k.log` 与 `build/final-bench-soc_1m.log`。
+
+## 8. OpenCDC 0.96.1 的 macOS 规模与报表复测（2026-12-03）
+
+本机为 Apple M4 Mac（`Mac16,10`）、10 个逻辑 CPU、32 GiB 内存、macOS 15.3.1。两版使用 Apple Clang 17.0.0、CMake 4.0.2 的 arm64 Release 构建，Strict CDC 均为策略 223。基线是 `b4e4329`，候选使用分块写入的 macOS CSV 发布。
+
+下表各格为墙钟耗时（秒）和峰值 RSS（十进制 MB）。仅分析及分析加 CSV 各运行三遍并报告中位数，同时导出 JSON、HTML、CSV 的一栏为单次实测。测量按顺序执行，通过 macOS `/usr/bin/time -l` 采集，每个用例均带 `--require-clean`。数值包含分析、报表写入及进程退出的时间。
+
+| 设计 | 版本 | 仅分析 | 分析 + CSV | 分析 + JSON、HTML、CSV |
+|---|---|---|---|---|
+| soc_100k | 基线 | 0.78 s / 375.64 MB | 0.79 s / 389.19 MB | 2.49 s / 403.29 MB |
+| soc_100k | 分块写入 | 0.81 s / 387.63 MB | 0.79 s / 387.63 MB | 2.50 s / 405.65 MB |
+| soc_1m | 基线 | 24.63 s / 2,897.13 MB | 24.77 s / 2,882.16 MB | 33.07 s / 2,879.42 MB |
+| soc_1m | 分块写入 | 24.64 s / 2,885.99 MB | 24.78 s / 2,899.59 MB | 33.08 s / 2,882.70 MB |
+
+两版均报告 102,378 / 1,023,456 个寄存器和 17,788 / 177,745 条 CDC 路径。两组用例均为 0 分析错误、0 告警，注入的违规触发严格验收并使 CLI 退出 3。四个 CSV 逐字节一致，排除运行时间字段后 JSON 内容相同。新版百万寄存器用例的 JSON 为 912.89 MB，HTML 为 15.30 MB，路径 CSV 为 77.82 MB。HTML 展示 5,000 条待关注路径，JSON 和 CSV 保留全部路径。
+
+整次运行的峰值包含 HDL 展开和分析图，占用约 2.9 GB。单独计量 177,745 条合成路径的 CSV 发布时，额外峰值 RSS 从 310.08 MB 降至 0.98 MB。测量范围见 [CSV 导出阶段记录](progress/stage-macos-streamed-csv-reports.md)。
+
+```sh
+python3 tools/bench/gen_bench.py soc --domains 8 --blocks 1250 --out bench/soc_100k
+python3 tools/bench/gen_bench.py soc --domains 8 --blocks 12500 --out bench/soc_1m
+/usr/bin/time -l <Release-CLI> analyze bench/soc_1m/bench.ocdc.json --quiet --require-clean
+/usr/bin/time -l <Release-CLI> analyze bench/soc_1m/bench.ocdc.json --quiet --require-clean --csv report-csv
+/usr/bin/time -l <Release-CLI> analyze bench/soc_1m/bench.ocdc.json --quiet --require-clean \
+    --json report.json --html report.html --csv report-csv
+```
+
+## 7. 当前 macOS 规模复测与 FIFO 归组优化
+
+macOS 15.3.1 / Apple M4 / 32 GiB，Apple Clang 17 arm64 Release。同一输入、交错三次中位数，CLI `--quiet --require-clean`，不含报告导出：
+
+| 设计 | 基线 fe2919b | FIFO 范围索引 | 峰值 RSS 中位数（基线 / 候选） |
+|---|---:|---:|---:|
+| soc_100k | 0.77 s | 0.76 s | 375.52 / 359.60 MB |
+| soc_1m | 23.88 s | 8.82 s | 2,814.95 / 2,803.96 MB |
+
+百万寄存器用例约减少 63% 耗时；10 万规模基本相当，内存基本相当。两个规模的完整六份 CSV 逐字节一致，100k 的完整 JSON 排除运行时间字段后一致。基准含故意的违例，两版严格退出码均为 3。具体方法、适用范围与回归见 [FIFO 结构范围索引](progress/stage-macos-fifo-structure-index.md)。第 2 节仍保留旧版本和旧机器的历史记录，不应直接跨机器比较。
+
+## 8. macOS 结果视图与取消检查
+
+Apple M4 / 32 GiB / macOS 15.3.1，Apple Clang 17 arm64 Release，原生 Cocoa。每个规模顺序单次运行；不是中位数，也不作为跨版本加速对照。
+
+| 设计 | 首次计算 | 计算及视图填充 | 抓帧完成 | 全过程最大事件循环间隔 | CDC 阶段取消响应 | 全过程峰值 RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| soc_100k | 0.704 s | 878 ms | 915 ms | 182 ms | 4 ms | 843.83 MB |
+| soc_1m | 8.068 s | 8,452 ms | 8,490 ms | 427 ms | 16 ms | 5,338.64 MB |
+
+全过程包括首次分析、成功重分析及取消第三次分析，内存包含保留的分析结果，不能与单次 CLI RSS 直接比较。抓帧时间由启动分析到 window.grab() 完成，包含结果填充，不代表显示器呈现时刻。两规模均验证首次违例与原理图匹配、成功重跑保留另一条所选路径、取消后保留上一份结果。详见 [首次违例原理图定位](progress/stage-macos-initial-violation-schematic.md)。
+
+```sh
+<Release-App>/Contents/MacOS/OpenCDC --result-scale-test bench/soc_1m/bench.ocdc.json --screenshot result.png
+```
+
+## macOS 复位链源位查询（0.96.1，2026-12-11）
+
+基线 `0c8cfcc`。Apple M4、macOS 15.3.1、AppleClang 17.0.0，Release `-O3 -DNDEBUG`，本项目告警作为错误。每例在无其他构建/回归负载时交错运行基线/候选各三次，以下均为中位数。时间是 Python `perf_counter` 测得的完整 CLI 进程墙钟时间；`/usr/bin/time -l` 记录峰值 RSS 和 peak physical footprint。命令不写 JSON/HTML/CSV，退出码均为 0。
+
+| 生成设计 | 寄存器字 | 物理寄存器位 | 基线 → 候选总时间 | 峰值 RSS | 峰值物理 footprint |
+|---|---:|---:|---:|---:|---:|
+| 宽复位链：B=1,W=64,000 | 4 | 192,001 | 6.4800 → 0.1675 s | 132.89 → 127.39 MiB | 97.23 → 94.55 MiB |
+| 标量对照：B=2,000,W=1 | 8,000 | 8,000 | 0.0487 → 0.0485 s | 43.77 → 43.34 MiB | 21.30 → 20.77 MiB |
+| 标量对照：B=8,000,W=1 | 32,000 | 32,000 | 0.1916 → 0.1914 s | 116.42 → 133.75 MiB | 74.92 → 77.31 MiB |
+
+```sh
+python3 tools/bench/gen_bench.py reset --blocks 1 --width 64000 --out /tmp/reset-wide
+/usr/bin/time -l /path/to/opencdc analyze /tmp/reset-wide/bench.ocdc.json --quiet --require-clean
+# 标量对照改为 --blocks 2000/8000 --width 1；默认 --tap 2。
+```
+
+生成器使用三拍异步断言/同步释放复位链；第二拍最高位驱动内部寄存器的异步复位。`--tap 1` 是严格退出码 3 的反例，`--tap 2/3` 为退出码 0 的对照。寄存器位数为 `B*(3*W+1)`，不能把宽总线位数称作寄存器字数。
+
+原因是逐位识别时重复扫描整个字的消费者列表。稀疏位区间改用仅在本次复位识别期间存在的区间索引，按原始消费者次序回放；标量、小列表及密集读取保持线性扫描。该数据只代表上述设计，不外推至所有工程。内存包含前端和整个分析流程，RSS 受共享页和运行噪声影响；8,000 个标量链的 footprint 中位数有约 2.4 MiB 增量，不能宣称所有设计内存都下降。
+
+补充无包装平坦 64,000 位 RTL 的三次中位数为 6.5152 → 0.1524 秒，32,000 位为 1.6773 → 0.0950 秒。完整 JSON/CSV 另行执行并与基线核对，不把报告输出混入上述时间。见 [本轮阶段记录](progress/stage-macos-reset-consumer-index.md)。

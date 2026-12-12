@@ -87,7 +87,43 @@ TEST_CASE("Alias loops terminate", "[graph]") {
                                "endmodule\n",
                                "top");
     DesignView v(*b.design);
-    CHECK(driverOfRegisterD(v, "top.q").kind == DriverKind::Loop);
+    const auto [inst, reg] = test::findRegister(*b.design, "top.q");
+    const auto input = v.bitOf(inst, v.bodyOf(inst).registers[reg].d, 0);
+    REQUIRE(input);
+    std::vector<BitRef> hops;
+    const auto driver = v.driver(*input, {}, &hops);
+    REQUIRE(driver.kind == DriverKind::Loop);
+    CHECK(hops.size() == 3);
+    const auto dependency = v.aliasLoopDependency(driver.bit);
+    CHECK(dependency != driver.bit);
+    CHECK(v.aliasLoopDependency(dependency) == driver.bit);
+    CHECK(v.aliasLocation(driver.bit).line != v.aliasLocation(dependency).line);
+}
+
+TEST_CASE("A wide alias loop can cross instance ports", "[graph]") {
+    auto b = test::buildDesign(R"(
+        module relay(input [1:0] i, output [1:0] o);
+            assign o = i;
+        endmodule
+        module top(input clk, output reg [1:0] q);
+            wire [1:0] a;
+            relay u(.i(a), .o(a));
+            always @(posedge clk) q <= a;
+        endmodule
+    )", "top");
+    DesignView v(*b.design);
+    const auto [inst, reg] = test::findRegister(*b.design, "top.q");
+    const auto input = v.bitOf(inst, v.bodyOf(inst).registers[reg].d, 0);
+    REQUIRE(input);
+    const auto [driver, length] = v.driverRun(*input, 2);
+    REQUIRE(driver.kind == DriverKind::Loop);
+    CHECK(length == 1);
+    CHECK(driver.bit == v.driver(*input).bit);
+    const auto dependency = v.aliasLoopDependency(driver.bit);
+    CHECK(dependency.bit == 0);
+    CHECK(v.aliasLocation(driver.bit).line > 0);
+    CHECK(v.aliasLocation(dependency).line > 0);
+    CHECK(driverOfRegisterD(v, "top.q", 1).kind == DriverKind::Loop);
 }
 
 TEST_CASE("The stop callback ends the walk at a given bit", "[graph]") {
@@ -156,4 +192,49 @@ TEST_CASE("Driver runs: one walk for consecutive bits, the same answer as bit by
     const auto [pd, pn] = v.driverRun(*pb, 2);
     CHECK(pn == 1);
     CHECK(pd.kind == v.driver(*pb).kind);
+}
+
+TEST_CASE("Hierarchical tristate pins retain external read and internal write drivers", "[graph]") {
+    std::string hdl = R"(
+module buffer(input en, input [1:0] tx, (* OPENCDC_EXTERNAL_PAD_READ *) inout [1:0] pad, output [1:0] rx);
+    assign pad = en ? tx : 2'bzz;
+    assign rx = pad;
+endmodule
+module bank(input en, input [1:0] tx, inout [1:0] pad, output [1:0] rx);
+    buffer u_buf(.en(en), .tx(tx), .pad(pad), .rx(rx));
+endmodule
+module top(input clk, en, input [1:0] tx, inout [1:0] pad, output reg [1:0] q);
+    wire [1:0] rx;
+    bank u_bank(.en(en), .tx(tx), .pad(pad), .rx(rx));
+    always @(posedge clk) q <= rx;
+endmodule
+)";
+    const auto design = test::buildDesign(hdl, "top");
+    DesignView view(*design.design);
+    auto [instance, index] = test::findRegister(view.design(), "top.q");
+    const auto& reg = view.bodyOf(instance).registers[index];
+    for (const std::uint32_t bit : {0u, 1u}) {
+        const auto read = view.bitOf(instance, reg.d, bit);
+        REQUIRE(read);
+        const auto [source, length] = view.driverRun(*read, 2 - bit);
+        CHECK(length == 1);
+        REQUIRE(source.kind == DriverKind::PrimaryInput);
+        CHECK(view.name(source.bit) == "top.pad[" + std::to_string(bit) + "]");
+        const auto stopped = view.driver(*read, [&](const BitRef& at) { return at == source.bit; });
+        CHECK(stopped.kind == DriverKind::Undriven);
+        CHECK(stopped.bit == source.bit);
+        REQUIRE(view.isPad(source.bit));
+        const auto mux = view.padInternal(source.bit);
+        REQUIRE(mux);
+        CHECK(view.driver(*mux).kind == DriverKind::Cell);
+    }
+
+    const std::string marker = "(* OPENCDC_EXTERNAL_PAD_READ *) ";
+    hdl.erase(hdl.find(marker), marker.size());
+    const auto unmarked = test::buildDesign(hdl, "top");
+    DesignView ordinary(*unmarked.design);
+    auto [ordinaryInst, ordinaryIndex] = test::findRegister(ordinary.design(), "top.q");
+    const auto read = ordinary.bitOf(ordinaryInst, ordinary.bodyOf(ordinaryInst).registers[ordinaryIndex].d, 0);
+    REQUIRE(read);
+    CHECK(ordinary.driver(*read).kind == DriverKind::Cell);
 }

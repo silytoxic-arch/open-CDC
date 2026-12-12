@@ -1,5 +1,7 @@
 #include "core/TextEncoding.h"
 
+#include "../TestUtil.h"
+
 #include <catch2/catch_test_macros.hpp>
 
 using namespace opencdc;
@@ -43,4 +45,20 @@ TEST_CASE("Source text decoding: UTF-8, BOM, UTF-16, GB18030, Windows-1252", "[c
     auto latin = decodeSourceText("// d\xE9j\xE0 vu\n");
     CHECK(latin.encoding == "Windows-1252");
     CHECK(latin.utf8 == "// d\xC3\xA9j\xC3\xA0 vu\n");
+}
+
+TEST_CASE("Source text accepts an empty regular file and rejects a directory", "[core][encoding]") {
+    test::TempDir dir;
+    dir.write("empty.sdc", "");
+    const auto empty = readSourceText(dir.path() / "empty.sdc");
+    REQUIRE(empty);
+    CHECK(empty->utf8.empty());
+    CHECK_FALSE(readSourceText(dir.path()));
+    CHECK_FALSE(readSourceText(dir.path() / "missing.sdc"));
+
+    const std::string text = std::string(20000, 'a') + "\ntail\n";
+    dir.write("multi_chunk.v", text);
+    const auto content = readSourceText(dir.path() / "multi_chunk.v");
+    REQUIRE(content);
+    CHECK(content->utf8 == text);
 }

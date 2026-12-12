@@ -12,8 +12,11 @@
 
 #include <algorithm>
 #include <functional>
+#include <initializer_list>
 #include <ostream>
+#include <span>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 namespace opencdc::engine {
@@ -33,71 +36,114 @@ public:
         Body body;
     };
 
-    JsonWriter(std::ostream& os, int indent) : os_(os), indent_(indent) {}
+    JsonWriter(std::ostream& os, int indent) : os_(os), indent_(indent) {
+        pending_.reserve(kChunkBytes);
+    }
+
+    void finish() {
+        if (!pending_.empty()) {
+            os_.write(pending_.data(), static_cast<std::streamsize>(pending_.size()));
+            pending_.clear();
+        }
+    }
 
     void value(int level, const json& v) {
         // Invalid UTF-8 is replaced instead of throwing (source text may be Latin-1/GBK).
         const std::string text = v.dump(indent_, ' ', false, json::error_handler_t::replace);
         if (indent_ < 0 || level == 0) {
-            os_ << text;
+            append(text);
             return;
         }
-        const std::string pad = "\n" + std::string(static_cast<std::size_t>(indent_ * level), ' ');
         // Raw newlines only occur as layout (strings escape them).
+        const std::string_view view(text);
         std::size_t from = 0;
         for (auto nl = text.find('\n'); nl != std::string::npos; nl = text.find('\n', from)) {
-            os_.write(text.data() + from, static_cast<std::streamsize>(nl - from));
-            os_ << pad;
+            append(view.substr(from, nl - from));
+            newLine(level);
             from = nl + 1;
         }
-        os_.write(text.data() + from, static_cast<std::streamsize>(text.size() - from));
+        append(view.substr(from));
     }
 
-    void object(int level, const std::vector<Member>& members) {
+    void object(int level, std::initializer_list<Member> members) {
+        object(level, std::span(members.begin(), members.size()));
+    }
+
+    void object(int level, std::span<const Member> members) {
         if (members.empty()) {
-            os_ << "{}";
+            append("{}");
             return;
         }
-        os_ << '{';
+        append("{");
         bool first = true;
         for (const auto& m : members) {
             open(level, first);
-            os_ << json(m.key).dump() << (indent_ < 0 ? ":" : ": ");
+            append(json(m.key).dump());
+            append(indent_ < 0 ? ":" : ": ");
             m.body(level + 1);
         }
         close(level, '}');
     }
 
-    void array(int level, const std::function<void(const Emit&)>& produce) {
+    template <typename Produce>
+    void arrayEntries(int level, const Produce& produce) {
         bool first = true;
-        produce([&](const json& v) {
+        produce([&](const auto& entry) {
             if (first)
-                os_ << '['; // written lazily, so that an empty array stays "[]"
+                append("["); // written lazily, so that an empty array stays "[]"
             open(level, first);
-            value(level + 1, v);
+            entry(level + 1);
         });
         if (first)
-            os_ << "[]";
+            append("[]");
         else
             close(level, ']');
     }
 
+    void array(int level, const std::function<void(const Emit&)>& produce) {
+        arrayEntries(level, [&](const auto& emit) {
+            produce([&](const json& v) { emit([&](int l) { value(l, v); }); });
+        });
+    }
+
 private:
+    static constexpr std::size_t kChunkBytes = 64 * 1024;
+
+    void append(std::string_view bytes) {
+        if (bytes.size() > kChunkBytes - pending_.size())
+            finish();
+        if (bytes.size() > kChunkBytes)
+            os_.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        else
+            pending_.append(bytes);
+    }
+    void newLine(int level) {
+        append("\n");
+        const auto spaces = static_cast<std::size_t>(indent_) * static_cast<std::size_t>(level);
+        for (auto left = spaces; left > 0;) {
+            if (pending_.size() == kChunkBytes)
+                finish();
+            const auto count = std::min(left, kChunkBytes - pending_.size());
+            pending_.append(count, ' ');
+            left -= count;
+        }
+    }
     void open(int level, bool& first) {
         if (!first)
-            os_ << ',';
+            append(",");
         first = false;
         if (indent_ >= 0)
-            os_ << '\n' << std::string(static_cast<std::size_t>(indent_ * (level + 1)), ' ');
+            newLine(level + 1);
     }
     void close(int level, char bracket) {
         if (indent_ >= 0)
-            os_ << '\n' << std::string(static_cast<std::size_t>(indent_ * level), ' ');
-        os_ << bracket;
+            newLine(level);
+        append(std::string_view(&bracket, 1));
     }
 
     std::ostream& os_;
     int indent_;
+    std::string pending_;
 };
 
 json locationJson(const SourceLocation& loc) {
@@ -106,15 +152,59 @@ json locationJson(const SourceLocation& loc) {
     return {{"file", loc.file}, {"line", loc.line}, {"column", loc.column}};
 }
 
-json instanceJson(const frontend::InstanceInfo& inst) {
-    json children = json::array();
-    for (const auto& c : inst.children)
-        children.push_back(instanceJson(c));
-    return {{"name", inst.name},
-            {"definition", inst.definition},
-            {"hierPath", inst.hierPath},
-            {"location", locationJson(inst.location)},
-            {"children", std::move(children)}};
+void writeInstances(JsonWriter& w, int level, const std::vector<frontend::InstanceInfo>& instances) {
+    w.arrayEntries(level, [&](const auto& emit) {
+        for (const auto& inst : instances) {
+            emit([&](int l) {
+                w.object(l, {
+                    {"children", [&](int m) { writeInstances(w, m, inst.children); }},
+                    {"definition", [&](int m) { w.value(m, inst.definition); }},
+                    {"hierPath", [&](int m) { w.value(m, inst.hierPath); }},
+                    {"location", [&](int m) { w.value(m, locationJson(inst.location)); }},
+                    {"name", [&](int m) { w.value(m, inst.name); }},
+                });
+            });
+        }
+    });
+}
+
+void writeElaboration(JsonWriter& w, int level, const frontend::ElaborationSummary& e) {
+    w.object(level, {
+        {"definitions",
+         [&](int l) {
+             w.array(l, [&](const JsonWriter::Emit& emit) {
+                 for (const auto& d : e.definitions)
+                     emit(json{{"name", d.name}, {"kind", d.kind}, {"location", locationJson(d.location)}});
+             });
+         }},
+        {"hierarchy", [&](int l) { writeInstances(w, l, e.topInstances); }},
+        {"instanceCount", [&](int l) { w.value(l, e.instanceCount); }},
+        {"parsedFiles",
+         [&](int l) {
+             w.array(l, [&](const JsonWriter::Emit& emit) {
+                 for (const auto& f : e.parsedFiles)
+                     emit(toUtf8(f));
+             });
+         }},
+        {"searchedVerilogLibraryFiles",
+         [&](int l) {
+             w.array(l, [&](const JsonWriter::Emit& emit) {
+                 for (const auto& f : e.searchedVerilogLibraryFiles)
+                     emit(toUtf8(f));
+             });
+         }},
+    });
+}
+
+json registerClockJson(const clock::ClockModel& clocks, const clock::RegisterClocking& capture) {
+    auto edges = json::array();
+    for (const auto& edge : capture.clocks)
+        edges.push_back({{"clock", clocks.clock(edge.clock).name},
+                         {"edge", edge.edge == ir::Edge::Pos ? "posedge" : "negedge"}});
+    return {{"status", capture.status == clock::ClockStatus::Resolved   ? "resolved"
+                        : capture.status == clock::ClockStatus::Constant ? "constant"
+                                                                          : "unresolved"},
+            {"clocks", std::move(edges)}, {"gated", capture.gated}, {"muxed", capture.muxed}, {"reason", capture.reason}};
 }
 
 json registerJson(const ir::Design& d, const ir::InstanceNode& inst, const ir::Register& r,
@@ -140,18 +230,7 @@ json registerJson(const ir::Design& d, const ir::InstanceNode& inst, const ir::R
     if (clocks) {
         const auto global =
             static_cast<std::size_t>(inst.registerBase) + static_cast<std::size_t>(&r - b.registers.data());
-        const auto& rc = clocks->registers.at(global);
-        json cl = json::array();
-        for (const auto& ce : rc.clocks)
-            cl.push_back({{"clock", clocks->clock(ce.clock).name},
-                          {"edge", ce.edge == ir::Edge::Pos ? "posedge" : "negedge"}});
-        reg["domain"] = {{"status", rc.status == clock::ClockStatus::Resolved   ? "resolved"
-                                    : rc.status == clock::ClockStatus::Constant ? "constant"
-                                                                               : "unresolved"},
-                         {"clocks", std::move(cl)},
-                         {"gated", rc.gated},
-                         {"muxed", rc.muxed},
-                         {"reason", rc.reason}};
+        reg["domain"] = registerClockJson(*clocks, clocks->registers.at(global));
     }
     return reg;
 }
@@ -197,56 +276,143 @@ void writeRtl(JsonWriter& w, int level, const ir::Design& d, const clock::ClockM
     });
 }
 
-json clocksJson(const clock::ClockModel& m, const constraints::ConstraintSet* cons, UnknownClockPolicy policy) {
-    json j;
-    json list = json::array();
-    for (const auto& c : m.clocks) {
-        json e = {{"name", c.name},
-                  {"kind", clock::toString(c.kind)},
-                  {"source", c.sourceName},
-                  {"master", c.master.valid() ? json(m.clock(c.master).name) : json(nullptr)},
-                  {"periodNs", c.periodNs ? json(*c.periodNs) : json(nullptr)},
-                  {"frequencyMHz", c.periodNs && *c.periodNs > 0 ? json(1000.0 / *c.periodNs) : json(nullptr)},
-                  {"periodRatio", c.periodRatio ? json(*c.periodRatio) : json(nullptr)},
-                  {"periodBasis", c.periodBasis.empty() ? json(nullptr) : json(c.periodBasis)},
-                  {"waveform", c.waveform},
-                  {"definedAt", locationJson(c.definedAt)},
-                  {"posedgeRegisters", c.posedgeRegisters},
-                  {"negedgeRegisters", c.negedgeRegisters},
-                  {"gatedRegisters", c.gatedRegisters},
-                  {"aliases", c.aliases}};
-        list.push_back(std::move(e));
-    }
-    j["clocks"] = std::move(list);
-    json rel = json::array();
-    for (std::size_t i = 0; i < m.clocks.size(); ++i)
-        for (std::size_t k = i + 1; k < m.clocks.size(); ++k) {
-            const clock::ClockId a{static_cast<std::uint32_t>(i)};
-            const clock::ClockId b{static_cast<std::uint32_t>(k)};
-            rel.push_back({{"a", m.clocks[i].name},
-                           {"b", m.clocks[k].name},
-                           {"relation", clock::toString(m.relation(a, b))},
-                           {"reason", m.reason(a, b)}});
+json clockConstraintsJson(const clock::ClockModel& m, const constraints::ConstraintSet& cons) {
+    json files = json::array();
+    for (const auto& f : cons.files)
+        files.push_back(toUtf8(f));
+    json j = {{"files", std::move(files)},
+              {"clockDefinitions", cons.clocks.size()},
+              {"clockGroups", cons.groups.size()},
+              {"inputDelays", cons.inputDelays.size()},
+              {"outputDelays", cons.outputDelays.size()},
+              {"clockExceptions", cons.clockExceptions.size()},
+              {"pathExceptions", cons.pathExceptions.size()},
+              {"ignoredCommands", cons.ignoredCommands}};
+    const auto appendLimits = [&](const char* key, const auto& entries) {
+        if (entries.empty())
+            return;
+        auto limits = json::array();
+        for (const auto& limit : entries) {
+            limits.push_back({{"scope", limit.clockScope ? "clock" : "path"},
+                              {"from", limit.from},
+                              {"to", limit.to},
+                              {"value", limit.value ? json(*limit.value) : json(nullptr)},
+                              {"unit", limit.unit},
+                              {"origin", limit.deferred ? "deferred" : "literal"},
+                              {"status", limit.value ? "resolved" : "unresolved"},
+                              {"location", locationJson(limit.location)}});
+            if (limit.clockInclusive)
+                limits.back()["mode"] = "clock-inclusive";
+            if (limit.boundary == constraints::TimingBoundary::ConfigurationClock)
+                limits.back()["endpointType"] = "configuration-clock";
+            if (limit.boundary == constraints::TimingBoundary::PhyReset)
+                limits.back()["endpointType"] = "phy-reset";
         }
-    j["relations"] = std::move(rel);
-    j["unknownRelationPolicy"] = toString(policy);
-    j["registersResolved"] = m.resolvedRegisters();
-    j["registersUnresolved"] = m.unresolvedRegisters();
-    j["latches"] = m.latchCount;
-    if (cons) {
-        json files = json::array();
-        for (const auto& f : cons->files)
-            files.push_back(toUtf8(f));
-        j["constraints"] = {{"files", std::move(files)},
-                            {"clockDefinitions", cons->clocks.size()},
-                            {"clockGroups", cons->groups.size()},
-                            {"inputDelays", cons->inputDelays.size()},
-                            {"outputDelays", cons->outputDelays.size()},
-                            {"clockExceptions", cons->clockExceptions.size()},
-                            {"pathExceptions", cons->pathExceptions.size()},
-                            {"ignoredCommands", cons->ignoredCommands}};
+        j[key] = std::move(limits);
+    };
+    appendLimits("maxDelayLimits", m.maxDelayLimits);
+    appendLimits("minDelayLimits", m.minDelayLimits);
+    if (!m.multicyclePaths.empty()) {
+        auto multicycles = json::array();
+        for (const auto& path : m.multicyclePaths) {
+            auto selectors = json::array();
+            for (const auto& selector : path.selectors)
+                selectors.push_back({{"option", selector.option}, {"selection", selector.selection},
+                                     {"clocks", selector.clocks}});
+            multicycles.push_back({{"cycles", path.cycles}, {"check", path.hold ? "hold" : "setup"},
+                                   {"reference", path.start ? "start" : "end"},
+                                   {"transition", path.transition.empty() ? "both" : path.transition},
+                                   {"selectorStatus", path.matched ? "matched" : "unresolved"},
+                                   {"selectors", std::move(selectors)}, {"location", locationJson(path.location)}});
+            if (!path.scope.empty())
+                multicycles.back()["instanceScope"] = path.scope;
+        }
+        j["multicyclePaths"] = std::move(multicycles);
     }
     return j;
+}
+
+void writeClockAnalysis(JsonWriter& w, int level, const clock::ClockModel& m,
+                        const constraints::ConstraintSet* cons, UnknownClockPolicy policy) {
+    std::vector<JsonWriter::Member> members;
+    members.push_back({"clocks", [&](int l) {
+        w.array(l, [&](const JsonWriter::Emit& emit) {
+            for (const auto& c : m.clocks) {
+                json entry{{"name", c.name},
+                          {"kind", clock::toString(c.kind)},
+                          {"source", c.sourceName},
+                          {"master", c.master.valid() ? json(m.clock(c.master).name) : json(nullptr)},
+                          {"periodNs", c.periodNs ? json(*c.periodNs) : json(nullptr)},
+                          {"frequencyMHz", c.periodNs && *c.periodNs > 0 ? json(1000.0 / *c.periodNs) : json(nullptr)},
+                          {"periodRatio", c.periodRatio ? json(*c.periodRatio) : json(nullptr)},
+                          {"periodBasis", c.periodBasis.empty() ? json(nullptr) : json(c.periodBasis)},
+                          {"waveform", c.waveform},
+                          {"definedAt", locationJson(c.definedAt)},
+                          {"posedgeRegisters", c.posedgeRegisters},
+                          {"negedgeRegisters", c.negedgeRegisters},
+                          {"gatedRegisters", c.gatedRegisters},
+                          {"aliases", c.aliases}};
+                if (!c.blackBoxSources.empty()) {
+                    auto sources = json::array();
+                    for (const auto& source : c.blackBoxSources)
+                        sources.push_back({{"signal", source.signalName}, {"instance", source.instance},
+                                           {"module", source.module}, {"location", locationJson(source.location)}});
+                    entry["blackBoxSources"] = std::move(sources);
+                }
+                if (!c.ambiguousBlackBoxSources.empty()) {
+                    auto sources = json::array();
+                    for (const auto& source : c.ambiguousBlackBoxSources)
+                        sources.push_back({{"signal", source.signalName}, {"location", locationJson(source.location)}});
+                    entry["ambiguousBlackBoxSources"] = std::move(sources);
+                }
+                emit(entry);
+            }
+        });
+    }});
+    if (cons)
+        members.push_back({"constraints", [&](int l) { w.value(l, clockConstraintsJson(m, *cons)); }});
+    members.insert(members.end(), {
+        {"latches", [&](int l) { w.value(l, m.latchCount); }},
+        {"registersResolved", [&](int l) { w.value(l, m.resolvedRegisters()); }},
+        {"registersUnresolved", [&](int l) { w.value(l, m.unresolvedRegisters()); }},
+        {"relations", [&](int l) {
+            w.array(l, [&](const JsonWriter::Emit& emit) {
+                json pair{{"a", ""}, {"b", ""}, {"relation", ""}, {"reason", ""}};
+                auto& launchName = pair["a"].get_ref<std::string&>();
+                auto& captureName = pair["b"].get_ref<std::string&>();
+                auto& relationText = pair["relation"].get_ref<std::string&>();
+                auto& reasonText = pair["reason"].get_ref<std::string&>();
+                bool hasReverse = false;
+                for (std::size_t i = 0; i < m.clocks.size(); ++i) {
+                    const clock::ClockId a{static_cast<std::uint32_t>(i)};
+                    launchName = m.clocks[i].name;
+                    for (std::size_t k = i + 1; k < m.clocks.size(); ++k) {
+                        const clock::ClockId b{static_cast<std::uint32_t>(k)};
+                        const auto forward = m.relation(a, b);
+                        const auto reverse = m.relation(b, a);
+                        const auto& forwardReason = m.reason(a, b);
+                        const auto& reverseReason = m.reason(b, a);
+                        captureName = m.clocks[k].name;
+                        relationText = clock::toString(forward);
+                        reasonText = forwardReason;
+                        const bool needsReverse = forward != reverse || forwardReason != reverseReason;
+                        if (needsReverse) {
+                            pair["reverseRelation"] = clock::toString(reverse);
+                            pair["reverseReason"] = reverseReason;
+                        }
+                        else if (hasReverse) {
+                            pair.erase("reverseRelation");
+                            pair.erase("reverseReason");
+                        }
+                        hasReverse = needsReverse;
+                        emit(pair);
+                    }
+                }
+            });
+        }},
+        {"unknownRelationPolicy", [&](int l) { w.value(l, toString(policy)); }},
+    });
+    w.object(level, members);
 }
 
 json pathJson(const cdc::CdcResult& c, const cdc::CdcPath& p) {
@@ -289,6 +455,23 @@ json pathJson(const cdc::CdcResult& c, const cdc::CdcPath& p) {
                      {"destinationLocation", locationJson(p.dstLoc)},
                      {"ruleHits", std::move(hits)},
                      {"status", cdc::toString(p.status)}};
+    if (const auto* control = c.qualifierControlFor(p)) {
+        const auto reg = [&](const cdc::QualifierRegister& stage) {
+            return json{{"register", stage.name}, {"bit", stage.bit}, {"clock", stage.clock},
+                        {"edge", stage.samplingEdge},
+                        {"location", stage.node < c.nodes.size() ? locationJson(c.nodes[stage.node].loc) : json(nullptr)}};
+        };
+        json dependencies = json::array();
+        for (const auto& link : control->dependencies)
+            dependencies.push_back({{"source", reg(link.source)}, {"target", reg(link.target)},
+                                    {"pin", cdc::toString(link.pin)}, {"direct", link.direct}, {"inverted", link.inverted}});
+        json roots = json::array();
+        for (const auto& tap : control->roots)
+            roots.push_back(reg(tap));
+        pj["qualifierControl"] = {{"root", reg(control->root)}, {"roots", std::move(roots)}, {"synchronizerPath", control->synchronizerPath},
+                                 {"complete", control->complete}, {"dependencies", std::move(dependencies)},
+                                 {"scope", "register-input dependencies; protocol timing not verified"}};
+    }
     pj["waived"] = p.waived;
     pj["sourceUnclocked"] = p.srcUnclocked;
     pj["groupSize"] = p.groupSize;
@@ -354,19 +537,6 @@ json cdcSmall(const cdc::CdcResult& c) {
     j["rules"] = std::move(rulesMeta);
 
 
-    json structures = json::array();
-    for (const auto& s : c.structures)
-        structures.push_back({{"id", s.id},
-                              {"type", cdc::toString(s.type)},
-                              {"name", s.name},
-                              {"sourceClock", s.srcClock},
-                              {"destinationClock", s.dstClock},
-                              {"status", cdc::toString(s.status)},
-                              {"paths", s.paths},
-                              {"registers", s.registers},
-                              {"notes", s.notes}});
-    j["structures"] = std::move(structures);
-
     json waivers = json::array();
     for (const auto& w : c.waivers)
         waivers.push_back({{"id", w.id},
@@ -394,16 +564,78 @@ json cdcSmall(const cdc::CdcResult& c) {
                            {"relation", std::string(clock::toString(o.relation))},
                            {"location", locationJson(o.loc)},
                            {"fingerprint", o.fingerprint},
+                           {"fingerprintVerified", o.fingerprintVerified},
                            {"waiver", o.waiver.empty() ? json(nullptr) : json(o.waiver)}});
     j["outputCrossings"] = std::move(outputs);
     return j;
 }
 
-void writeCdc(JsonWriter& w, int level, const cdc::CdcResult& c) {
+void writeCdc(JsonWriter& w, int level, const cdc::CdcResult& c, const graph::DesignView* view,
+              const clock::ClockModel* clocks) {
     const json small = cdcSmall(c);
     auto member = [&](const char* key) { return [&w, &small, key](int l) { w.value(l, small.at(key)); }; };
+    const auto addBlackBoxDrivers = [view](json& connection, const std::optional<cdc::BlackBoxDriverEvidence>& evidence) {
+        if (!view || !evidence)
+            return;
+        auto drivers = json::array();
+        for (const auto& driver : evidence->drivers) {
+            const auto info = cdc::blackBoxDriverInfo(*view, driver);
+            drivers.push_back({{"instance", info.instance}, {"module", info.module},
+                               {"location", locationJson(info.location)}});
+        }
+        connection["blackBoxDrivers"] = std::move(drivers);
+        connection["blackBoxDriverEvidenceComplete"] = evidence->complete;
+    };
+    const auto connections = [&](const std::vector<cdc::SkippedConnection>& rows, int l) {
+        w.array(l, [&](const JsonWriter::Emit& emit) {
+            for (const auto& row : rows) {
+                const auto& source = c.nodes.at(row.source);
+                const auto& destination = c.nodes.at(row.destination);
+                json connection{{"source", source.name},
+                          {"sourceNode", row.source},
+                          {"sourceKind", cdc::toString(source.kind)},
+                          {"sourceLocation", locationJson(source.loc)},
+                          {"destinationNode", row.destination},
+                          {"destinationLocation", locationJson(destination.loc)},
+                          {"destinationPin", row.pinName()},
+                          {"missingClock", cdc::toString(row.missingClock)}};
+                if (destination.kind == cdc::SourceKind::Latch) {
+                    connection["destinationLatch"] = destination.name;
+                    connection["destinationKind"] = cdc::toString(destination.kind);
+                }
+                else {
+                    connection["destinationRegister"] = destination.name;
+                }
+                if (view && row.inputBits) {
+                    auto ranges = json::array();
+                    for (const auto& [first, last] : row.inputBits->ranges)
+                        ranges.push_back(cdc::inputBitRangeName(*view, source, first, last));
+                    connection["sourceBitRanges"] = std::move(ranges);
+                    connection["sourceBitsComplete"] = row.inputBits->complete;
+                }
+                if (const auto* capture = cdc::skippedRegisterCapture(clocks, source.kind, destination, row))
+                    connection["captureClocking"] = registerClockJson(*clocks, *capture);
+                addBlackBoxDrivers(connection, row.blackBoxDrivers);
+                emit(connection);
+            }
+        });
+    };
     w.object(level, {
         {"clockPairs", member("clockPairs")},
+        {"combinationalLoopCuts",
+         [&](int l) {
+             w.array(l, [&](const JsonWriter::Emit& emit) {
+                 if (!view)
+                     return;
+                 const auto endpoint = [&](const cdc::LoopCutEndpoint& site) {
+                     return json{{"signal", cdc::loopEndpointName(*view, site)},
+                                 {"outputBit", site.outputBit ? json(*site.outputBit) : json(nullptr)},
+                                 {"location", locationJson(cdc::loopEndpointLocation(*view, site))}};
+                 };
+                 for (const auto& cut : c.combinationalLoopCuts)
+                     emit(json{{"dependency", endpoint(cut.dependency)}, {"dependent", endpoint(cut.dependent)}});
+             });
+         }},
         {"hitsByRule", member("hitsByRule")},
         {"outputCrossings", member("outputCrossings")},
         {"paths",
@@ -414,8 +646,66 @@ void writeCdc(JsonWriter& w, int level, const cdc::CdcResult& c) {
              });
          }},
         {"rules", member("rules")},
+        {"skippedConnections",
+         [&](int l) {
+             std::vector<JsonWriter::Member> members{
+                 {"fromUnclockedSources", [&](int a) { connections(c.skippedFromUnclockedSources, a); }},
+                 {"toUnclockedDestinations", [&](int a) { connections(c.skippedToUnclockedDestinations, a); }},
+                 {"toTimedOutputs",
+                  [&](int a) {
+                      w.array(a, [&](const JsonWriter::Emit& emit) {
+                          for (const auto& row : c.skippedToTimedOutputs) {
+                              const auto& source = c.nodes.at(row.source);
+                              json checks = json::array();
+                              if (row.setup)
+                                  checks.push_back("setup");
+                              if (row.hold)
+                                  checks.push_back("hold");
+                              json output{{"source", source.name},
+                                        {"sourceNode", row.source},
+                                        {"sourceKind", cdc::toString(source.kind)},
+                                        {"sourceLocation", locationJson(source.loc)},
+                                        {"outputPort", row.port},
+                                        {"outputLocation", locationJson(row.portLocation)},
+                                        {"outputClock", row.clock},
+                                        {"outputClockEdge", row.edgeName()},
+                                        {"constraintLocation", locationJson(row.constraintLocation)},
+                                        {"unverifiedChecks", std::move(checks)},
+                                        {"missingClock", "source"}};
+                              addBlackBoxDrivers(output, row.blackBoxDrivers);
+                              emit(output);
+                          }
+                      });
+                  }},
+             };
+             if (!c.uncheckedModuleConnections.empty()) {
+                 members.push_back({"unknownModuleBoundaries", [&](int a) {
+                     w.array(a, [&](const JsonWriter::Emit& emit) {
+                         for (const auto& row : c.uncheckedModuleConnections)
+                             emit(json{{"instance", row.instance}, {"module", row.module}, {"port", row.port},
+                                       {"connectedSignal", row.signal}, {"location", locationJson(row.location)},
+                                       {"reason", "unknown-module-internal-paths-and-port-timing-unavailable"}});
+                     });
+                 }});
+             }
+             w.object(l, members);
+         }},
         {"stats", member("stats")},
-        {"structures", member("structures")},
+        {"structures",
+         [&](int l) {
+             w.array(l, [&](const JsonWriter::Emit& emit) {
+                 for (const auto& s : c.structures)
+                     emit(json{{"id", s.id},
+                               {"type", cdc::toString(s.type)},
+                               {"name", s.name},
+                               {"sourceClock", s.srcClock},
+                               {"destinationClock", s.dstClock},
+                               {"status", cdc::toString(s.status)},
+                               {"paths", s.paths},
+                               {"registers", s.registers},
+                               {"notes", s.notes}});
+             });
+         }},
         {"waivers", member("waivers")},
     });
 }
@@ -423,8 +713,7 @@ void writeCdc(JsonWriter& w, int level, const cdc::CdcResult& c) {
 } // namespace
 
 void writeJson(const AnalysisResult& r, std::ostream& os, int indent, const AcceptanceResult* acceptance) {
-    // Small members are built as one DOM; the large lists (registers, CDC
-    // paths) are streamed element by element, so memory stays bounded.
+    // Large sections are streamed independently of the top-level metadata.
     // Keys are written in sorted order, as nlohmann::json would.
     json small;
     small["format"] = kResultFormatName;
@@ -434,7 +723,7 @@ void writeJson(const AnalysisResult& r, std::ostream& os, int indent, const Acce
                         {"file", toUtf8(r.project.projectFile.empty() ? r.project.importedFrom
                                                                       : r.project.projectFile)},
                         {"top", r.project.top},
-                        {"language", frontend::toString(r.project.language)},
+                        {"language", frontend::toString(r.project.effectiveLanguage())},
                         {"hdl", r.project.languageSummary()}};
     small["startedAtUtc"] = r.startedAtUtc;
     small["elapsedSeconds"] = r.elapsedSeconds;
@@ -445,37 +734,6 @@ void writeJson(const AnalysisResult& r, std::ostream& os, int indent, const Acce
             {{"name", s.name}, {"status", toString(s.status)}, {"detail", s.detail}, {"seconds", s.seconds}});
     small["stages"] = std::move(stages);
 
-    if (r.elaboration) {
-        const auto& e = *r.elaboration;
-        json files = json::array();
-        for (const auto& f : e.parsedFiles)
-            files.push_back(toUtf8(f));
-        json defs = json::array();
-        for (const auto& d : e.definitions)
-            defs.push_back({{"name", d.name}, {"kind", d.kind}, {"location", locationJson(d.location)}});
-        json tops = json::array();
-        for (const auto& t : e.topInstances)
-            tops.push_back(instanceJson(t));
-        small["elaboration"] = {{"parsedFiles", std::move(files)},
-                                {"definitions", std::move(defs)},
-                                {"instanceCount", e.instanceCount},
-                                {"hierarchy", std::move(tops)}};
-    }
-    else {
-        small["elaboration"] = nullptr;
-    }
-    small["clockAnalysis"] =
-        r.clocks ? clocksJson(*r.clocks, r.constraints.get(), r.project.options.unknownClockRelation) : json(nullptr);
-
-    json diags = json::array();
-    for (const auto& d : r.diagnostics) {
-        diags.push_back({{"code", d.code},
-                         {"severity", toString(d.severity)},
-                         {"message", d.message},
-                         {"location", locationJson(d.location)},
-                         {"notes", d.notes}});
-    }
-    small["diagnostics"] = std::move(diags);
     small["summary"] = {{"errors", r.count(Severity::Error) + r.count(Severity::Fatal)},
                         {"warnings", r.count(Severity::Warning)},
                         {"infos", r.count(Severity::Info)}};
@@ -502,11 +760,35 @@ void writeJson(const AnalysisResult& r, std::ostream& os, int indent, const Acce
     std::vector<JsonWriter::Member> members;
     for (auto it = small.begin(); it != small.end(); ++it)
         members.push_back({it.key(), member(it.key().c_str())});
-    members.push_back({"cdc", r.cdc ? JsonWriter::Body([&](int l) { writeCdc(w, l, *r.cdc); }) : null});
+    members.push_back({"cdc", r.cdc ? JsonWriter::Body([&](int l) {
+        writeCdc(w, l, *r.cdc, r.view.get(), r.clocks.get());
+    }) : null});
+    members.push_back({"clockAnalysis", r.clocks ? JsonWriter::Body([&](int l) {
+        writeClockAnalysis(w, l, *r.clocks, r.constraints.get(), r.project.options.unknownClockRelation);
+    }) : null});
+    members.push_back({"diagnostics", [&](int l) {
+        w.array(l, [&](const JsonWriter::Emit& emit) {
+            json entry{{"code", ""}, {"severity", ""}, {"message", ""}, {"location", nullptr}, {"notes", nullptr}};
+            auto& code = entry["code"].get_ref<std::string&>();
+            auto& severity = entry["severity"].get_ref<std::string&>();
+            auto& message = entry["message"].get_ref<std::string&>();
+            for (const auto& d : r.diagnostics) {
+                code = d.code;
+                severity = toString(d.severity);
+                message = d.message;
+                entry["location"] = locationJson(d.location);
+                entry["notes"] = d.notes;
+                emit(entry);
+            }
+        });
+    }});
+    members.push_back({"elaboration",
+                       r.elaboration ? JsonWriter::Body([&](int l) { writeElaboration(w, l, *r.elaboration); }) : null});
     members.push_back({"rtl", r.design ? JsonWriter::Body([&](int l) { writeRtl(w, l, *r.design, r.clocks.get()); })
                                        : null});
     std::ranges::sort(members, {}, &JsonWriter::Member::key);
     w.object(0, members);
+    w.finish();
 }
 
 std::string toJson(const AnalysisResult& r, int indent) {

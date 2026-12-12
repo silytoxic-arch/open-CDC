@@ -1,0 +1,14 @@
+{
+  "format": "opencdc-project",
+  "version": 1,
+  "top": "reset_second_vhdl",
+  "sources": [
+    "reset.vhd"
+  ],
+  "constraints": [
+    "clock.sdc"
+  ],
+  "options": {
+    "minSyncStages": 2
+  }
+}

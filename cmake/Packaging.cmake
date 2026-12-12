@@ -90,6 +90,7 @@ if(APPLE)
     endif()
     set(CPACK_SYSTEM_NAME "macos-${_opencdc_arch}")
     set(CPACK_GENERATOR "DragNDrop;TGZ")
+    set(CPACK_PROJECT_CONFIG_FILE "${CMAKE_CURRENT_LIST_DIR}/MacPackageLayout.cmake")
     set(CPACK_DMG_VOLUME_NAME "OpenCDC ${PROJECT_VERSION}")
     set(CPACK_DMG_FORMAT "UDZO")
     set(CPACK_STRIP_FILES OFF) # stripping after macdeployqt would break the ad-hoc code signatures

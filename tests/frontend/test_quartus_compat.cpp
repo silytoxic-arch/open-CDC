@@ -982,14 +982,15 @@ TEST_CASE("Quartus SDC: the PLL's output pins, -nowarn, a generated clock on not
                      "create_clock -name clk_100 -period 10 [get_ports clk]\n"
                      "create_clock -name other -period 7 [get_ports clk2]\n"
                      "create_generated_clock -name ssram_clk_out -source [get_pins -compatibility_mode "
-                     "{u_ssram_pll|altpll_component|auto_generated|generic_pll1~PLL_OUTPUT_COUNTER|divclk "
-                     "u_ssram_pll|auto_generated|generic_pll1~PLL_OUTPUT_COUNTER|divclk}] -divide_by 1 [get_ports sram_clk]\n"
+                     "{u_ssram_pll|auto_generated|generic_pll1~PLL_OUTPUT_COUNTER|divclk "
+                     "altpll:u_ssram_pll|auto_generated|generic_pll1~PLL_OUTPUT_COUNTER|divclk}] "
+                     "-divide_by 1 [get_ports sram_clk]\n"
                      "create_generated_clock -name nothing -source [get_ports clk] [get_pins {no|such|pin}]\n"
                      "set_clock_groups -asynchronous -group [get_clocks -nowarn {clk_100 ssram_clk_out *u_ssram_pll*}] "
                      "-group [get_clocks -nowarn {other}]\n");
     CHECK(a.errors() == 0);
-    // the -source pin is the PLL's output (one CON-UNMATCHED for the instance-less spelling, one for no|such|pin)
-    CHECK(a.count("CON-UNMATCHED") == 2);
+    // Both spellings of the declared alias resolve. Only no|such|pin is missing.
+    CHECK(a.count("CON-UNMATCHED") == 1);
     REQUIRE(a.r->clocks);
     const auto* gen = [&]() -> const clock::Clock* {
         for (const auto& c : a.r->clocks->clocks)
@@ -1007,10 +1008,11 @@ TEST_CASE("Quartus SDC: the PLL's output pins, -nowarn, a generated clock on not
     auto b = analyze(dir2, {{"t.v", design}}, "top",
                      "create_clock -name clk_100 -period 10 [get_ports clk]\n"
                      "create_generated_clock -name ssram_clk_out -source [get_pins "
-                     "{u_ssram_pll|altpll_component|auto_generated|generic_pll9~PLL_OUTPUT_COUNTER|divclk}] "
-                     "[get_ports sram_clk]\n");
+                     "{u_ssram_pll|auto_generated|generic_pll9~PLL_OUTPUT_COUNTER|divclk}] "
+                     "[get_ports sram_clk]\n"
+                     "set bogus [get_pins {u_ssram_pll|typo|clk[0]}]\n");
     CHECK(b.errors() == 0);
-    CHECK(b.count("CON-UNMATCHED") == 1);
+    CHECK(b.count("CON-UNMATCHED") == 2);
 }
 
 TEST_CASE("A shift by a constant is wiring, not logic", "[ir][fold][shift-wiring]") {

@@ -81,14 +81,50 @@ TEST_CASE("SeqGraph: direct, inverted, logic and select sources", "[cdc][seqgrap
     CHECK_FALSE(wRec.direct);
 }
 
+TEST_CASE("SeqGraph: an asserted synchronous load uses its reset value", "[cdc][seqgraph]") {
+    const auto built = test::buildDesign(R"(
+        module top(input clk, normal_data, reset_data, output reg q);
+            wire zero = 1'b0;
+            wire stopped = clk & zero;
+            reg force_reset = 1'b1;
+            always @(posedge stopped) force_reset <= normal_data;
+            always @(posedge clk) begin
+                if (force_reset) q <= 1'b0;
+                else if (zero) q <= normal_data;
+            end
+        endmodule
+    )", "top");
+    ir::Design design = *built.design;
+    const auto [inst, index] = test::findRegister(design, "top.q");
+    auto& body = design.body(design.instance(inst).body);
+    auto& reg = body.registers[index];
+    REQUIRE(reg.syncReset);
+    REQUIRE(reg.enable);
+    const auto resetData = body.findNet("reset_data");
+    REQUIRE(resetData);
+    reg.syncReset->value = body.netSig(*resetData);
+
+    graph::DesignView view(design);
+    CollectingDiagnosticSink sink;
+    const auto clocks = clock::analyzeClocks(view, {}, sink);
+    SeqGraph sg(view, sink, nullptr, {}, clocks.get());
+    const auto global = view.globalRegister(inst, index);
+    const auto data = sg.pinBits(global, Pin::Data);
+    REQUIRE(data.size() == 1);
+    REQUIRE(data.front().isDirect());
+    CHECK(sg.nodes()[data.front().directNode].name == "top.reset_data");
+    CHECK(sg.pinBits(global, Pin::Enable).empty());
+    CHECK(sg.dataSignal(global) == body.netSig(*resetData));
+}
+
 TEST_CASE("SeqGraph: consumers of a wide array register are merged runs", "[cdc][seqgraph]") {
     // a RAM's array register: its data bits share the sources of the wide write logic;
     // consumersOf() takes such a run in one pass (Atari800_MiSTer: 9M register bits)
-    auto b = test::buildDesign("module top(input clk, input [1:0] a, input [7:0] d, input we, output reg [7:0] q,\n"
+    auto b = test::buildDesign("module top(input clk, input [9:0] a, input [7:0] d, input we, output reg [7:0] q,\n"
                                "           output reg [3:0] t);\n"
-                               "  reg [7:0] src_d, src_a; reg src_we;\n"
-                               "  always @(posedge clk) begin src_d <= d; src_a <= {6'b0, a}; src_we <= we; end\n"
-                               "  reg [7:0] mem [0:63];\n"
+                               "  reg [7:0] src_d; reg [9:0] src_a; reg src_we;\n"
+                               "  always @(posedge clk) begin src_d <= d; src_a <= a; src_we <= we; end\n"
+                               "  reg [7:0] mem [0:1023];\n"
                                "  always @(posedge clk) begin if (src_we) mem[src_a] <= src_d; q <= mem[a]; end\n"
                                // direct bits next to each other: one record per bit
                                "  always @(posedge clk) t <= src_d[3:0];\n"
@@ -117,9 +153,9 @@ TEST_CASE("SeqGraph: consumers of a wide array register are merged runs", "[cdc]
             CHECK(c.bit == c.bitEnd);
         }
     }
-    // all 512 bits of the array in one record (the same sources for every bit)
+    // All 8192 bits of the array are still summarized as a single consumer run.
     CHECK(memRecords == 1);
-    CHECK(memBits == 512);
+    CHECK(memBits == 8192);
     // negative: direct connections are never merged
     CHECK(tRecords == 4);
 }
@@ -205,6 +241,40 @@ TEST_CASE("SeqGraph cuts combinational loops", "[cdc][seqgraph]") {
     CHECK(std::ranges::any_of(sink.diagnostics(), [](const Diagnostic& d) { return d.code == "GR-COMB-LOOP"; }));
 }
 
+TEST_CASE("Loop cuts from register and output cones are kept in the same CDC result", "[cdc][seqgraph]") {
+    const auto result = analyze(R"(
+        module top(input clk, d, output a, output reg q);
+            wire b, x, y;
+            assign a = b ^ d;
+            assign b = a & d;
+            assign x = y ^ d;
+            assign y = x | d;
+            always @(posedge clk) q <= x;
+        endmodule
+    )", "create_clock -name sys -period 10 [get_ports clk]\n"
+        "set_input_delay -clock sys 0 [get_ports d]\n"
+        "set_output_delay -clock sys 0 [get_ports a]\n");
+    REQUIRE(result.cdc->combinationalLoopCuts.size() == 2);
+    CHECK(result.cdc->stats.combLoops == 2);
+    CHECK(result.countCode("GR-COMB-LOOP") == 2);
+    for (const auto& cut : result.cdc->combinationalLoopCuts)
+        CHECK(cut.dependency.cellOrNet != cut.dependent.cellOrNet);
+}
+
+TEST_CASE("Separate bits of one bus can form independent alias cycles", "[cdc][seqgraph]") {
+    const auto result = analyze(R"(
+        module top(input clk, output reg [3:0] q);
+            wire [1:0] a, b;
+            assign a = b;
+            assign b = a;
+            always @(posedge clk) q <= {a, b};
+        endmodule
+    )", "create_clock -name sys -period 10 [get_ports clk]\n");
+    REQUIRE(result.cdc->combinationalLoopCuts.size() == 2);
+    CHECK(result.cdc->stats.combLoops == 2);
+    CHECK(result.countCode("GR-COMB-LOOP") == 1);
+}
+
 // ---------------------------------------------------------------------------
 // Crossing detection
 // ---------------------------------------------------------------------------
@@ -228,6 +298,35 @@ TEST_CASE("No crossing within one clock, half-cycle or synchronous clocks", "[cd
 
     auto exclusive = analyze(kTwoFlop, "set_clock_groups -physically_exclusive -group clk_a -group clk_b\n");
     CHECK(exclusive.cdc->paths.empty());
+}
+
+TEST_CASE("A broken exclusive clock group cannot suppress CDC paths", "[cdc][constraints]") {
+    constexpr std::string_view rtl = R"(
+module top(input ca, cb, cc, d, output reg src, dst_b, dst_c);
+always @(posedge ca) src <= d;
+always @(posedge cb) dst_b <= src;
+always @(posedge cc) dst_c <= src;
+endmodule
+)";
+    const std::string clocks = "create_clock -name a -period 10 [get_ports ca]\n"
+                               "create_clock -name b -period 12 [get_ports cb]\n"
+                               "create_clock -name c -period 14 [get_ports cc]\n";
+    const std::string group = "set_clock_groups -physically_exclusive -group [get_clocks a]";
+    const auto broken = analyze(rtl, clocks + group + "\n  -group [get_clocks b]\n");
+    CHECK(broken.countSeverity("CON-CLOCK-GROUP-CONTINUATION", Severity::Warning) == 1);
+    CHECK(broken.countCode("CON-GROUP-SINGLE") == 0);
+    REQUIRE(broken.cdc->paths.size() == 2);
+    CHECK(broken.path("top.src", "top.dst_b").relation == clock::ClockRelation::Unknown);
+    CHECK(broken.path("top.src", "top.dst_c").relation == clock::ClockRelation::Unknown);
+
+    const auto fixed = analyze(rtl, clocks + group + " \\\n  -group [get_clocks b]\n");
+    CHECK(fixed.countCode("CON-CLOCK-GROUP-CONTINUATION") == 0);
+    REQUIRE(fixed.cdc->paths.size() == 1);
+    CHECK(fixed.hasPath("top.src", "top.dst_c"));
+
+    const auto single = analyze(rtl, clocks + group + "\n");
+    CHECK(single.countCode("CON-GROUP-SINGLE") == 1);
+    CHECK(single.cdc->paths.empty());
 }
 
 TEST_CASE("Crossings are found across the hierarchy with the full path", "[cdc][crossing]") {
@@ -262,12 +361,18 @@ TEST_CASE("Unclocked inputs are excluded unless set_input_delay assigns a clock"
     CHECK(none.cdc->paths.empty());
     CHECK(none.cdc->stats.excludedNoDomainSources == 1);
     CHECK(none.countCode("CDC-NO-DOMAIN") == 1);
+    const auto& skipped = none.cdc->skippedFromUnclockedSources;
+    REQUIRE(skipped.size() == 1);
+    CHECK(none.cdc->nodes.at(skipped.front().source).name == "top.async_in");
+    CHECK(none.cdc->nodes.at(skipped.front().destination).name == "top.s1");
+    CHECK(skipped.front().missingClock == MissingClock::Source);
 
     // clk_a clocks no register, so it must be created explicitly to be referenced.
     auto clocked = analyze(v, "create_clock -name clk_a -period 10 [get_ports clk_a]\n" + std::string(kAsync) +
                                   "set_input_delay -clock clk_a 1.0 [get_ports async_in]\n");
     const auto& p = clocked.path("top.async_in", "top.s1");
     CHECK(p.srcClockName == "clk_a");
+    CHECK(clocked.cdc->skippedFromUnclockedSources.empty());
 
     // the same with -clock [get_clocks -of_objects [get_ports clk_a]]
     auto of = analyze(v, "create_clock -name clk_a -period 10 [get_ports clk_a]\n" + std::string(kAsync) +
@@ -280,6 +385,99 @@ TEST_CASE("Unclocked inputs are excluded unless set_input_delay assigns a clock"
                               "set_input_delay -clock [get_clocks -of_objects [get_nets y]] 1.0 [get_ports async_in]\n");
     CHECK(bad.cdc->paths.empty());
     CHECK(bad.countCode("CON-UNMATCHED") == 1);
+}
+
+TEST_CASE("A reset analyzed by CDC is excluded from the skipped connection details", "[cdc][crossing]") {
+    const auto result = analyze(R"(
+        module top(input clk, rst, d, output reg q);
+            always @(posedge clk or posedge rst)
+                if (rst) q <= 0;
+                else q <= d;
+        endmodule
+    )", "create_clock -name sys -period 10 [get_ports clk]\n"
+        "set_input_delay -clock sys 0 [get_ports d]\n");
+    REQUIRE(result.cdc->stats.asyncResetCrossings == 1);
+    CHECK(result.cdc->skippedFromUnclockedSources.empty());
+    CHECK(result.cdc->skippedToUnclockedDestinations.empty());
+}
+
+TEST_CASE("Sampling a physical input clock checks both transition edges", "[cdc][crossing][constraints]") {
+    constexpr std::string_view design = R"(
+        module top(input source, capture, data, output reg sampled, stored, ordinary);
+            always @(negedge capture) begin
+                sampled <= source;
+                ordinary <= data;
+            end
+            always @(posedge source) stored <= source;
+        endmodule
+    )";
+    const std::string constraints =
+        "create_clock -name launch -period 10 [get_ports source]\n"
+        "create_clock -name receive -period 13 [get_ports capture]\n";
+    const auto result = analyze(design, constraints);
+    REQUIRE(result.cdc->paths.size() == 1);
+    const auto& path = result.path("top.source", "top.sampled");
+    CHECK(path.srcClockName == "launch");
+    CHECK(path.dstClock.edge == ir::Edge::Neg);
+    CHECK(path.relation == clock::ClockRelation::Unknown);
+    CHECK(std::ranges::any_of(path.notes, [](const std::string& note) {
+        return note.find("'launch' rising") != std::string::npos && note.find("'launch' falling") != std::string::npos;
+    }));
+    REQUIRE(result.cdc->skippedFromUnclockedSources.size() == 1);
+    CHECK(result.cdc->nodes[result.cdc->skippedFromUnclockedSources.front().source].name == "top.data");
+
+    const auto inferred = analyze(design, "");
+    CHECK(inferred.path("top.source", "top.sampled").srcClockName == "source");
+    const auto asynchronous = constraints + "set_clock_groups -asynchronous -group launch -group receive\n";
+    const auto partial = analyze(design, asynchronous +
+        "set_false_path -rise_from [get_clocks launch] -to [get_clocks receive]\n");
+    CHECK(partial.path("top.source", "top.sampled").timingException.empty());
+    CHECK_FALSE(partial.path("top.source", "top.sampled").combinedTimingExceptionCoverage);
+    const auto full = analyze(design, asynchronous +
+        "set_false_path -rise_from [get_clocks launch] -to [get_clocks receive]\n"
+        "set_false_path -fall_from [get_clocks launch] -to [get_clocks receive]\n");
+    CHECK(full.path("top.source", "top.sampled").combinedTimingExceptionCoverage);
+}
+
+TEST_CASE("Sampling declared input clocks uses every target and preserves other vector bits", "[cdc][crossing][constraints]") {
+    constexpr std::string_view design = R"(
+        module top(input capture, input [2:0] io, output fabric_clock, output reg [2:0] sampled);
+            assign fabric_clock = io[1] & capture;
+            always @(posedge capture) sampled <= io;
+        endmodule
+    )";
+    const auto result = analyze(design,
+        "create_clock -name receive -period 13 [get_ports capture]\n"
+        "create_clock -name launch -period 10 [get_ports {io[0] io[2]}]\n"
+        "create_clock -name fabric -period 20 [get_ports fabric_clock]\n"
+        "set_input_delay -clock receive 0 [get_ports {io[2]}]\n");
+    REQUIRE(result.cdc->paths.size() == 1);
+    const auto& path = result.cdc->paths.front();
+    CHECK(path.srcClockName == "launch");
+    CHECK(path.srcName == "top.{io[2], io[0]}");
+    CHECK(path.dstBits == std::vector<std::uint32_t>{0, 2});
+    REQUIRE(result.cdc->skippedFromUnclockedSources.size() == 1);
+    CHECK(result.cdc->nodes[result.cdc->skippedFromUnclockedSources.front().source].name == "top.io[1]");
+}
+
+TEST_CASE("An input clock used as an asynchronous reset keeps its release check", "[cdc][crossing][reset]") {
+    constexpr std::string_view design = R"(
+        module top(input source, capture, output reg sampled, reset_value);
+            always @(posedge capture) sampled <= source;
+            always @(posedge capture or negedge source)
+                if (!source) reset_value <= 0;
+                else reset_value <= 1;
+        endmodule
+    )";
+    const auto result = analyze(design,
+        "create_clock -name launch -period 10 [get_ports source]\n"
+        "create_clock -name receive -period 13 [get_ports capture]\n");
+    CHECK(result.path("top.source", "top.sampled").relation == clock::ClockRelation::Unknown);
+    const auto& reset = result.path("top.source", "top.reset_value");
+    CHECK(reset.pin == Pin::AsyncReset);
+    CHECK(reset.srcUnclocked);
+    CHECK(reset.relation == clock::ClockRelation::Asynchronous);
+    CHECK(hasHit(reset, "CDC-006"));
 }
 
 TEST_CASE("Asynchronous reset crossings become reset paths (stage 5)", "[cdc][crossing]") {
@@ -381,6 +579,50 @@ TEST_CASE("Data captured under a synchronized enable is qualified data", "[cdc][
     CHECK(r.hits("CDC-003") == 0);
 }
 
+TEST_CASE("A data qualifier must be synchronized to a compatible capture clock", "[cdc][sync][qualifier-capture-clock]") {
+    const std::string mode = GENERATE("capture", "independent", "unknown", "generated", "mixed");
+    const std::string style = GENERATE("hold", "zero", "mask");
+    const auto packed = GENERATE(false, true);
+    const auto delayed = GENERATE(false, true);
+    const auto negative = GENERATE(false, true);
+    CAPTURE(mode, style, packed, delayed, negative);
+    std::string rtl = "module top(input clk_a,clk_b,clk_c,sel,v,input [7:0] d,output reg [7:0] q,output reg monitor);"
+                      "reg [7:0] data;reg valid,delay;";
+    rtl += packed ? "reg [1:0] s;" : "reg s1,s2;";
+    const auto first = packed ? "s[0]" : "s1";
+    const auto last = packed ? "s[1]" : "s2";
+    const auto clock = mode == "capture" ? "clk_b" : mode == "mixed" ? "sample_clock" : "clk_c";
+    if (mode == "mixed")
+        rtl += "wire sample_clock=sel ? clk_b : clk_c;";
+    rtl += "always @(posedge clk_a)begin data<=d;valid<=v;end always @(" +
+           std::string(negative ? "negedge " : "posedge ") + clock + ")begin " + first + "<=valid;" + last + "<=" + first + ";monitor<=" + last + ";end ";
+    if (delayed)
+        rtl += "always @(posedge clk_b)delay<=" + std::string(last) + ";";
+    const auto control = delayed ? "delay" : last;
+    if (style == "mask")
+        rtl += "always @(posedge clk_b)q<=data & {8{" + std::string(control) + "}};";
+    else
+        rtl += "always @(posedge clk_b)if(" + std::string(control) + ")q<=data;" + (style == "zero" ? "else q<=0;" : "");
+    rtl += "endmodule";
+    std::string sdc = "create_clock -name clk_a -period 10 [get_ports clk_a]\n"
+                      "create_clock -name clk_b -period 13 [get_ports clk_b]\n";
+    sdc += mode == "generated" ? "create_generated_clock -name clk_c -source [get_ports clk_b] -divide_by 2 [get_ports clk_c]\n"
+                               : "create_clock -name clk_c -period 17 [get_ports clk_c]\n";
+    sdc += mode == "independent" || mode == "mixed"
+        ? "set_clock_groups -asynchronous -group clk_a -group clk_b -group clk_c\n"
+        : "set_clock_groups -asynchronous -group clk_a -group {clk_b clk_c}\n";
+    auto run = analyze(rtl, sdc);
+    const auto& payload = run.path("top.data", "top.q");
+    const bool qualified = mode == "capture" || mode == "generated";
+    CHECK((payload.syncType == SyncType::QualifiedData) == qualified);
+    if (qualified) {
+        CHECK(payload.syncStatus == SyncStatus::ProtocolUnverified);
+        CHECK(payload.reviewStatus() == AnalysisStatus::NeedsReview);
+    } else {
+        CHECK(hasHit(payload, "CDC-003"));
+    }
+}
+
 TEST_CASE("Qualifier through one registered level of control logic", "[cdc][sync]") {
     auto r = analyze("module top(input clk_a, input clk_b, input [7:0] d, input v, output reg [7:0] q);\n"
                      "  reg [7:0] data; reg valid, v1, v2, v3, load;\n"
@@ -392,6 +634,81 @@ TEST_CASE("Qualifier through one registered level of control logic", "[cdc][sync
                      "  end\n"
                      "endmodule\n");
     CHECK(r.path("top.data", "top.q").syncType == SyncType::QualifiedData);
+}
+
+TEST_CASE("Retimed qualifiers cover lowered synchronous clear data without bypassing controls", "[cdc][sync][retimed-qualifier]") {
+    const auto depth = GENERATE(1, 2, 3);
+    const auto bound = GENERATE(0, 1, 2);
+    const std::string kind = GENERATE("plain", "clear", "preset", "async-clear", "async-preset", "inverted", "bypass", "foreign", "opposite");
+    CAPTURE(depth, bound, kind);
+    std::string rtl = "module top(input clk_a,clk_b,rst,bypass,input [7:0] d,input v,"
+                      "output reg [7:0] q,output reg monitor);reg [7:0] data;reg valid,v1,v2;";
+    for (int n = 0; n < depth; ++n)
+        rtl += "reg delay" + std::to_string(n) + ";";
+    rtl += "always @(posedge clk_a)begin data<=d;valid<=v;end "
+           "always @(posedge clk_b)begin v1<=valid;v2<=v1;monitor<=v2;end ";
+    for (int n = 0; n < depth; ++n) {
+        const auto prior = n == 0 ? std::string("v2") : "delay" + std::to_string(n - 1);
+        const auto clock = kind == "foreign" ? "posedge clk_a" : kind == "opposite" ? "negedge clk_b" : "posedge clk_b";
+        const bool async = n == 0 && (kind == "async-clear" || kind == "async-preset");
+        rtl += "always @(" + std::string(clock) + (async ? " or posedge rst" : "") + ") ";
+        if (n == 0 && (kind == "clear" || kind == "preset" || async))
+            rtl += "if(rst) delay0<=1'b" + std::string(kind == "clear" || kind == "async-clear" ? "0" : "1") + ";else ";
+        rtl += "delay" + std::to_string(n) + "<=" + (kind == "inverted" && n == 0 ? "~" : "") + prior + (kind == "bypass" && n == 0 ? "|bypass" : "") + ";";
+    }
+    rtl += "always @(posedge clk_b)if(" + std::string(kind == "inverted" ? "!" : "") + "delay" + std::to_string(depth - 1) + ")q<=data;else q<=0;endmodule";
+    CdcOptions options;
+    options.maxQualifierDepth = static_cast<std::uint32_t>(bound);
+    auto run = analyze(rtl, kAsync, options);
+    const auto& payload = run.path("top.data", "top.q");
+    const bool qualified = depth <= bound && (kind == "plain" || kind == "clear" || kind == "async-clear" || kind == "inverted");
+    CHECK((payload.syncType == SyncType::QualifiedData) == qualified);
+    if (qualified) {
+        CHECK(payload.syncStatus == SyncStatus::ProtocolUnverified);
+        CHECK(payload.reviewStatus() == AnalysisStatus::NeedsReview);
+        CHECK_FALSE(payload.unverified.empty());
+        CHECK_FALSE(hasHit(payload, "CDC-003"));
+    }
+}
+
+TEST_CASE("Retimed common reset cannot replace a data qualifier", "[cdc][sync][retimed-qualifier]") {
+    const auto resetDepth = GENERATE(0, 1, 3);
+    const std::string style = GENERATE("clear", "mask", "select");
+    const auto asyncSourceReset = GENERATE(false, true);
+    const auto foreignResetState = GENERATE(false, true);
+    CAPTURE(resetDepth, style, asyncSourceReset, foreignResetState);
+    std::string rtl = "module top(input clk_a,clk_b,clk_c,rst,valid_in,input [7:0] d,local_data,"
+                      "output reg [7:0] q,output reg monitor);"
+                      "reg [7:0] data;reg flag,valid,v1,v2,b1,b2,bdelay;";
+    for (int n = 0; n < resetDepth; ++n)
+        rtl += "reg reset" + std::to_string(n) + ";";
+    rtl += "always @(posedge clk_a)begin flag<=rst;valid<=valid_in;end ";
+    if (resetDepth > 0) {
+        rtl += "always @(posedge " + std::string(foreignResetState ? "clk_c" : "clk_a") + ")begin ";
+        for (int n = 0; n < resetDepth; ++n)
+            rtl += "reset" + std::to_string(n) + "<=" + (n == 0 ? std::string("flag") : "reset" + std::to_string(n-1)) + ";";
+        rtl += "end ";
+    }
+    const auto sourceReset = resetDepth == 0 ? std::string("flag") : "reset" + std::to_string(resetDepth-1);
+    rtl += "always @(posedge clk_a" + (asyncSourceReset ? " or posedge " + sourceReset : "") + ") "
+           "if(" + sourceReset + ")data<=0;else data<=d; "
+           "always @(posedge clk_b)begin b1<=flag;b2<=b1;bdelay<=b2;monitor<=b2;v1<=valid;v2<=v1;end ";
+    if (style == "mask")
+        rtl += "always @(posedge clk_b)q<=data & {8{~bdelay}};";
+    else
+        rtl += "always @(posedge clk_b)if(bdelay)q<=0;else q<=" +
+               std::string(style == "select" ? "v2 ? data : local_data" : "data") + ";";
+    rtl += "endmodule";
+    auto run = analyze(rtl);
+    const auto& payload = run.path("top.data", "top.q");
+    if (style == "select") {
+        CHECK(payload.syncType == SyncType::QualifiedData);
+        CHECK(payload.syncRegisters == std::vector<std::string>{"top.v2"});
+        CHECK(payload.reviewStatus() == AnalysisStatus::NeedsReview);
+    } else {
+        CHECK(payload.syncType != SyncType::QualifiedData);
+        CHECK(hasHit(payload, "CDC-003"));
+    }
 }
 
 TEST_CASE("Source data decoded under a synchronized qualifier", "[cdc][sync]") {
@@ -513,6 +830,64 @@ TEST_CASE("CDC-002 positive: first synchronizer stage tapped", "[CDC-002]") {
     CHECK(hasHit(p, "CDC-002"));
 }
 
+TEST_CASE("CDC-002 checks output logic on the crossing bit of a synchronizer", "[CDC-002]") {
+    const std::string rtl = R"(module top(input clk_a, clk_b, d, output wire q, tap);
+        reg tx;
+        reg [1:0] meta, last_stage;
+        always @(posedge clk_a) tx <= d;
+        always @(posedge clk_b) begin
+            meta <= {1'b0, tx};
+            last_stage <= meta;
+        end
+        assign q = last_stage[0];
+        assign tap = !meta[TAP_BIT];
+    endmodule)";
+    auto design = [&](char bit) {
+        auto source = rtl;
+        source.replace(source.find("TAP_BIT"), std::string_view("TAP_BIT").size(), 1, bit);
+        return analyze(source);
+    };
+    auto early = design('0');
+    const auto& p = early.path("top.tx", "top.meta");
+    CHECK(p.syncStatus == SyncStatus::StructureRecognized);
+    CHECK(hasHit(p, "CDC-002"));
+    CHECK(std::ranges::any_of(p.notes, [](const auto& note) {
+        return note.find("top.tap") != std::string::npos;
+    }));
+
+    auto otherBit = design('1');
+    const auto& safe = otherBit.path("top.tx", "top.meta");
+    CHECK(safe.syncStatus == SyncStatus::NecessaryConditionsVerified);
+    CHECK_FALSE(hasHit(safe, "CDC-002"));
+}
+
+TEST_CASE("CDC-002 uses actual bits for a non-contiguous output dependency", "[CDC-002]") {
+    const std::string rtl = R"(module top(input clk_a, clk_b, d, enable, output wire stable, tap);
+        reg tx, side_a, side_b;
+        reg [2:0] meta, settled;
+        always @(posedge clk_a) tx <= d;
+        always @(posedge clk_b) begin
+            side_a <= d;
+            side_b <= enable;
+            meta <= {side_b, tx, side_a};
+            settled <= meta;
+        end
+        assign stable = settled[1];
+        assign tap = meta[0] ^ meta[TAP_BIT];
+    endmodule)";
+    auto design = [&](char bit) {
+        auto source = rtl;
+        source.replace(source.find("TAP_BIT"), std::string_view("TAP_BIT").size(), 1, bit);
+        return analyze(source);
+    };
+    const auto throughLogic = design('1');
+    CHECK(hasHit(throughLogic.path("top.tx", "top.meta"), "CDC-002"));
+    const auto skipsCrossing = design('2');
+    const auto& safe = skipsCrossing.path("top.tx", "top.meta");
+    CHECK(safe.syncStatus == SyncStatus::NecessaryConditionsVerified);
+    CHECK_FALSE(hasHit(safe, "CDC-002"));
+}
+
 TEST_CASE("CDC-002 negative and minSyncStages option", "[CDC-002]") {
     CHECK(analyze(kTwoFlop).hits("CDC-002") == 0);
     CdcOptions three;
@@ -533,13 +908,13 @@ TEST_CASE("CDC-002 negative and minSyncStages option", "[CDC-002]") {
 }
 
 TEST_CASE("CDC-003 positive: bus captured directly", "[CDC-003]") {
-    auto r = analyze("module top(input clk_a, input clk_b, input [7:0] d, output reg [7:0] q, output reg [7:0] r2);\n"
-                     "  reg [7:0] bus;\n"
+    auto r = analyze("module top(input clk_a, input clk_b, input [7:0] d, output reg [7:0] r2);\n"
+                     "  reg [7:0] bus, q;\n"
                      "  always @(posedge clk_a) bus <= d;\n"
                      "  always @(posedge clk_b) begin q <= bus; r2 <= q; end\n"
                      "endmodule\n");
-    // q -> r2 makes every bit look like a two-flop chain, but q is used as a
-    // value: bits synchronized independently are reported later by CDC-008.
+    // Each bit has a two-flop chain with only r2 exposed. CDC-008 checks
+    // the data coherence of the independently synchronized bits.
     const auto& p = r.path("top.bus", "top.q");
     CHECK(p.width == 8);
     CHECK(p.syncStatus == SyncStatus::ProtocolUnverified);
@@ -743,16 +1118,102 @@ TEST_CASE("Register-level datapath-only max delays and false paths constrain sin
     CHECK(filt.path("top.a", "top.s1").relation == clock::ClockRelation::Unknown);
     CHECK(filt.countCode("CON-UNSUPPORTED-OPTION") == 0);
     CHECK(filt.countCode("CON-UNMATCHED") == 0);
-    // negative: a cell filter on a property the design does not have selects
-    // nothing (warned), so the exception constrains nothing
+    // A cell filter on an unavailable property leaves the exception unresolved.
     auto unk = analyze(v, clocks + "set_false_path -from [get_cells -hier -filter {X == 1}] -to [get_cells s1_reg]\n");
     CHECK(unk.path("top.a", "top.s1").relation == clock::ClockRelation::Unknown);
     CHECK(unk.countCode("CON-UNSUPPORTED-OPTION") == 1);
-    CHECK(unk.countCode("CON-UNMATCHED") == 1);
+    CHECK(unk.countCode("CON-TCL-DEFERRED-OPERAND") == 1);
     // negative: an exception whose -to matches nothing warns
     auto none = analyze(v, clocks + "set_false_path -from [get_cells a_reg] -to [get_cells nothing_reg]\n");
     CHECK(none.countCode("CON-UNMATCHED") >= 1);
     CHECK(none.path("top.a", "top.s1").relation == clock::ClockRelation::Unknown);
+}
+
+TEST_CASE("Clock false paths require both timing checks on the same directed edge pair", "[cdc][constraints]") {
+    constexpr const char* design = R"(
+        module top(input clk, d, output clk_fwd, output reg qn, qp, fn, reverse_path);
+            reg src_pos, src_neg;
+            assign clk_fwd = ~clk;
+            wire inverse = ~clk_fwd;
+            always @(posedge clk) begin
+                src_pos <= d;
+                reverse_path <= qn;
+            end
+            always @(negedge clk) src_neg <= d;
+            always @(posedge inverse) begin
+                qn <= src_pos;
+                fn <= src_neg;
+            end
+            always @(posedge clk_fwd) qp <= src_pos;
+        endmodule
+    )";
+    const std::string clocks = R"(
+        create_clock -name A -period 10 [get_ports clk]
+        create_generated_clock -name B -source [get_ports clk] -divide_by 1 -invert [get_ports clk_fwd]
+        set_input_delay -clock A 0 [get_ports d]
+    )";
+    const std::string setup = "set_false_path -rise_from [get_clocks A] -fall_to [get_clocks B] -setup\n";
+    const auto partial = analyze(design, clocks + setup);
+    CHECK(partial.cdc->paths.empty());
+    const auto disjoint = analyze(design, clocks + setup +
+        "set_false_path -rise_from [get_clocks A] -rise_to [get_clocks B] -hold\n");
+    CHECK(disjoint.cdc->paths.empty());
+    const auto complete = analyze(design, clocks + setup +
+        "set_false_path -rise_from [get_clocks A] -fall_to [get_clocks B] -hold\n");
+    REQUIRE(complete.cdc->paths.size() == 1);
+    const auto& path = complete.path("top.src_pos", "top.qn");
+    CHECK(path.relation == clock::ClockRelation::Asynchronous);
+    CHECK(path.srcClock.edge == ir::Edge::Pos);
+    CHECK(path.dstClock.edge == ir::Edge::Neg);
+    CHECK(path.timingException.find("-setup") != std::string::npos);
+    CHECK(path.timingException.find("-hold") != std::string::npos);
+    CHECK(complete.countCode("CON-UNMATCHED") == 0);
+}
+
+TEST_CASE("A clock-edge exception must cover every crossing edge to attach a waiver selector", "[cdc][constraints]") {
+    constexpr const char* design = R"(
+        module top(input clk_a, clk_b, d, output reg q);
+            always @(posedge clk_b) q <= d;
+        endmodule
+    )";
+    const std::string clocks = R"(
+        create_clock -name A -period 10 [get_ports clk_a]
+        create_clock -name B -period 13 [get_ports clk_b]
+        set_clock_groups -asynchronous -group A -group B
+        set_input_delay -clock A 0 [get_ports d]
+    )";
+    const std::string exception = "set_false_path -rise_from [get_clocks A] -to [get_clocks B]\n";
+    const auto oneEdge = analyze(design, clocks + exception);
+    CHECK_FALSE(oneEdge.path("top.d", "top.q").timingException.empty());
+    const auto bothEdges = analyze(design, clocks +
+        "set_input_delay -clock A -clock_fall -add_delay 0 [get_ports d]\n" + exception);
+    REQUIRE(bothEdges.cdc->paths.size() == 1);
+    CHECK(bothEdges.path("top.d", "top.q").timingException.empty());
+}
+
+TEST_CASE("Clock false paths use the selected output delay edge", "[cdc][outputs][sdc]") {
+    constexpr const char* design = R"(
+        module top(input clk, d, output clk_fwd, output reg q);
+            assign clk_fwd = ~clk;
+            always @(posedge clk) q <= d;
+        endmodule
+    )";
+    const std::string clocks =
+        "create_clock -name A -period 10 [get_ports clk]\n"
+        "create_generated_clock -name B -source [get_ports clk] -divide_by 1 -invert [get_ports clk_fwd]\n"
+        "set_input_delay -clock A 0 [get_ports d]\n"
+        "set_output_delay -clock B -clock_fall -min 0 [get_ports q]\n"
+        "set_output_delay -clock B -add_delay -max 0 [get_ports q]\n";
+    CHECK(analyze(design, clocks).cdc->outputs.empty());
+    const auto untimed = analyze(design, clocks +
+        "set_false_path -rise_from [get_clocks A] -fall_to [get_clocks B]\n");
+    REQUIRE(untimed.cdc->outputs.size() == 1);
+    const auto& output = untimed.cdc->outputs.front();
+    CHECK(output.outClock == "B");
+    CHECK(output.srcClock == "A");
+    CHECK(output.relation == clock::ClockRelation::Asynchronous);
+    CHECK(output.loc.line == 4);
+    CHECK(output.ports == std::vector<std::string>{"top.q"});
 }
 
 TEST_CASE("Vendor Tcl constraint scripts: foreach over instances by REF_NAME, regexp, per-instance max delays", "[cdc][constraints]") {
@@ -803,6 +1264,221 @@ TEST_CASE("Vendor Tcl constraint scripts: foreach over instances by REF_NAME, re
     auto none = analyze(v, clocks + withModule("axis_async_fifo"));
     CHECK(none.path("top.a", "top.u_s0.s1").relation == clock::ClockRelation::Unknown);
     CHECK(none.countSeverity("CON-UNMATCHED", Severity::Warning) == 1);
+}
+
+TEST_CASE("A register timing exception covers every contributing source and destination bit", "[cdc][constraints]") {
+    constexpr const char* design = R"(
+        module top(input clk_a, clk_b, input [3:0] d, output reg [3:0] q, output reg [1:0] sparse);
+            reg [3:0] sent;
+            always @(posedge clk_a) sent <= d;
+            always @(posedge clk_b) begin
+                q <= sent;
+                sparse <= {sent[0], sent[2] ^ sent[0]};
+            end
+        endmodule
+    )";
+    const std::string clocks = "create_clock -name a -period 10 [get_ports clk_a]\n"
+                               "create_clock -name b -period 13 [get_ports clk_b]\n"
+                               "set_input_delay -clock a 0 [get_ports d]\n";
+    SECTION("one source bit leaves the remaining path uncovered") {
+        const auto result = analyze(design, clocks +
+            "set_false_path -from [get_cells {sent_reg[2]}] -to [get_cells q_reg]\n");
+        const auto& path = result.path("top.sent", "top.q");
+        CHECK(path.width == 4);
+        CHECK(path.relation == clock::ClockRelation::Unknown);
+        CHECK(path.timingException.empty());
+    }
+    SECTION("one destination pin leaves the remaining path uncovered") {
+        const auto result = analyze(design, clocks +
+            "set_max_delay -datapath_only 2.5 -from [get_cells sent_reg] -to [get_pins {q_reg[2]/D}]\n");
+        const auto& path = result.path("top.sent", "top.q");
+        CHECK(path.relation == clock::ClockRelation::Unknown);
+        CHECK(path.timingException.empty());
+    }
+    SECTION("the complete bus and a sparse path keep their own exceptions") {
+        const auto result = analyze(design, clocks +
+            "set_false_path -from [get_cells sent_reg] -to [get_cells q_reg]\n"
+            "set_max_delay -datapath_only 2.5 -from [get_cells {sent_reg[0] sent_reg[2]}] -to [get_cells sparse_reg]\n");
+        CHECK(result.path("top.sent", "top.q").timingException.starts_with("set_false_path"));
+        const auto& sparse = result.path("top.sent", "top.sparse");
+        CHECK(sparse.relation == clock::ClockRelation::Asynchronous);
+        CHECK(sparse.timingException.starts_with("set_max_delay"));
+    }
+}
+
+TEST_CASE("An asynchronous reset group records a timing exception only if it covers every member", "[cdc][constraints]") {
+    constexpr const char* design = R"(
+        module top(input clk_a, clk_b, input d, output reg q0, q1);
+            reg rst;
+            always @(posedge clk_a) rst <= d;
+            always @(posedge clk_b or posedge rst)
+                if (rst) q0 <= 1'b0;
+                else q0 <= d;
+            always @(posedge clk_b or posedge rst)
+                if (rst) q1 <= 1'b0;
+                else q1 <= ~d;
+        endmodule
+    )";
+    const std::string clocks = "create_clock -name a -period 10 [get_ports clk_a]\n"
+                               "create_clock -name b -period 13 [get_ports clk_b]\n";
+    const std::string first = "set_false_path -to [get_pins q0_reg/CLR]\n";
+    const std::string second = GENERATE("", "set_false_path -to [get_pins q1_reg/CLR]\n",
+                                        "set_false_path -to [get_pins {q0_reg/CLR q1_reg/CLR}]\n");
+    const auto result = analyze(design, clocks + first + second);
+    const auto group = std::ranges::find_if(result.cdc->paths, [](const auto& p) {
+        return p.pin == Pin::AsyncReset;
+    });
+    REQUIRE(group != result.cdc->paths.end());
+    REQUIRE(group->groupSize == 2);
+    if (second.find("q0_reg") != std::string::npos) {
+        CHECK(group->relation == clock::ClockRelation::Asynchronous);
+        CHECK(group->timingException.find(":4)") != std::string::npos);
+    }
+    else {
+        CHECK(group->relation == (second.empty() ? clock::ClockRelation::Unknown : clock::ClockRelation::Asynchronous));
+        CHECK(group->timingException.empty());
+        CHECK(std::ranges::any_of(group->notes, [](const auto& note) {
+            return note.starts_with("different timing exceptions cover");
+        }) == !second.empty());
+    }
+}
+
+TEST_CASE("Instance pin exceptions cover register dependencies only through the selected branch", "[cdc][constraints]") {
+    constexpr auto design = R"(
+        module branch(input wire d, mask, output wire q);
+            assign q = d ^ mask;
+        endmodule
+        module top(input clk_a, clk_b, d, m, output reg cap_left, cap_join);
+            reg launch;
+            wire lhs, rhs;
+            always @(posedge clk_a) launch <= d;
+            branch u_left(.d(launch), .mask(m), .q(lhs));
+            branch u_right(.d(launch), .mask(m), .q(rhs));
+            always @(posedge clk_b) begin
+                cap_left <= lhs;
+                cap_join <= lhs & rhs;
+            end
+        endmodule
+    )";
+    const bool bothBranches = GENERATE(false, true);
+    std::string constraints = R"(
+        create_clock -name A -period 10 [get_ports clk_a]
+        create_clock -name B -period 13 [get_ports clk_b]
+        set_input_delay -clock A 0 [get_ports d]
+        set_input_delay -clock B 0 [get_ports m]
+        set_false_path -from [get_pins u_left/d] -to [get_cells {cap_left_reg cap_join_reg}]
+    )";
+    if (bothBranches)
+        constraints += "set_false_path -from [get_pins u_right/d] -to [get_cells cap_join_reg]\n";
+    const auto result = analyze(design, constraints);
+    const auto& paths = result.cdc->paths;
+    REQUIRE(paths.size() == 2);
+    const auto left = std::ranges::find(paths, "top.cap_left", &cdc::CdcPath::dstName);
+    const auto join = std::ranges::find(paths, "top.cap_join", &cdc::CdcPath::dstName);
+    REQUIRE(left != paths.end());
+    REQUIRE(join != paths.end());
+    CHECK(left->relation == clock::ClockRelation::Asynchronous);
+    CHECK(left->timingException.starts_with("set_false_path"));
+    CHECK(join->relation == (bothBranches ? clock::ClockRelation::Asynchronous : clock::ClockRelation::Unknown));
+    CHECK(join->timingException.empty());
+    CHECK(std::ranges::any_of(join->notes, [](const auto& note) {
+        return note.starts_with("different timing exceptions cover");
+    }) == bothBranches);
+}
+
+TEST_CASE("Timing exceptions distinguish data, enable and synchronous reset pins", "[cdc][constraints]") {
+    constexpr const char* design = R"(
+        module reg_controls(input C, D, CE, R, output reg Q);
+            always @(posedge C) if (R) Q <= 1'b0; else if (CE) Q <= D;
+        endmodule
+        module top(input clk_a, clk_b, d, e, r, output q);
+            reg data, enable, reset;
+            always @(posedge clk_a) begin data <= d; enable <= e; reset <= r; end
+            reg_controls dest(.C(clk_b), .D(data), .CE(enable), .R(reset), .Q(q));
+        endmodule
+    )";
+    const std::string clocks = "create_clock -name a -period 10 [get_ports clk_a]\n"
+                               "create_clock -name b -period 13 [get_ports clk_b]\n";
+    const std::string pin = GENERATE("D", "CE", "R", "C", "Q");
+    const auto result = analyze(design, clocks + "set_false_path -to [get_pins dest/Q_reg/" + pin + "]\n");
+    const auto& data = result.path("top.data", "top.dest.Q");
+    const auto& enable = result.path("top.enable", "top.dest.Q");
+    const auto& reset = result.path("top.reset", "top.dest.Q");
+    REQUIRE(data.pin == Pin::Data);
+    REQUIRE(enable.pin == Pin::Enable);
+    REQUIRE(reset.pin == Pin::SyncReset);
+    CHECK(data.timingException.empty() == (pin != "D"));
+    CHECK(enable.timingException.empty() == (pin != "CE"));
+    CHECK(reset.timingException.empty() == (pin != "R"));
+    CHECK(result.countCode("CON-UNMATCHED") == ((pin == "C" || pin == "Q") ? 1 : 0));
+}
+
+TEST_CASE("Asynchronous pin exceptions distinguish clear and preset on one register", "[cdc][constraints]") {
+    constexpr const char* design = R"(
+        module reset_controls(input C, CLR, PRE, output reg Q);
+            always @(posedge C or posedge CLR or posedge PRE)
+                if (CLR) Q <= 1'b0; else if (PRE) Q <= 1'b1; else Q <= 1'b0;
+        endmodule
+        module top(input clk_a, clk_b, d, p, output q);
+            reg clear, preset;
+            always @(posedge clk_a) begin clear <= d; preset <= p; end
+            reset_controls dest(.C(clk_b), .CLR(clear), .PRE(preset), .Q(q));
+        endmodule
+    )";
+    const std::string clocks = "create_clock -name a -period 10 [get_ports clk_a]\n"
+                               "create_clock -name b -period 13 [get_ports clk_b]\n";
+    const std::string pin = GENERATE("CLR", "PRE");
+    const std::string selector = GENERATE_COPY("dest/Q_reg/" + pin, "dest/" + pin,
+                                     "-of_objects [get_cells dest/Q_reg] -filter {REF_PIN_NAME == " + pin + "}");
+    const auto result = analyze(design, clocks + "set_false_path -to [get_pins " + selector + "]\n");
+    const auto& clear = result.path("top.clear", "top.dest.Q");
+    const auto& preset = result.path("top.preset", "top.dest.Q");
+    REQUIRE(clear.pin == Pin::AsyncReset);
+    REQUIRE(preset.pin == Pin::AsyncReset);
+    CHECK(clear.timingException.empty() == (pin != "CLR"));
+    CHECK(preset.timingException.empty() == (pin != "PRE"));
+}
+
+TEST_CASE("A hierarchical timing exception follows the selected instance pin", "[cdc][constraints]") {
+    constexpr const char* design = R"(
+        module reg_controls(input C, D, CE, output reg Q);
+            always @(posedge C) if (CE) Q <= D;
+        endmodule
+        module top(input clk_a, clk_b, d, output q);
+            reg data;
+            always @(posedge clk_a) data <= d;
+            reg_controls dest(.C(clk_b), .D(data), .CE(data), .Q(q));
+        endmodule
+    )";
+    const std::string clocks = "create_clock -name a -period 10 [get_ports clk_a]\n"
+                               "create_clock -name b -period 13 [get_ports clk_b]\n";
+    const std::string pin = GENERATE("D", "CE");
+    const auto result = analyze(design, clocks + "set_false_path -to [get_pins dest/" + pin + "]\n");
+    REQUIRE(result.cdc->paths.size() == 2);
+    for (const auto& crossing : result.cdc->paths)
+        CHECK(crossing.timingException.empty() == (crossing.pin != (pin == "D" ? Pin::Data : Pin::Enable)));
+}
+
+TEST_CASE("Reset pin roles follow the reset value of each selected register bit", "[cdc][constraints]") {
+    constexpr const char* design = R"(
+        module top(input clk_a, clk_b, d, input [1:0] data, output reg [1:0] q);
+            reg reset;
+            always @(posedge clk_a) reset <= d;
+            always @(posedge clk_b or posedge reset)
+                if (reset) q <= 2'b10;
+                else q <= data;
+        endmodule
+    )";
+    const std::string clocks = "create_clock -name a -period 10 [get_ports clk_a]\n"
+                               "create_clock -name b -period 13 [get_ports clk_b]\n";
+    const std::string filter = GENERATE("REF_PIN_NAME == CLR", "REF_PIN_NAME == PRE",
+                                       "IS_PRESET || IS_CLEAR");
+    const auto result = analyze(design, clocks +
+        "set_false_path -to [get_pins -of_objects [get_cells q_reg] -filter {" + filter + "}]\n");
+    const auto& reset = result.path("top.reset", "top.q");
+    REQUIRE(reset.pin == Pin::AsyncReset);
+    CHECK(result.countCode("CON-UNMATCHED") == 0);
+    CHECK(reset.timingException.empty() == filter.starts_with("REF_PIN_NAME"));
 }
 
 TEST_CASE("Path exceptions: reset source hunted through the netlist, reset pins alone, clock-to-register, -quiet", "[cdc][constraints]") {
@@ -874,11 +1550,15 @@ TEST_CASE("get_pins by name: PRE/CLR/D/CE/R/S pins of flip-flops", "[cdc][constr
                                "create_clock -name clk_b -period 7 [get_ports clk_b]\n";
     auto pre = analyze(v, clocks + "set_false_path -to [get_pins -hier *rst_sync_reg*/PRE]\n");
     CHECK(pre.countCode("CON-UNMATCHED") == 0);
-    CHECK(pre.path("top.x1", "top.rst_sync").relation == clock::ClockRelation::Asynchronous);
-    CHECK(std::ranges::find(pre.path("top.x1", "top.rst_sync").groupMembers, std::string("top.rst_sync_d")) !=
-          pre.path("top.x1", "top.rst_sync").groupMembers.end()); // grouped reset path
+    const auto& resetGroup = pre.path("top.x1", "top.rst_sync");
+    CHECK(std::ranges::find(resetGroup.groupMembers, std::string("top.rst_sync_d")) != resetGroup.groupMembers.end());
+    CHECK(resetGroup.relation == clock::ClockRelation::Unknown); // the original pattern only names rst_sync
+    CHECK(resetGroup.timingException.empty());
+
+    auto both = analyze(v, clocks + "set_false_path -to [get_pins -hier *rst_sync*_reg/PRE]\n");
+    CHECK(both.path("top.x1", "top.rst_sync").relation == clock::ClockRelation::Asynchronous);
     // negative: rs_clr is reset to 0, so its pin is CLR, not PRE
-    CHECK(pre.path("top.x1", "top.rs_clr").relation == clock::ClockRelation::Unknown);
+    CHECK(both.path("top.x1", "top.rs_clr").relation == clock::ClockRelation::Unknown);
 
     auto clr = analyze(v, clocks + "set_false_path -to [get_pins rs_clr_reg/CLR]\n");
     CHECK(clr.countCode("CON-UNMATCHED") == 0);
@@ -1052,6 +1732,261 @@ TEST_CASE("Output ports driven asynchronously to their output delay clock", "[cd
     CHECK(outputNamed(missing, "unknown clock 'nope'"));
 }
 
+TEST_CASE("Bidirectional output delays require an internal drive path", "[cdc][outputs][sdc]") {
+    const std::string drive = GENERATE("", "assign io = 1'bz;", "assign io = oe ? tx : 1'bz;");
+    const std::string design = "module top(input clk_a, clk_b, d, oe, inout wire io, output reg captured);\n"
+                               "  reg tx;\n"
+                               "  always @(posedge clk_a) tx <= d;\n"
+                               "  always @(posedge clk_b) captured <= io;\n" + drive + "\n"
+                               "endmodule\n";
+    const auto result = analyze(design, outputSdc(
+        "set_input_delay -clock a 0 [get_ports {d oe io}]\n"
+        "set_output_delay -clock b 0 [get_ports io]\n"));
+    REQUIRE(result.cdc->paths.size() == 1);
+    CHECK(result.cdc->paths.front().srcName == "top.io");
+    CHECK(result.cdc->paths.front().dstName == "top.captured");
+    const bool canDrive = drive.find("tx") != std::string::npos;
+    REQUIRE(result.cdc->outputs.size() == (canDrive ? 1 : 0));
+    if (canDrive) {
+        const auto& crossing = result.cdc->outputs.front();
+        CHECK(crossing.ports == std::vector<std::string>{"top.io"});
+        CHECK(std::ranges::find(crossing.sources, "top.tx") != crossing.sources.end());
+    }
+}
+
+TEST_CASE("XDC input collections do not assign an external data clock to clock ports", "[cdc][sdc]") {
+    constexpr auto design = R"(
+        module top(input clk_a, clk_b, d, output reg q);
+            always @(posedge clk_b) q <= clk_a ^ d;
+        endmodule
+    )";
+    const auto result = analyze(design, outputSdc("set_input_delay -clock b 0 [all_inputs]\n"));
+    REQUIRE(result.cdc->paths.size() == 1);
+    CHECK(result.path("top.clk_a", "top.q").srcClockName == "a");
+    CHECK(result.cdc->stats.excludedNoDomainSources == 0);
+}
+
+TEST_CASE("Output false paths match the contributing source bits", "[cdc][outputs][sdc]") {
+    constexpr const char* design = R"(
+        module pass(input [2:0] d, output [2:0] q);
+            assign q = d;
+        endmodule
+        module top(input clk_a, clk_b, input [2:0] d, output [2:0] q, output sparse, dense);
+            pass child(d, q);
+            assign sparse = d[0] ^ d[2];
+            assign dense = ^d;
+        endmodule
+    )";
+    const auto sdc = outputSdc("set_input_delay -clock a 1 [get_ports d]\n"
+                               "set_output_delay -clock b 1 [get_ports {q sparse dense}]\n"
+                               "set_false_path -from [get_ports {d[0]}] -to [get_ports {q sparse dense}]\n");
+    const auto low = analyze(design, sdc);
+    CHECK_FALSE(outputNamed(low, "'top.q[0]'"));
+    CHECK(outputNamed(low, "'top.q[1]'"));
+    CHECK(outputNamed(low, "'top.q[2]'"));
+    CHECK(outputNamed(low, "'top.sparse'"));
+    CHECK(outputNamed(low, "'top.dense'"));
+
+    const auto outer = analyze(design, sdc +
+        "set_false_path -from [get_ports {d[2]}] -to [get_ports {q sparse dense}]\n");
+    CHECK_FALSE(outputNamed(outer, "'top.q[0]'"));
+    CHECK(outputNamed(outer, "'top.q[1]'"));
+    CHECK_FALSE(outputNamed(outer, "'top.q[2]'"));
+    CHECK_FALSE(outputNamed(outer, "'top.sparse'"));
+    CHECK(outputNamed(outer, "'top.dense'"));
+
+    const auto full = analyze(design, sdc + "set_false_path -from [get_ports d] -to [get_ports {q sparse dense}]\n");
+    CHECK(outputHits(full) == 0);
+}
+
+TEST_CASE("Input delays assign clocks per bit through aliases to outputs and registers", "[cdc][outputs][sdc]") {
+    constexpr const char* design = R"(
+        module wire_bus(input [7:5] d, output [2:0] q);
+            assign q = d;
+        endmodule
+        module top(input clk_a, clk_b, input [7:5] din, output [2:0] q, output reg [2:0] captured);
+            wire_bus alias_bus(.d(din), .q(q));
+            always @(posedge clk_b) captured <= q;
+        endmodule
+    )";
+    const auto sdc = outputSdc("set_input_delay -clock a 0 [get_ports {din[5] din[7]}]\n"
+                               "set_output_delay -clock b 0 [get_ports q]\n");
+    const std::string sameClock = GENERATE("", "set_input_delay -clock b 0 [get_ports {din[6]}]\n");
+    const auto result = analyze(design, sdc + sameClock);
+    REQUIRE(result.cdc->outputs.size() == 1);
+    const auto& output = result.cdc->outputs.front();
+    CHECK(output.srcClock == "a");
+    CHECK(output.ports == std::vector<std::string>{"top.q[0]", "top.q[2]"});
+    REQUIRE(result.cdc->paths.size() == 1);
+    const auto& path = result.cdc->paths.front();
+    CHECK(path.srcName == "top.{din[7], din[5]}");
+    CHECK(path.width == 2);
+    CHECK(path.dstBits == std::vector<std::uint32_t>{0, 2});
+    CHECK(result.cdc->stats.excludedNoDomainSources == (sameClock.empty() ? 1 : 0));
+}
+
+TEST_CASE("A repeated delay replaces only the selected port bits", "[cdc][outputs][sdc]") {
+    constexpr const char* design = R"(
+        module top(input clk_a, clk_b, input [1:0] d, output [1:0] q, output twin, output reg [1:0] captured);
+            assign q = d;
+            assign twin = d[0];
+            always @(posedge clk_b) captured <= d;
+        endmodule
+    )";
+    const auto allPorts = outputSdc("set_input_delay -clock a 0 [get_ports d]\n"
+                                    "set_output_delay -clock b 0 [get_ports q]\n");
+    const std::string modifier = GENERATE("", "-add_delay ");
+    const auto result = analyze(design, allPorts +
+        "set_input_delay " + modifier + "-clock b 0 [get_ports {d[0]}]\n");
+    REQUIRE(result.cdc->outputs.size() == 1);
+    std::vector<std::uint32_t> destinationBits;
+    for (const auto& path : result.cdc->paths) {
+        CHECK(path.srcClockName == "a");
+        destinationBits.insert(destinationBits.end(), path.dstBits.begin(), path.dstBits.end());
+    }
+    std::ranges::sort(destinationBits);
+    CHECK(destinationBits == (modifier.empty() ? std::vector<std::uint32_t>{1} : std::vector<std::uint32_t>{0, 1}));
+    CHECK(result.cdc->outputs.front().ports ==
+          (modifier.empty() ? std::vector<std::string>{"top.q[1]"} : std::vector<std::string>{"top.q[0]", "top.q[1]"}));
+
+    const auto output = analyze(design, allPorts +
+        "set_output_delay " + modifier + "-clock a 0 [get_ports {q[0] q[0]}]\n");
+    REQUIRE(output.cdc->outputs.size() == 1);
+    CHECK(output.cdc->outputs.front().ports == result.cdc->outputs.front().ports);
+
+    const auto alias = analyze(design, allPorts +
+        "set_output_delay -clock b 0 [get_ports twin]\n"
+        "set_output_delay -clock a 0 [get_ports {q[0]}]\n");
+    REQUIRE(alias.cdc->outputs.size() == 2);
+    CHECK(alias.cdc->outputs[0].ports == std::vector<std::string>{"top.q[1]"});
+    CHECK(alias.cdc->outputs[1].ports == std::vector<std::string>{"top.twin"});
+}
+
+TEST_CASE("Quartus and XDC port delays use their respective min and max replacement rules", "[cdc][outputs][sdc]") {
+    constexpr const char* design = R"(
+        module top(input clk_a, clk_b, d, output reg q);
+            always @(posedge clk_b) q <= d;
+        endmodule
+    )";
+    const bool quartus = GENERATE(false, true);
+    const auto sdc = outputSdc("set_input_delay -min -clock a 0 [get_ports d]\n"
+                               "set_input_delay -min -clock b -add_delay 0 [get_ports d]\n"
+                               "set_input_delay -max -clock b 1 [get_ports d]\n"
+                               "set_output_delay -min -clock a 0 [get_ports q]\n"
+                               "set_output_delay -min -clock b -add_delay 0 [get_ports q]\n"
+                               "set_output_delay -max -clock b 1 [get_ports q]\n");
+    const auto result = analyze(design, sdc + (quartus ? "derive_clock_uncertainty\n" : ""));
+    if (quartus) {
+        CHECK(result.cdc->paths.empty());
+        CHECK(result.cdc->outputs.empty());
+    }
+    else {
+        REQUIRE(result.cdc->paths.size() == 1);
+        REQUIRE(result.cdc->outputs.size() == 1);
+        CHECK(result.cdc->paths.front().srcClockName == "a");
+        CHECK(result.cdc->outputs.front().outClock == "a");
+    }
+}
+
+TEST_CASE("Output delay replacement separates data transitions from the reference clock edge", "[cdc][outputs][sdc]") {
+    const auto sdc = outputSdc("set_output_delay -max -rise -clock b 1 [get_ports qa]\n"
+                               "set_output_delay -max -fall -clock b 1 [get_ports qa]\n"
+                               "set_output_delay -min -clock b 0 [get_ports qa]\n"
+                               "set_output_delay -max -rise -clock [get_clocks -of_objects [get_ports clk_b]] 2 [get_ports qa]\n"
+                               "set_output_delay -max -clock_fall -add_delay -clock b 2 [get_ports qa]\n");
+    const auto ddr = analyze(kOutputs, sdc);
+    std::vector<std::uint32_t> lines;
+    for (const auto& output : ddr.cdc->outputs)
+        lines.push_back(output.loc.line);
+    CHECK(lines == std::vector<std::uint32_t>{5, 6, 7, 8});
+
+    const auto replaced = analyze(kOutputs, sdc + "set_output_delay -max -clock b 3 [get_ports qa]\n");
+    lines.clear();
+    for (const auto& output : replaced.cdc->outputs)
+        lines.push_back(output.loc.line);
+    CHECK(lines == std::vector<std::uint32_t>{6, 9});
+}
+
+TEST_CASE("Quartus delay replacement distinguishes clock pins on a shared clock net", "[cdc][outputs][sdc]") {
+    constexpr const char* design = R"(
+        module top(input clk_a, clk_b, d, output reg q, sa, sb);
+            always @(posedge clk_a) q <= d;
+            always @(posedge clk_b) begin
+                sa <= d;
+                sb <= ~d;
+            end
+        endmodule
+    )";
+    const auto sdc = outputSdc("derive_clock_uncertainty\n"
+                               "set_output_delay -clock b -reference_pin [get_pins sa_reg/C] -min 0 [get_ports q]\n");
+    const auto same = analyze(design, sdc +
+        "set_output_delay -clock b -reference_pin [get_pins sa_reg/C] -max 1 [get_ports q]\n");
+    CHECK(same.cdc->outputs.size() == 2);
+    const auto changed = analyze(design, sdc +
+        "set_output_delay -clock b -reference_pin [get_pins sb_reg/C] -max 1 [get_ports q]\n");
+    CHECK(changed.cdc->outputs.size() == 1);
+    const auto added = analyze(design, sdc +
+        "set_output_delay -clock b -reference_pin [get_pins sb_reg/C] -add_delay -max 1 [get_ports q]\n");
+    CHECK(added.cdc->outputs.size() == 2);
+}
+
+TEST_CASE("Whole-cell cones retain interior input clock groups and exact timing exceptions", "[cdc][outputs][sdc]") {
+    constexpr const char* design = R"(
+        module top(input clk_a, clk_b, clk_c, input [3:0] din, output reduced, output reg captured);
+            assign reduced = ^din;
+            always @(posedge clk_b) captured <= reduced;
+        endmodule
+    )";
+    const auto clocks = outputSdc("create_clock -name c -period 13 [get_ports clk_c]\n"
+                                  "set_clock_groups -asynchronous -group a -group b -group c\n"
+                                  "set_input_delay -clock a 0 [get_ports {din[0] din[3]}]\n"
+                                  "set_input_delay -clock b 0 [get_ports {din[1]}]\n"
+                                  "set_input_delay -clock c 0 [get_ports {din[2]}]\n"
+                                  "set_output_delay -clock b 0 [get_ports reduced]\n");
+    const auto result = analyze(design, clocks);
+    REQUIRE(result.cdc->paths.size() == 2);
+    REQUIRE(result.cdc->outputs.size() == 2);
+    CHECK(result.path("top.{din[3], din[0]}", "top.captured").width == 2);
+    CHECK(result.path("top.din[2]", "top.captured").srcClockName == "c");
+    for (const auto& output : result.cdc->outputs) {
+        CHECK((output.srcClock == "a" || output.srcClock == "c"));
+        CHECK(output.ports == std::vector<std::string>{"top.reduced"});
+    }
+    const auto scoped = analyze(design, clocks +
+        "set_false_path -from [get_ports {din[0] din[3]}] -to [get_ports reduced]\n"
+        "set_false_path -from [get_ports {din[0] din[3]}] -to [get_pins captured_reg/D]\n");
+    REQUIRE(scoped.cdc->outputs.size() == 1);
+    CHECK(scoped.cdc->outputs.front().srcClock == "c");
+    CHECK_FALSE(scoped.path("top.{din[3], din[0]}", "top.captured").timingException.empty());
+    CHECK(scoped.path("top.din[2]", "top.captured").timingException.empty());
+}
+
+TEST_CASE("A register and its top-level output are different path exception endpoints", "[cdc][outputs][sdc]") {
+    constexpr const char* design = R"(
+        module top(input clk_a, clk_b, d, output reg q);
+            reg sent;
+            always @(posedge clk_b) sent <= d;
+            always @(posedge clk_a) q <= sent;
+        endmodule
+    )";
+    const auto sdc = outputSdc("set_input_delay -clock b 1 [get_ports d]\n"
+                               "set_output_delay -clock b 1 [get_ports q]\n");
+    const std::string target = GENERATE("[get_pins q_reg/D]", "[get_cells q_reg]", "[get_ports q]");
+    const auto result = analyze(design, sdc + "set_false_path -to " + target + "\n");
+    const bool port = target == "[get_ports q]";
+    REQUIRE(result.cdc->paths.size() == 1);
+    CHECK(result.cdc->paths.front().timingException.empty() == port);
+    CHECK(outputNamed(result, "'top.q'") == !port);
+}
+
+TEST_CASE("Output false paths can select a source clock by its design objects", "[cdc][outputs][sdc]") {
+    const auto sdc = outputSdc("set_output_delay -clock a 1 [get_ports qb]\n");
+    const std::string source = GENERATE("clk_a", "clk_b");
+    const auto r = analyze(kOutputs, sdc +
+        "set_false_path -from [get_clocks -of_objects [get_ports " + source + "]] -to [get_ports qb]\n");
+    CHECK(outputNamed(r, "'top.qb'") == (source == "clk_a"));
+}
+
 TEST_CASE("x && 0 is no combinational path: no loop through it", "[cdc][seqgraph]") {
     // BrianHG DDR3: busy[x] = busy_e[x] ^ (ena[x] && TOGGLE[x]) with TOGGLE[x] = 0, ena = f && !busy
     auto design = [](const char* tog) {
@@ -1145,6 +2080,99 @@ wire [7:0] lut [0:31] = '{
     CHECK_FALSE(literal.hasPath("top.address", "top.q"));
     CHECK(literal.hasPath("top.gate", "top.q"));
     CHECK(literal.cdc->stats.paths == 1);
+}
+
+TEST_CASE("Fixed hierarchical memory readers resolve signed indices per instance", "[cdc][seqgraph][memory]") {
+    const auto r = analyze(R"(
+module reader(input clk, input signed [3:0] idx, input [3:0] data, output reg [1:0] q);
+  wire [1:0] words [-1:-2];
+  assign words[-1] = data[3:2];
+  assign words[-2] = data[1:0];
+  always @(posedge clk) q <= words[idx];
+endmodule
+module top(input clk_a, clk_b, input [3:0] d, output [1:0] upper, lower);
+  reg [3:0] data;
+  always @(posedge clk_a) data <= d;
+  reader hi(.clk(clk_b), .idx(-4'sd1), .data(data), .q(upper));
+  reader lo(.clk(clk_b), .idx(-4'sd2), .data(data), .q(lower));
+endmodule
+)");
+    REQUIRE(r.cdc->paths.size() == 2);
+    const auto& hi = r.path("top.data", "top.hi.q");
+    const auto& lo = r.path("top.data", "top.lo.q");
+    CHECK(hi.srcBitLo == 2);
+    CHECK(hi.srcBitHi == 3);
+    CHECK(lo.srcBitLo == 0);
+    CHECK(lo.srcBitHi == 1);
+    CHECK_FALSE(hi.throughSelect);
+    CHECK_FALSE(lo.throughSelect);
+    CHECK(hi.fingerprintVerified);
+    CHECK(lo.fingerprintVerified);
+}
+
+TEST_CASE("Fixed packed part-selects preserve the correct in-range bit positions", "[cdc][seqgraph][select]") {
+    struct Case {
+        const char* range;
+        const char* selection;
+        const char* address;
+        bool signedAddress;
+        unsigned sourceFirst;
+        unsigned sourceLast;
+        std::vector<std::uint32_t> destinationBits;
+        const char* boundsDiagnostic;
+    };
+    for (const Case& c : {
+             Case{"[3:0]", "idx +: 2", "3'd3", false, 3, 3, {0}, "CDC-INDEX-OUT-OF-RANGE"},
+             Case{"[3:0]", "idx +: 2", "-3'sd1", true, 0, 0, {1}, "CDC-INDEX-OUT-OF-RANGE"},
+             Case{"[3:0]", "idx -: 2", "3'd0", false, 0, 0, {1}, "CDC-INDEX-OUT-OF-RANGE"},
+             Case{"[0:3]", "idx +: 2", "3'd3", false, 0, 0, {1}, "CDC-INDEX-OUT-OF-RANGE"},
+             Case{"[0:3]", "idx -: 2", "3'd0", false, 3, 3, {0}, "CDC-INDEX-OUT-OF-RANGE"},
+             Case{"[3:0]", "4:3", "3'd0", false, 3, 3, {0}, nullptr},
+             Case{"[3:0]", "idx -: 2", "3'd3", false, 2, 3, {0, 1}, nullptr},
+             Case{"[0:3]", "idx +: 2", "3'd7", false, 0, 0, {}, "CDC-INDEX-OUT-OF-RANGE"},
+             Case{"[3:0]", "idx +: 2", "3'bx01", false, 0, 0, {}, "CDC-INDEX-NONBINARY"},
+         }) {
+        CAPTURE(c.range, c.selection, c.address);
+        const std::string addressType = c.signedAddress ? "signed [2:0]" : "[2:0]";
+        const auto r = analyze(std::string("module reader(input clk, input ") + c.range + " values, input " +
+            addressType + " idx, output reg [1:0] q);\n"
+            "  always @(posedge clk) q <= values[" + c.selection + "];\n"
+            "endmodule\n"
+            "module top(input clk_a, clk_b, input [3:0] d, output [1:0] q);\n"
+            "  reg [3:0] data; always @(posedge clk_a) data <= d;\n"
+            "  reader u(.clk(clk_b), .values(data), .idx(" + c.address + "), .q(q));\n"
+            "endmodule\n");
+        REQUIRE(r.cdc);
+        if (c.boundsDiagnostic)
+            CHECK(r.countCode(c.boundsDiagnostic) == 1);
+        else
+            CHECK(r.countCode("CDC-INDEX-OUT-OF-RANGE") == 0);
+        if (c.destinationBits.empty()) {
+            CHECK(r.cdc->paths.empty());
+            continue;
+        }
+        REQUIRE(r.cdc->paths.size() == 1);
+        const auto& path = r.path("top.data", "top.u.q");
+        CHECK(path.srcBitLo == c.sourceFirst);
+        CHECK(path.srcBitHi == c.sourceLast);
+        CHECK(path.dstBits == c.destinationBits);
+    }
+
+    const auto paired = analyze(R"(
+module reader(input clk, input [3:0] values, input [2:0] idx, output reg [1:0] up, down);
+  always @(posedge clk) begin up <= values[idx +: 2]; down <= values[idx -: 2]; end
+endmodule
+module top(input clk_a, clk_b, input [3:0] d, output [1:0] up, down);
+  reg [3:0] data;
+  always @(posedge clk_a) data <= d;
+  reader u(.clk(clk_b), .values(data), .idx(3'd2), .up(up), .down(down));
+endmodule
+)");
+    REQUIRE(paired.cdc->paths.size() == 2);
+    CHECK(paired.path("top.data", "top.u.up").srcBitLo == 2);
+    CHECK(paired.path("top.data", "top.u.up").srcBitHi == 3);
+    CHECK(paired.path("top.data", "top.u.down").srcBitLo == 1);
+    CHECK(paired.path("top.data", "top.u.down").srcBitHi == 2);
 }
 
 TEST_CASE("Resolved internal tri bus retains every child driver", "[cdc][seqgraph][tristate]") {
@@ -1244,4 +2272,41 @@ endmodule
     CHECK(a.hasPath("top.c", "top.r.q"));
     CHECK_FALSE(a.hasPath("top.r.a", "top.r.q"));
     CHECK_FALSE(a.hasPath("top.s.b", "top.r.q"));
+}
+
+TEST_CASE("Data chain recognition retains long outputs and an honest bound", "[cdc][depth]") {
+    for (unsigned depth : {7U, 8U, 9U, 16U, 64U, 65U}) {
+        for (bool enabled : {false, true}) {
+            CAPTURE(depth, enabled);
+            std::string rtl = "module top(input clk_a,clk_b,d,en,output y);reg a;reg ";
+            for (unsigned stage = 0; stage < depth; ++stage)
+                rtl += (stage ? "," : "") + std::string("r") + std::to_string(stage);
+            rtl += ";always @(posedge clk_a)a<=d;";
+            for (unsigned stage = 0; stage < depth; ++stage)
+                rtl += "always @(posedge clk_b)" + std::string(enabled && stage == 8 ? "if(en)" : "") +
+                       "r" + std::to_string(stage) + "<=" + (stage ? "r" + std::to_string(stage - 1) : "a") + ";";
+            rtl += "assign y=r" + std::to_string(depth - 1) + ";endmodule";
+            const auto result = analyze(rtl, "create_clock -name A -period 10 [get_ports clk_a]\n"
+                "create_clock -name B -period 13 [get_ports clk_b]\n"
+                "set_clock_groups -asynchronous -group A -group B\n"
+                "set_input_delay -clock A 0 [get_ports d]\nset_input_delay -clock B 0 [get_ports en]\n");
+            const auto& path = result.path("top.a", "top.r0");
+            const auto expected = enabled && depth > 8 ? 8U : std::min(depth, 64U);
+            CHECK(path.syncStages == expected);
+            const auto* limit = result.cdc->dataRecognitionLimitFor(path);
+            CHECK(bool(limit) == (depth > 64 && !enabled));
+            if (limit) {
+                CHECK(limit->lastStage == "top.r63");
+                CHECK(limit->nextStage == "top.r64");
+                CHECK(path.syncStatus == SyncStatus::ProtocolUnverified);
+            }
+            const auto* output = result.cdc->observedOutputFor(path);
+            if (depth <= expected) {
+                REQUIRE(output);
+                CHECK(output->stages.size() == depth);
+            } else {
+                CHECK_FALSE(output);
+            }
+        }
+    }
 }

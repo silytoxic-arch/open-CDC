@@ -17,9 +17,9 @@ Every `console` block below is run by the test suite (`cli.waiver_tutorial`) on 
 ```console
 $ opencdc analyze cdc_advanced.ocdc.json
 ...
-Rules   : 3 error violation(s), 0 warning violation(s), 4 path(s) at potential risk, 0 path(s) need review
+Rules   : 3 error violation(s), 0 warning violation(s), 4 path(s) at potential risk, 3 path(s) need review
 ...
-  #7 [potential-risk] cdc_advanced.a_kick (clk_a) -> cdc_advanced.u_kick.meta (clk_b)  width=1 sync=two-flop/necessary-conditions-verified fingerprint=19389cf79353a884
+  #7 [potential-risk] cdc_advanced.a_kick (clk_a) -> cdc_advanced.u_kick.meta (clk_b)  width=1 sync=two-flop/necessary-conditions-verified fingerprint=845c2360e6e7555b
       CDC-007 warning (potential-risk): a one-cycle pulse of 'cdc_advanced.a_kick' (clk_a) can be missed by the level synchronizer 'cdc_advanced.u_kick.meta' (clk_b) ...
 ...
 (exit code 3)
@@ -27,12 +27,12 @@ Rules   : 3 error violation(s), 0 warning violation(s), 4 path(s) at potential r
 
 Exit code 3 means error-severity violations that are not waived. Path #7 is a warning: a one-cycle pulse of `a_kick` (clk_a, 10 ns) can be missed in clk_b. Suppose you know that `a_kick` is a level that is held for many cycles. Then the finding does not apply, and you waive it.
 
-Each path line that has rule hits ends with the path's **fingerprint**, a hash of the source, the destination and the pin. It does not depend on the order of the paths, so a waiver by fingerprint keeps covering the same path when other paths come and go.
+Each path line that has rule hits ends with the path's **fingerprint**. For register data and control paths, it identifies the source, destination, pin and covered clock pairs and edges. Use the fingerprint to target the reviewed path.
 
 ## 2. Waive the finding
 
 ```console
-$ opencdc waive cdc_advanced.ocdc.json --fingerprint 19389cf79353a884 --rule CDC-007 --reason "a_kick is a level held for at least 4 clk_a cycles (see the kick FSM)" --author jdoe --expires 2099-12-31
+$ opencdc waive cdc_advanced.ocdc.json --fingerprint 845c2360e6e7555b --rule CDC-007 --reason "a_kick is a level held for at least 4 clk_a cycles (see the kick FSM)" --author jdoe --expires 2099-12-31
 waiver 'W-1' added to ...waivers.json
 waiver file added to project ...cdc_advanced.ocdc.json
 ```
@@ -42,7 +42,7 @@ The project had no waiver file, so `waivers.json` was created next to it and add
 ```console
 $ opencdc analyze cdc_advanced.ocdc.json
 ...
-Rules   : 3 error violation(s), 0 warning violation(s), 3 path(s) at potential risk, 0 path(s) need review, 1 hit(s) waived
+Rules   : 3 error violation(s), 0 warning violation(s), 3 path(s) at potential risk, 3 path(s) need review, 1 hit(s) waived
 ...
   #7 [safe] cdc_advanced.a_kick (clk_a) -> cdc_advanced.u_kick.meta (clk_b) ...
       CDC-007 warning (potential-risk): a one-cycle pulse of 'cdc_advanced.a_kick' ... [waived by W-1]
@@ -58,7 +58,7 @@ Path #7 is now safe, and one path fewer is at potential risk. The three error vi
 $ opencdc waivers cdc_advanced.ocdc.json --fail-on unused,expired,invalid
 ...
 Waivers : 1 from 1 file(s): 1 active, 0 expiring, 0 unused, 0 expired; 0 invalid entr(y/ies) or file problem(s)
-  W-1 [active] uses=1 rule=CDC-007 fingerprint=19389cf79353a884 expires=2099-12-31  (...waivers.json:6:1)
+  W-1 [active] uses=1 rule=CDC-007 fingerprint=845c2360e6e7555b expires=2099-12-31  (...waivers.json:6:1)
       a_kick is a level held for at least 4 clk_a cycles (see the kick FSM) -- jdoe
 Audit   : passed
 ```
@@ -97,9 +97,11 @@ A waiver with `expires` stops applying after that date (`WAIVER-EXPIRED`). The h
 $ opencdc analyze cdc_advanced.ocdc.json -q --html report/report.html --csv report
 ...
 HTML    : report/report.html
-CSV     : report (paths.csv, violations.csv, waivers.csv, outputs.csv)
+CSV     : report (paths.csv, violations.csv, waivers.csv, outputs.csv...)
 (exit code 3)
 ```
+
+On macOS, the CSV set also includes `skipped_connections.csv` and `unknown_module_boundaries.csv` for reviewing dependencies and black-box internals that were not checked.
 
 The HTML report counts the waivers per state and shows the reason with every waived hit. `waivers.csv` lists every waiver with its state and use count, for a spreadsheet review.
 

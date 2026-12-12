@@ -1,6 +1,7 @@
 // Built-in vendor primitive models (stage 9): Xilinx UNISIM flip-flops and
 // buffers, XPM CDC macros, Intel synchronizers, from Verilog and from VHDL.
 
+#include "../DesignUtil.h"
 #include "../TestUtil.h"
 #include "cdc/CdcModel.h"
 #include "engine/AnalysisSession.h"
@@ -17,6 +18,7 @@
 #include <regex>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace opencdc;
@@ -54,14 +56,14 @@ struct Run {
 };
 
 std::unique_ptr<Run> analyze(const std::string& file, const std::string& text, const std::string& top,
-                             const std::string& sdc = kSdc) {
+                             const std::string& constraints = kSdc, const char* constraintFile = "c.sdc") {
     auto run = std::make_unique<Run>();
     engine::ProjectConfig cfg;
     cfg.name = "prim";
     cfg.top = top;
     cfg.sources = {run->dir.write(file, text)};
     cfg.sourceLibraries = {""};
-    cfg.constraints = {run->dir.write("c.sdc", sdc)};
+    cfg.constraints = {run->dir.write(constraintFile, constraints)};
     engine::AnalysisSession session;
     NullProgressSink progress;
     CancellationToken cancel;
@@ -100,9 +102,11 @@ TEST_CASE("Primitive library: models and component packages are embedded", "[pri
         libs.insert(pkg.library);
     for (const char* l : {"unisim", "xpm", "altera_mf", "ecp5u", "machxo2", "sb_ice40_components_syn", "ice40up", "gw1n", "gw2a"})
         CHECK(libs.contains(l));
-    for (const char* n : {"DP16KD", "DP8KC", "PDPW8KC", "SP8KC", "VHI", "VLO", "USRMCLK", "SB_IO", "SB_SPRAM256KA",
+    for (const char* n : {"DP16KD", "PDPW16KD", "DP8KC", "PDPW8KC", "SP8KC", "IB", "DELAYG", "VHI", "VLO", "USRMCLK",
+                          "SB_IO", "SB_SPRAM256KA",
                           "SB_PLL40_2F_PAD", "SB_PLL40_2F_CORE", "SB_PLL40_2_PAD", "SB_SPI", "SB_I2C", "SB_LEDDA_IP",
-                          "SB_RGBA_DRV", "SB_WARMBOOT", "OSCH", "OSCG", "SB_HFOSC", "SB_LFOSC", "IDDRX1F", "ODDRX1F", "SB_RAM40_4K", "SB_RAM40_4KNRNW", "SDPB", "DPB"})
+                          "SB_RGBA_DRV", "SB_WARMBOOT", "OSCH", "OSCG", "SB_HFOSC", "SB_LFOSC", "IDDRX1F",
+                          "ODDRX1F", "ODDRXE", "SB_RAM40_4K", "SB_RAM40_4KNRNW", "SDPB", "DPB"})
         CHECK(lib.find(n).has_value());
 }
 
@@ -239,15 +243,20 @@ TEST_CASE("Primitives negative: a user module of the same name replaces the mode
     CHECK(run->r->cdc->paths.empty()); // the user's FDRE is a wire
 }
 
-TEST_CASE("Primitives negative: other unknown modules are still errors", "[primitives]") {
+TEST_CASE("Primitives negative: unrelated unknown modules stay opaque", "[primitives]") {
     auto run = analyze("t.v",
                        "module top(input clk_a, input d, output q);\n"
                        "  FDRE s1 (.Q(q), .C(clk_a), .CE(1'b1), .D(d), .R(1'b0));\n"
                        "  XYZ_NOT_A_PRIMITIVE pll ();\n"
                        "endmodule\n",
                        "top");
-    CHECK_FALSE(run->r->cdc);
-    CHECK(run->count("FE-UNKNOWN-MODULE") == 1); // XYZ_NOT_A_PRIMITIVE; FDRE is modelled
+    REQUIRE(run->r->cdc);
+    CHECK(run->count("FE-BLACKBOX-MODULE") == 1); // XYZ_NOT_A_PRIMITIVE; FDRE is modelled
+    REQUIRE(run->r->cdc->uncheckedModuleConnections.size() == 1);
+    const auto& row = run->r->cdc->uncheckedModuleConnections.front();
+    CHECK(row.instance == "top.pll");
+    CHECK(row.module == "XYZ_NOT_A_PRIMITIVE");
+    CHECK(row.signal.empty());
     CHECK(run->count("FE-SLANG-UnknownModule") == 0);
 }
 
@@ -808,16 +817,18 @@ TEST_CASE("Primitives: IBUFDS_GTE ODIV2 dividers", "[primitives]") {
     // SURF TenGigEthGtx7Clk: refClockDiv2 from IBUFDS_GTE2 ODIV2; UltraScale REFCLK_HROW_CK_SEL
     auto run = analyze("t.v",
                        "module top(input clk_a, input clk_b, input d, output reg q2, output reg q3, output reg q4,\n"
-                       "           output reg q5);\n"
-                       "  wire o2, h2, h3, z3, u;\n"
+                       "           output reg q5, output reg q6);\n"
+                       "  wire o2, h2, h3, z3, x3, u;\n"
                        "  IBUFDS_GTE2 g2 (.O(u), .ODIV2(h2), .CEB(1'b0), .I(clk_a), .IB(1'b0));\n"
                        "  IBUFDS_GTE3 #(.REFCLK_HROW_CK_SEL(2'b01)) g3 (.O(), .ODIV2(h3), .CEB(1'b0), .I(clk_b), .IB(1'b0));\n"
                        "  IBUFDS_GTE4 #(.REFCLK_HROW_CK_SEL(2'b00)) g4 (.O(), .ODIV2(o2), .CEB(1'b0), .I(clk_b), .IB(1'b0));\n"
                        "  IBUFDS_GTE4 #(.REFCLK_HROW_CK_SEL(2'b10)) g5 (.O(), .ODIV2(z3), .CEB(1'b0), .I(clk_b), .IB(1'b0));\n"
+                       "  IBUFDS_GTE3 #(.REFCLK_HROW_CK_SEL(2'b11)) g6 (.O(), .ODIV2(x3), .CEB(1'b0), .I(clk_b), .IB(1'b0));\n"
                        "  always @(posedge h2) q2 <= d;\n"
                        "  always @(posedge h3) q3 <= d;\n"
                        "  always @(posedge o2) q4 <= d;\n"
                        "  always @(posedge z3) q5 <= d;\n"
+                       "  always @(posedge x3) q6 <= d;\n"
                        "endmodule\n",
                        "top");
     REQUIRE(run->r->clocks);
@@ -830,6 +841,7 @@ TEST_CASE("Primitives: IBUFDS_GTE ODIV2 dividers", "[primitives]") {
     CHECK_FALSE(periods.contains("top.g4.ODIV2"));
     CHECK_FALSE(periods.contains("top.g5.ODIV2"));
     CHECK(run->count("CLK-CONSTANT") == 1);
+    CHECK(run->count("CLK-UNRESOLVED") == 1);
 }
 
 TEST_CASE("Primitives: BUFG_GT divider from VHDL through unisim", "[primitives][vhdl]") {
@@ -1065,6 +1077,75 @@ TEST_CASE("Primitives: Intel, Lattice and Gowin PLL output periods", "[primitive
     near("top.g1.CLKOUTD", 1000.0 / 27.0 * 4.0 / 55.0 * 2.0);
 }
 
+TEST_CASE("Diamond LPF preserves physically verified ECP5 PLL ancestry", "[primitives][pll][lpf]") {
+    const auto design = [](std::string_view feedback, std::string_view phaseMode, std::string_view enable) {
+        return "module top(input refclk, other, d, output reg dest, second);\n"
+               "wire tap, main, shifted, cascaded;\n"
+               "IB ib (.I(refclk), .O(tap));\n"
+               "EHXPLLL #(.CLKFB_DIV(5), .CLKOP_DIV(5), .CLKOS_ENABLE(\"ENABLED\"), .CLKOS_DIV(5),\n"
+               "          .DPHASE_SOURCE(\"" + std::string(phaseMode) + "\"))\n"
+               "    pll (.CLKI(tap), .CLKFB(" + std::string(feedback) + "), .CLKOP(main), .CLKOS(shifted),\n"
+               "         .ENCLKOP(1'b0), .ENCLKOS(" + std::string(enable) + "));\n"
+               "EHXPLLL #(.CLKFB_DIV(2), .CLKOP_DIV(5))\n"
+               "    child (.CLKI(main), .CLKFB(cascaded), .CLKOP(cascaded), .ENCLKOP(1'b0));\n"
+               "reg launch;\n"
+               "always @(posedge main) launch <= d;\n"
+               "always @(posedge shifted) dest <= launch;\n"
+               "always @(posedge cascaded) second <= launch;\n"
+               "endmodule\n";
+    };
+    const std::string lpf = "FREQUENCY NET cascaded 250MHz;\n"
+                            "FREQUENCY NET shifted 125MHz;\n"
+                            "FREQUENCY NET main 125MHz;\n"
+                            "FREQUENCY NET tap 25MHz;\n"
+                            "FREQUENCY PORT refclk 25MHz;\n"
+                            "FREQUENCY PORT other 125MHz;\n";
+    auto run = analyze("pll.v", design("main", "DISABLED", "1'b0"), "top", lpf, "c.lpf");
+    REQUIRE(run->r->clocks);
+    const auto& clocks = *run->r->clocks;
+    const auto id = [&](std::string_view name) {
+        const auto found = clocks.find(name);
+        REQUIRE(found);
+        return *found;
+    };
+    CHECK(clocks.clock(id("tap")).master == id("refclk"));
+    CHECK(clocks.clock(id("main")).master == id("tap"));
+    CHECK(clocks.clock(id("shifted")).master == id("tap"));
+    CHECK(clocks.clock(id("cascaded")).master == id("main"));
+    CHECK(clocks.clock(id("shifted")).kind == clock::ClockKind::Constraint);
+    CHECK(clocks.clock(id("shifted")).waveform.empty());
+    CHECK(clocks.clock(id("shifted")).definedAt.line == 2);
+    CHECK(clocks.relation(id("main"), id("shifted")) == clock::ClockRelation::Synchronous);
+    CHECK(clocks.relation(id("shifted"), id("cascaded")) == clock::ClockRelation::Synchronous);
+    CHECK(clocks.relation(id("shifted"), id("other")) == clock::ClockRelation::Unknown);
+
+    const auto checkUnknown = [](const Run& sample) {
+        REQUIRE(sample.r->clocks);
+        const auto a = sample.r->clocks->find("main");
+        const auto b = sample.r->clocks->find("shifted");
+        REQUIRE(a);
+        REQUIRE(b);
+        CHECK_FALSE(sample.r->clocks->clock(*b).master.valid());
+        CHECK(sample.r->clocks->relation(*a, *b) == clock::ClockRelation::Unknown);
+    };
+    for (const auto& [feedback, phaseMode, enable] : {std::tuple{"other", "DISABLED", "1'b0"},
+                                                     std::tuple{"main", "ENABLED", "1'b0"},
+                                                     std::tuple{"main", "DISABLED", "other"}}) {
+        CAPTURE(feedback, phaseMode, enable);
+        checkUnknown(*analyze("pll.v", design(feedback, phaseMode, enable), "top", lpf, "c.lpf"));
+    }
+    auto mismatch = lpf;
+    mismatch.replace(mismatch.find("shifted 125MHz"), std::string_view("shifted 125MHz").size(), "shifted 100MHz");
+    auto invalid = analyze("pll.v", design("main", "DISABLED", "1'b0"), "top", mismatch, "c.lpf");
+    checkUnknown(*invalid);
+    CHECK(invalid->count("CON-PERIOD-MISMATCH") == 1);
+
+    const char* sdc = "create_clock -name refclk -period 40 [get_ports refclk]\n"
+                      "create_clock -name main -period 8 [get_nets main]\n"
+                      "create_clock -name shifted -period 8 [get_nets shifted]\n";
+    checkUnknown(*analyze("pll.v", design("main", "DISABLED", "1'b0"), "top", sdc));
+}
+
 TEST_CASE("Constraint checks: generator input period and constrained generator outputs", "[primitives][checks]") {
     const char* v = "module top(input clk_a, input d, output reg q);\n"
                     "  wire c0;\n"
@@ -1078,6 +1159,8 @@ TEST_CASE("Constraint checks: generator input period and constrained generator o
                        "create_clock -name fast -period 4 [get_nets c0]\n");
     CHECK(bad->count("CON-INPUT-PERIOD") == 0); // c0's own constraint stops the derived clock
     CHECK(bad->count("CON-PERIOD-MISMATCH") == 1);
+    REQUIRE(bad->r->clocks->find("fast"));
+    CHECK_FALSE(bad->r->clocks->verifiedPeriod(*bad->r->clocks->find("fast")));
     auto in = analyze("t.v", v, "top", "create_clock -name clk_a -period 10 [get_ports clk_a]\n");
     CHECK(in->count("CON-INPUT-PERIOD") == 1);
     // negative: matching constraints are silent
@@ -1086,6 +1169,50 @@ TEST_CASE("Constraint checks: generator input period and constrained generator o
                         "create_clock -name fast -period 4 [get_nets c0]\n");
     CHECK(good->count("CON-INPUT-PERIOD") == 0);
     CHECK(good->count("CON-PERIOD-MISMATCH") == 0);
+    REQUIRE(good->r->clocks->find("fast"));
+    CHECK(good->r->clocks->verifiedPeriod(*good->r->clocks->find("fast")) == 4.0);
+}
+
+TEST_CASE("Generator period conflicts invalidate dependent timing in reference order", "[primitives][checks]") {
+    const auto* design = R"(
+module top(input clk, d, output reg q);
+    wire first, downstream, second;
+    EHXPLLL #(.CLKFB_DIV(2)) a (.CLKI(clk), .CLKFB(first), .CLKOP(first));
+    EHXPLLL #(.CLKFB_DIV(2)) b (.CLKI(first), .CLKFB(second), .CLKOP(second));
+    assign downstream = ~second;
+    always @(posedge downstream) q <= d;
+endmodule
+)";
+    auto run = analyze("cascade.v", design, "top",
+        "create_clock -name B -period 2.5 [get_nets second]\n"
+        "create_clock -name A -period 4 [get_nets first]\n"
+        "create_clock -name C -period 10 [get_ports clk]\n"
+        "create_generated_clock -name downstream -source [get_nets second] -divide_by 1 -invert [get_nets downstream]\n");
+    REQUIRE(run->r->clocks);
+    const auto& c = *run->r->clocks;
+    const auto a = c.find("A"), b = c.find("B"), downstream = c.find("downstream");
+    REQUIRE(a);
+    REQUIRE(b);
+    REQUIRE(downstream);
+    CHECK(run->count("CON-PERIOD-MISMATCH") == 1);
+    CHECK(run->count("CON-GENERATOR-PERIOD-DEPENDENCY") == 1);
+    CHECK(c.clock(*b).periodNs == 2.5);
+    for (const auto id : {*a, *b, *downstream})
+        CHECK_FALSE(c.verifiedPeriod(id));
+    CHECK(c.relation(*b, *downstream) == clock::ClockRelation::Synchronous);
+
+    auto cycle = analyze("loop.v", R"(
+module top(input d, output reg q);
+    wire loop;
+    EHXPLLL #(.CLKFB_DIV(2)) pll (.CLKI(loop), .CLKFB(loop), .CLKOP(loop));
+    always @(posedge loop) q <= d;
+endmodule
+)", "top", "create_clock -name loop -period 10 [get_nets loop]\n");
+    REQUIRE(cycle->r->clocks);
+    const auto loop = cycle->r->clocks->find("loop");
+    REQUIRE(loop);
+    CHECK_FALSE(cycle->r->clocks->verifiedPeriod(*loop));
+    CHECK(cycle->count("CON-GENERATOR-PERIOD-DEPENDENCY") == 1);
 }
 
 TEST_CASE("Primitives: Lattice and Gowin block RAMs and DDR cells", "[primitives][lattice]") {
@@ -1169,6 +1296,160 @@ TEST_CASE("Primitives: Lattice and Gowin cells from VHDL component libraries", "
             derived = derived || (c.kind == clock::ClockKind::Divider && c.name.starts_with("top.p."));
         CHECK(derived);
     }
+}
+
+TEST_CASE("ECP5 input buffers and delay cells preserve PDPW16KD clock and data dependencies", "[primitives][lattice]") {
+    auto run = analyze("memory.v", R"(
+module top(input clk_a, clk_b, d, output reg sampled);
+    reg launched;
+    always @(posedge clk_b) launched <= d;
+    wire write_clock, delayed, result;
+    IB pad (.I(clk_a), .O(write_clock));
+    DELAYG #(.DEL_MODE("SCLK_ALIGNED"), .DEL_VALUE(80)) delay_cell (.A(launched), .Z(delayed));
+    PDPW16KD #(.REGMODE("OUTREG"), .CSDECODE_W("0b100"), .CSDECODE_R("010")) memory (
+        .DI18(delayed), .BE0(1'b0), .BE1(1'b0), .BE2(1'b1), .BE3(1'b0),
+        .ADW0(1'b0), .ADW1(1'b0), .ADW2(1'b0), .ADW3(1'b0), .ADW4(1'b0),
+        .ADW5(1'b0), .ADW6(1'b0), .ADW7(1'b0), .ADW8(1'b0),
+        .ADR5(1'b0), .ADR6(1'b0), .ADR7(1'b0), .ADR8(1'b0), .ADR9(1'b0),
+        .ADR10(1'b0), .ADR11(1'b0), .ADR12(1'b0), .ADR13(1'b0),
+        .CSW0(1'b0), .CSW1(1'b0), .CSW2(1'b1), .CSR0(1'b0), .CSR1(1'b1), .CSR2(1'b0),
+        .CLKW(write_clock), .CLKR(clk_b), .CEW(1'b1), .CER(1'b1), .OCER(1'b1), .RST(1'b0),
+        .DO0(result));
+    always @(posedge clk_a) sampled <= result;
+endmodule
+)", "top");
+    REQUIRE(run->r->cdc);
+    CHECK(run->count("FE-UNKNOWN-MODULE") == 0);
+    const auto* write = run->path("top.launched", "top.memory.ram.bytes[2].storage");
+    REQUIRE(write);
+    CHECK(write->dstClockName == "clk_a");
+    const auto* transfer = run->path("top.memory.ram.bytes[2].storage", "top.memory.ram.captured");
+    REQUIRE(transfer);
+    CHECK(transfer->dstClockName == "clk_b");
+    CHECK_FALSE(crosses(*run, "top.memory.ram.bytes[0]", "top.memory.ram.captured"));
+    CHECK(crosses(*run, "top.memory.ram.registered_output.q", "top.sampled"));
+}
+
+TEST_CASE("ECP5 PDPW16KD is bound from the VHDL component library", "[primitives][lattice][vhdl]") {
+    auto run = analyze("memory.vhd", R"(
+library ieee;
+use ieee.std_logic_1164.all;
+library ecp5u;
+use ecp5u.components.all;
+entity top is port(clk_a, clk_b, d : in std_logic; q : out std_logic); end;
+architecture rtl of top is
+    signal write_clock, delayed : std_logic;
+begin
+    pad : IB port map (I => clk_a, O => write_clock);
+    delay_cell : DELAYG port map (A => d, Z => delayed);
+    memory : PDPW16KD generic map (DATA_WIDTH_R => 9, RESETMODE => "ASYNC", ASYNC_RESET_RELEASE => "ASYNC")
+        port map (DI0 => delayed, CLKW => write_clock, CLKR => clk_b, CEW => '1', BE0 => '1',
+                  BE1 => '0', BE2 => '0', BE3 => '0', ADR3 => '0', ADR4 => '0', CSR0 => '0',
+                  CSR1 => '0', CSR2 => '0', CSW0 => '0', CSW1 => '0', CSW2 => '0', CER => '1', RST => '0', DO0 => q);
+end;
+)", "top");
+    REQUIRE(run->r->cdc);
+    CHECK(run->count("VHDL-UNKNOWN-UNIT") == 0);
+    CHECK(run->count("FE-PRIMITIVE-PORT") == 0);
+    CHECK(crosses(*run, "top.memory.ram.bytes[0].storage", "top.memory.ram.captured"));
+    CHECK_FALSE(crosses(*run, "top.memory.ram.bytes[1].storage", "top.memory.ram.captured"));
+}
+
+TEST_CASE("An unmodeled ECP5 PDPW16KD write width is reported", "[primitives][lattice]") {
+    auto run = analyze("memory.v", R"(
+module top(input clk_a, clk_b, d, output q);
+    PDPW16KD #(.DATA_WIDTH_W(18)) unsupported (.CLKW(clk_a), .CLKR(clk_b), .DI0(d), .DO0(q));
+endmodule
+)", "top");
+    CHECK(std::ranges::any_of(run->r->diagnostics, [](const Diagnostic& diagnostic) {
+        return diagnostic.isError() && diagnostic.message.find("opencdc_unsupported_ecp5_pdpw16kd_configuration")
+                                             != std::string::npos;
+    }));
+}
+
+TEST_CASE("An ECP5 PDPW16KD memory preset requires analysis coverage", "[primitives][lattice]") {
+    const auto setup = [](const std::string& parameters) {
+        return "module top(input clk_a, clk_b, d, output q);\n"
+            "PDPW16KD #(" + parameters + ") memory (.CLKW(clk_a), .CLKR(clk_b), .DI0(d), .DO0(q));\n"
+            "endmodule\n";
+    };
+    auto zeros = analyze("memory.v", setup(".INITVAL_00(\"0x0\"), .INITVAL_3E(320'h0), .INITVAL_3F(\"0X"
+                                          + std::string(80, '0') + "\")"), "top");
+    REQUIRE(zeros->r->cdc);
+    for (const auto* parameters : {".INITVAL_00(\"0x9\")", ".INITVAL_3F(320'h8000)", ".INIT_DATA(\"DYNAMIC\")"}) {
+        INFO(parameters);
+        auto preset = analyze("memory.v", setup(parameters), "top");
+        CHECK(std::ranges::any_of(preset->r->diagnostics, [](const Diagnostic& diagnostic) {
+            return diagnostic.isError() && diagnostic.message.find("opencdc_unsupported_ecp5_pdpw16kd_initialization")
+                                                 != std::string::npos;
+        }));
+    }
+}
+
+TEST_CASE("MachXO2 ODDRXE preserves input timing and forwards only fixed DDR phases", "[primitives][lattice][ddr]") {
+    auto run = analyze("d.v", R"(
+module top(input clk_a, clk_b, rst, d0, d1,
+           output reg same_edge, opposite_edge, reset_clocked, serial_clocked, output serial);
+    reg launch0, launch1;
+    always @(posedge clk_b) begin
+        launch0 <= d0;
+        launch1 <= d1;
+    end
+    wire forwarded, inverted, reset_out;
+    ODDRXE tx (.D0(launch0), .D1(launch1), .SCLK(clk_a), .RST(rst), .Q(serial));
+    ODDRXE #(.GSR("DISABLED")) normal (.D0(1'b1), .D1(1'b0), .SCLK(clk_a), .RST(1'b0), .Q(forwarded));
+    ODDRXE opposite (.D0(1'b0), .D1(1'b1), .SCLK(clk_a), .RST(1'b0), .Q(inverted));
+    ODDRXE controlled (.D0(1'b0), .D1(1'b1), .SCLK(clk_a), .RST(rst), .Q(reset_out));
+    always @(posedge forwarded) same_edge <= launch0;
+    always @(posedge inverted) opposite_edge <= launch0;
+    always @(posedge reset_out) reset_clocked <= launch0;
+    always @(posedge serial) serial_clocked <= launch0;
+endmodule
+)", "top");
+    REQUIRE(run->r->cdc);
+    REQUIRE(run->r->clocks);
+    CHECK(run->count("FE-BLACKBOX-MODULE") == 0);
+    CHECK(run->count("FE-PRIMITIVE-PORT") == 0);
+    const auto inputClock = run->r->clocks->find("clk_a");
+    REQUIRE(inputClock);
+    for (const auto& [src, dst, edge] :
+         {std::tuple{"top.launch0", "top.tx.q_pos", ir::Edge::Pos},
+          std::tuple{"top.launch1", "top.tx.d1_pos", ir::Edge::Pos},
+          std::tuple{"top.launch0", "top.same_edge", ir::Edge::Pos},
+          std::tuple{"top.launch0", "top.opposite_edge", ir::Edge::Neg}}) {
+        CAPTURE(dst);
+        const auto* crossing = run->path(src, dst);
+        REQUIRE(crossing);
+        CHECK(crossing->dstClock == clock::ClockEdge{*inputClock, edge});
+    }
+    const graph::DesignView view(*run->r->design);
+    for (const auto* name : {"top.reset_clocked", "top.serial_clocked"}) {
+        CAPTURE(name);
+        const auto [inst, reg] = test::findRegister(*run->r->design, name);
+        CHECK(run->r->clocks->registers.at(view.globalRegister(inst, reg)).status == clock::ClockStatus::Unresolved);
+    }
+}
+
+TEST_CASE("MachXO2 ODDRXE is available from the VHDL component package", "[primitives][lattice][vhdl]") {
+    auto run = analyze("d.vhd", R"(
+library ieee; use ieee.std_logic_1164.all;
+library machxo2; use machxo2.components.all;
+entity top is port (clk_a, clk_b, d : in std_logic; q : out std_logic); end;
+architecture rtl of top is
+    signal forwarded, launch : std_logic;
+begin
+    tx : ODDRXE port map (D0 => '0', D1 => '1', SCLK => clk_a, RST => '0', Q => forwarded);
+    process(clk_b) begin if rising_edge(clk_b) then launch <= d; end if; end process;
+    process(forwarded) begin if rising_edge(forwarded) then q <= launch; end if; end process;
+end;
+)", "top");
+    REQUIRE(run->r->cdc);
+    REQUIRE(run->r->clocks);
+    const auto inputClock = run->r->clocks->find("clk_a");
+    REQUIRE(inputClock);
+    const auto* crossing = run->path("top.launch", "top.q");
+    REQUIRE(crossing);
+    CHECK(crossing->dstClock == clock::ClockEdge{*inputClock, ir::Edge::Neg});
 }
 
 TEST_CASE("Primitives negative: a VHDL library the project provides is not replaced", "[primitives][lattice][vhdl]") {
@@ -1731,7 +2012,11 @@ TEST_CASE("Primitives: internal oscillators are clocks of their own", "[primitiv
     auto gw = analyze("t.v", "module top(output reg q); wire o; OSC #(.FREQ_DIV(10)) osc (.OSCOUT(o));\n"
                              "  always @(posedge o) q <= ~q; endmodule\n",
                       "top");
-    CHECK(gw->count("FE-SLANG-UnknownModule") == 1);
+    REQUIRE(gw->r->cdc);
+    CHECK(gw->count("FE-BLACKBOX-MODULE") == 1);
+    CHECK(std::ranges::any_of(gw->r->cdc->uncheckedModuleConnections, [](const auto& row) {
+        return row.module == "OSC" && row.instance == "top.osc";
+    }));
 }
 
 TEST_CASE("Primitives: iCE40 UltraPlus IOs, PLL, SPRAM and hard IP", "[primitives][lattice][ice40]") {

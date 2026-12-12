@@ -22,8 +22,32 @@ namespace opencdc::clock {
 ///
 /// Diagnostics: CLK-UNRESOLVED, CLK-CONSTANT, CLK-GATED, CLK-MUX,
 /// CLK-RELATION-UNKNOWN, CLK-UNUSED, CLK-LATCHES, CON-UNMATCHED.
+/// Throws OperationCancelled when the cancellation token is set.
 [[nodiscard]] std::shared_ptr<const ClockModel> analyzeClocks(const graph::DesignView& view,
                                                               const constraints::ConstraintSet& constraints,
-                                                              DiagnosticSink& sink);
+                                                              DiagnosticSink& sink,
+                                                              const CancellationToken& cancel = {});
+
+/// Resolve active timing slots per I/O delay declaration after replacements.
+[[nodiscard]] std::vector<std::vector<constraints::PortDelayTarget>> effectivePortDelayTargets(
+    const graph::DesignView& view, const constraints::ConstraintSet& constraints, const ClockModel& clocks,
+    bool input, const CancellationToken& cancel);
+
+/// Resolve clock identities for Tcl from the declarations already read.
+[[nodiscard]] constraints::TclClockBindings traceTclClockBindings(const graph::DesignView& view,
+                                                                 const constraints::ConstraintSet& constraints,
+                                                                 const CancellationToken& cancel);
+
+/// Check concrete Tcl clock property reads that preceded later clock declarations.
+[[nodiscard]] std::set<constraints::TclClockRead> invalidatedTclClockReads(
+    const graph::DesignView& view, const constraints::ConstraintSet& constraints, const CancellationToken& cancel,
+    constraints::TclReplayScopes* discardedScopes = nullptr, bool keepRelationScopes = false);
+
+/// Validate timing queried while the constraint interpreter is still building
+/// the set of clock declarations. Both indices refer to that current set.
+[[nodiscard]] bool generatedClockHasUnverifiedControl(const graph::DesignView& view,
+                                                   const constraints::ConstraintSet& constraints,
+                                                   std::size_t definition, std::size_t master,
+                                                   const CancellationToken& cancel);
 
 } // namespace opencdc::clock

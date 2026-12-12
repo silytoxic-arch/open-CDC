@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <map>
 #include <sstream>
 
 namespace opencdc::engine {
@@ -20,6 +21,8 @@ std::string lower(std::string s) {
 }
 
 std::string extensionOf(const std::filesystem::path& p) { return lower(toUtf8(p.extension())); }
+
+std::filesystem::path pathStem(std::filesystem::path p) { return p.replace_extension(); }
 
 std::optional<std::string> readFile(const std::filesystem::path& p) {
     std::ifstream in(p, std::ios::binary);
@@ -36,7 +39,8 @@ public:
         : gprj_(std::filesystem::absolute(gprjFile).lexically_normal()), dir_(gprj_.parent_path()),
           name_(toUtf8(gprj_.stem())) {}
 
-    Result<ProjectConfig> run(std::string_view text, std::string_view configJson) {
+    Result<ProjectConfig> run(std::string_view text, std::string_view configJson,
+                              std::span<const std::filesystem::path> netlists = {}) {
         const auto doc = parseXml(text);
         const XmlNode* project = doc ? doc->first("Project") : nullptr;
         if (!project)
@@ -45,22 +49,37 @@ public:
         if (!list)
             return fail("the project has no file list (no <FileList> element)");
 
+        struct Selection {
+            std::filesystem::path file;
+            bool used = false;
+        };
+        std::map<std::filesystem::path, Selection> selected;
+        for (const auto& file : netlists) {
+            const auto netlist = resolve(file);
+            std::error_code ec;
+            if (extensionOf(netlist) != ".vo" || !std::filesystem::is_regular_file(netlist, ec))
+                return netlistError(netlist, "expected an existing .vo file");
+            if (!selected.try_emplace(pathStem(netlist), Selection{netlist}).second)
+                return netlistError(netlist, "more than one selection has this source path stem");
+        }
+
         ProjectConfig cfg;
         cfg.name = name_;
         cfg.importedFrom = gprj_;
+        cfg.recordConfigurationInput(gprj_);
+        if (!configFile_.empty())
+            cfg.recordConfigurationInput(gprj_.parent_path() / fromUtf8(configFile_));
         std::string device;
         if (const auto* dev = project->first("Device"))
             device = dev->attr("pn").empty() ? dev->attr("name") : dev->attr("pn");
 
         std::vector<std::string> skipped;
         std::size_t disabled = 0;
+        bool hasAvailableSource = false;
         for (const auto* f : list->all("File")) {
             const std::string pathText = f->attr("path");
             const std::string type = f->attr("type");
-            std::filesystem::path p = fromUtf8(pathText);
-            if (p.is_relative())
-                p = dir_ / p;
-            p = p.lexically_normal();
+            auto p = resolve(fromUtf8(pathText));
             const bool design = type == "file.verilog" || type == "file.vhdl";
             const bool sdc = type == "file.sdc";
             if (f->attr("enable") == "0") {
@@ -75,22 +94,45 @@ public:
                                   ")");
                 continue;
             }
-            std::error_code ec;
-            if (!std::filesystem::exists(p, ec)) {
-                note("PRJ-GPRJ-MISSING", Severity::Warning, "file of the project not found: " + pathText,
-                     {"resolved to " + toUtf8(p)});
-                continue;
+            const auto ext = extensionOf(p);
+            if (!selected.empty() && type == "file.verilog") {
+                const auto it = selected.find(pathStem(p));
+                if (it != selected.end()) {
+                    auto& selection = it->second;
+                    if (ext == ".vo")
+                        return netlistError(selection.file, "a netlist with this stem is already enabled in the project");
+                    if (ext == ".v" || ext == ".sv") {
+                        if (selection.used)
+                            return netlistError(selection.file, "matches more than one enabled source entry");
+                        selection.used = true;
+                        p = selection.file;
+                        note("PRJ-GPRJ-NETLIST", Severity::Info,
+                             "using '" + toUtf8(p) + "' for source '" + pathText + "'", {});
+                    }
+                }
             }
+            std::error_code ec;
+            const bool available = std::filesystem::is_regular_file(p, ec);
+            if (!available) {
+                note("PRJ-GPRJ-MISSING", Severity::Warning, "project entry is not a regular file: " + pathText,
+                     {"resolved to " + toUtf8(p)});
+            }
+            // Preserve enabled references so that exporting the project cannot
+            // hide missing analysis inputs.
             if (sdc) {
                 cfg.constraints.push_back(p);
                 continue;
             }
+            hasAvailableSource = hasAvailableSource || available;
             cfg.sources.push_back(p);
             cfg.sourceLibraries.emplace_back(type == "file.vhdl" ? f->attr("library") : std::string());
-            if (extensionOf(p) == ".sv")
+            if (ext == ".sv")
                 sv_ = true;
         }
-        if (cfg.sources.empty())
+        for (const auto& entry : selected)
+            if (!entry.second.used)
+                return netlistError(entry.second.file, "no enabled sibling .v or .sv source matches this netlist");
+        if (!hasAvailableSource)
             return fail("the project has no design files of its own that exist (file.verilog / file.vhdl)");
 
         cfg.options.deepestRootTop = true; // until the settings name a top module
@@ -121,6 +163,15 @@ public:
     void setConfigFile(std::string name) { configFile_ = std::move(name); }
 
 private:
+    std::filesystem::path resolve(const std::filesystem::path& p) const {
+        return (p.is_relative() ? dir_ / p : p).lexically_normal();
+    }
+
+    Diagnostic netlistError(const std::filesystem::path& file, std::string reason) const {
+        return {"PRJ-GPRJ-NETLIST", Severity::Error, "Gowin netlist '" + toUtf8(file) + "': " + std::move(reason),
+                {toUtf8(gprj_), 0, 0}, {}};
+    }
+
     /// TopModule, Verilog_Standard, IncludePath of the impl settings.
     void settings(ProjectConfig& cfg, std::string_view configJson) {
         if (configJson.empty())
@@ -196,7 +247,8 @@ Result<ProjectConfig> projectFromGprjText(std::string_view gprjText, std::string
     return imp.run(gprjText, configJson);
 }
 
-Result<ProjectConfig> projectFromGprjFile(const std::filesystem::path& file) {
+Result<ProjectConfig> projectFromGprjFile(const std::filesystem::path& file,
+                                         std::span<const std::filesystem::path> netlists) {
     const auto text = readFile(file);
     if (!text) {
         Diagnostic d{"PRJ-OPEN", Severity::Error, "cannot open project file", {}, {}};
@@ -215,7 +267,7 @@ Result<ProjectConfig> projectFromGprjFile(const std::filesystem::path& file) {
         }
     Importer imp(file);
     imp.setConfigFile(configName);
-    return imp.run(*text, configJson);
+    return imp.run(*text, configJson, netlists);
 }
 
 } // namespace opencdc::engine

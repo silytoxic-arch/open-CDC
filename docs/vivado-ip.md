@@ -194,8 +194,9 @@ Vivado (`ip_repo_paths`). List the repository directories in the project:
 "ipRepositories": ["../vivado-library/ip"]
 ```
 
-The directories are searched (8 levels deep) for the `component.xml` whose
-vendor, library, name and version are those of the `.xci`. From it:
+Each analysis searches the directories (8 levels deep) for the `component.xml`
+whose vendor, library, name and version are those of the `.xci`. Rerun analysis
+after installing, updating or moving an IP package. From the matching file:
 - the top module of the synthesis view (`xilinx_anylanguagesynthesis`, else a
   Verilog or VHDL synthesis view), and the HDL files of its file set (Verilog,
   SystemVerilog, VHDL with its library; constraint and other files are left
@@ -244,3 +245,12 @@ not warned.
 fifo_8X4K.xci: info[FE-XCI-MODEL]: IP 'fifo_8X4K' (xilinx.com:ip:fifo_generator:13.2) modelled from its
 configuration: independent clocks (2-stage synchronizers), 8 x 4096, native
 ```
+
+
+## PCIe user clock from an original IP configuration
+
+Add the original declarative PCIe IP Tcl file to the project editor under **Sources → Vivado PCIe IP clock configurations**, or set the optional project field `vivadoIpClockConfigs` to an array of paths. The paths are relative to the project file.
+
+For `xilinx.com:ip:pcie4_uscale_plus`, OpenCDC reads the exact module name and the literal `CONFIG.axisten_freq` setting from `create_ip` and `set_property` declarations. An opaque instance receives the configured period only on a connected scalar `user_clk` output driven by that instance. This contributes an independent clock period without deriving a phase relationship to the PCIe reference clock. An explicit clock constraint on the output takes precedence. The clock interface and supported frequencies are documented in [AMD PG213](https://docs.amd.com/r/en-US/pg213-pcie4-ultrascale-plus/Clock-and-Reset-Interface).
+
+The file reader accepts literal property values and exact `get_ips` names. Dynamic commands, incomplete settings and duplicate module configurations produce diagnostics. The report continues to flag the opaque IP boundary for separate verification.

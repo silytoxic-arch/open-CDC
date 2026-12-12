@@ -3,13 +3,14 @@
 // Procedural code is in ProcessLowering.cpp.
 
 #include "frontend/slang_adapter/IrBuilder.h"
-#include "frontend/MixedSupport.h"
 
 #include "ir/ConstFold.h"
 #include "ir/Dump.h"
 
 #include <slang/ast/ASTVisitor.h>
 #include <slang/ast/EvalContext.h>
+#include <slang/ast/Lookup.h>
+#include <slang/ast/TypeProvider.h>
 #include <slang/ast/expressions/AssignmentExpressions.h>
 #include <slang/ast/expressions/AssertionExpr.h>
 #include <slang/ast/expressions/CallExpression.h>
@@ -39,6 +40,14 @@ namespace opencdc::frontend::detail {
 
 using namespace opencdc::ir;
 
+LTarget wholeTarget(const sast::ValueSymbol* sym, std::uint32_t width) {
+    LTarget target;
+    target.sym = sym;
+    target.width = width;
+    target.twoState = sym->getType().isIntegral() && !sym->getType().isFourState();
+    return target;
+}
+
 // ============================================================================
 // Helpers
 // ============================================================================
@@ -64,6 +73,18 @@ SourceLocation convertLocation(const slang::SourceManager& sm, slang::SourceLoca
 }
 
 namespace {
+
+std::string vhdlNameKey(std::string_view name) {
+    std::string key(name);
+    std::ranges::transform(key, key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return key;
+}
+
+bool sameVhdlPortName(std::string_view lhs, std::string_view rhs) {
+    return std::ranges::equal(lhs, rhs, [](unsigned char a, unsigned char b) {
+        return std::tolower(a) == std::tolower(b);
+    });
+}
 
 ConstBits fromSVInt(const slang::SVInt& v, std::uint32_t width) {
     std::vector<Logic> bits(width, Logic::L0);
@@ -110,6 +131,27 @@ std::uint32_t typeWidth(const slang::ast::Type& t) {
     if (flatUnpacked(t))
         return static_cast<std::uint32_t>(t.getBitstreamWidth());
     return 0;
+}
+
+enum class FlatStates { Four, Two, Mixed };
+
+FlatStates flatStates(const slang::ast::Type& type) {
+    const auto& t = type.getCanonicalType();
+    if (t.isIntegral())
+        return t.isFourState() ? FlatStates::Four : FlatStates::Two;
+    if (t.isUnpackedArray() && t.isFixedSize())
+        return flatStates(*t.getArrayElementType());
+    if (t.isUnpackedStruct()) {
+        std::optional<FlatStates> states;
+        for (const auto* field : t.as<sast::UnpackedStructType>().fields) {
+            const auto next = flatStates(field->getType());
+            if (next == FlatStates::Mixed || (states && next != *states))
+                return FlatStates::Mixed;
+            states = next;
+        }
+        return states.value_or(FlatStates::Four);
+    }
+    return FlatStates::Four;
 }
 
 /// A constant of a flat unpacked type (a localparam table) in the storage
@@ -189,6 +231,35 @@ std::optional<SelectInfo> selectInfo(const slang::ast::Type& type) {
     return std::nullopt;
 }
 
+bool restrictStaticWrite(LTarget& target, const SelectInfo& info, std::int64_t first, std::int64_t last,
+                         std::uint32_t width, bool clip) {
+    const auto low = std::min(first, last);
+    const auto high = std::max(first, last);
+    const auto inLow = std::max<std::int64_t>(low, std::min(info.left, info.right));
+    const auto inHigh = std::min<std::int64_t>(high, std::max(info.left, info.right));
+    if (!clip && (low != inLow || high != inHigh))
+        return false;
+    if (inLow <= inHigh) {
+        const bool descending = info.left >= info.right;
+        const auto selectedStart = static_cast<std::uint32_t>(descending ? inLow - info.right : info.right - inHigh) *
+                                   info.elemWidth;
+        const auto selectedEnd = selectedStart + static_cast<std::uint32_t>(inHigh - inLow + 1) * info.elemWidth;
+        const auto start = std::max(selectedStart, target.lowDiscard);
+        const auto end = std::min(selectedEnd, target.width - target.highDiscard);
+        if (start < end) {
+            target.offset += start - target.lowDiscard;
+            target.lowDiscard = static_cast<std::uint32_t>(descending ? inLow - low : high - inHigh) * info.elemWidth
+                                + start - selectedStart;
+            target.highDiscard = width - target.lowDiscard - (end - start);
+            target.width = width;
+            return true;
+        }
+    }
+    target.width = target.lowDiscard = width;
+    target.highDiscard = 0;
+    return true;
+}
+
 /// Verilog string literals are integers; show attribute values written as
 /// strings ("TRUE") as strings again.
 std::string attributeText(const slang::ConstantValue& v) {
@@ -235,7 +306,15 @@ std::optional<std::int64_t> constIndex(const SigSpec& s, bool isSigned) {
 // IrBuilder
 // ============================================================================
 
-IrBuilder::IrBuilder(const slang::SourceManager& sm, DiagnosticSink& sink) : sm_(sm), sink_(sink) {}
+IrBuilder::IrBuilder(const slang::SourceManager& sm, DiagnosticSink& sink, const FrontendInput& input)
+    : sm_(sm), sink_(sink), input_(input) {}
+
+const std::vector<VhdlPortDeclaration>* IrBuilder::foreignPorts(std::string_view key) const {
+    if (!vhdlPorts_)
+        return nullptr;
+    const auto it = vhdlPorts_->find(key);
+    return it == vhdlPorts_->end() ? nullptr : &it->second;
+}
 
 SourceLocation IrBuilder::loc(slang::SourceLocation l) const {
     return convertLocation(sm_, l);
@@ -246,12 +325,13 @@ std::shared_ptr<Design> IrBuilder::build(const sast::RootSymbol& root) {
     for (const auto* top : root.topInstances) {
         const ModuleId id = bodyFor(*top);
         if (id.valid())
-            design_->addTop(id);
+            design_->addTop(id, input_.cancellation);
     }
     return design_;
 }
 
 ModuleId IrBuilder::bodyFor(const sast::InstanceSymbol& inst) {
+    checkpoint();
     const sast::InstanceBodySymbol* b = inst.getCanonicalBody();
     if (!b)
         b = &inst.body;
@@ -330,10 +410,13 @@ ModuleBody BodyBuilder::build() {
     findSharedMemories(sym_);
     lowerScope(sym_);
     finishVirtualPorts();
+    if (!owner_.isVendorModel(body_.name))
+        materializeInitialValues();
+    resolveSharedReads();
     ed_.finish(owner_.sink(), [this](const std::vector<std::uint32_t>& remap) {
         for (auto& [sym, id] : netOf_)
             id = NetId{remap[id.index()]};
-    });
+    }, deferDriverChecks_);
     return std::move(body_);
 }
 
@@ -363,18 +446,25 @@ std::uint32_t BodyBuilder::widthOf(const sast::ValueSymbol& s) const {
 }
 
 namespace {
-void collectFields(const sast::Type& t, const std::string& prefix, std::uint32_t base, std::vector<ir::NetField>& out) {
-    if (t.kind != sast::SymbolKind::PackedStructType)
-        return;
-    for (const auto& f : t.as<sast::PackedStructType>().membersOfType<sast::FieldSymbol>()) {
-        const auto& ft = f.getType().getCanonicalType();
-        ir::NetField nf;
-        nf.name = prefix + std::string(f.name);
-        nf.offset = base + static_cast<std::uint32_t>(f.bitOffset);
-        nf.width = static_cast<std::uint32_t>(ft.getBitWidth());
-        out.push_back(nf);
-        collectFields(ft, nf.name + ".", nf.offset, out);
+std::shared_ptr<const ir::PortShape> portShape(const sast::Type& type, const sast::TypeProvider& types) {
+    const auto& t = type.getCanonicalType();
+    auto shape = std::make_shared<ir::PortShape>();
+    shape->width = typeWidth(t);
+    shape->isSigned = t.isSigned();
+    if (const auto* element = t.getArrayElementType()) {
+        if (const auto indices = selectInfo(t)) {
+            // Use the same element type as slang's expression selection.
+            const auto& indexed = t.isPackedArray() && t.isSigned() ? element->makeUnsigned(types) : *element;
+            shape->array = ir::PortShape::Array{indices->left, indices->right, portShape(indexed, types)};
+        }
     }
+    else if (t.kind == sast::SymbolKind::PackedStructType) {
+        for (const auto& field : t.as<sast::PackedStructType>().membersOfType<sast::FieldSymbol>()) {
+            shape->fields.push_back({std::string(field.name), static_cast<std::uint32_t>(field.bitOffset),
+                                     portShape(field.getType(), types)});
+        }
+    }
+    return shape;
 }
 } // namespace
 
@@ -438,6 +528,7 @@ std::optional<NetId> BodyBuilder::netFor(const sast::ValueSymbol& s) {
         using NK = sast::NetType;
         n.resolvedDrivers = kind == NK::Tri || kind == NK::Tri0 || kind == NK::Tri1 ||
                             kind == NK::WAnd || kind == NK::WOr || kind == NK::TriAnd || kind == NK::TriOr;
+        n.floatsWhenUndriven = kind == NK::Wire || kind == NK::Tri;
     }
     n.loc = loc(s.location);
     if (t.isIntegral()) {
@@ -454,8 +545,6 @@ std::optional<NetId> BodyBuilder::netFor(const sast::ValueSymbol& s) {
                 n.vector = true;
             }
         }
-        if (t.kind == sast::SymbolKind::PackedStructType)
-            collectFields(t, "", 0, n.fields);
     }
     else if (t.isUnpackedArray() && t.isFixedSize()) {
         const auto* elem = t.getArrayElementType();
@@ -477,6 +566,15 @@ std::optional<NetId> BodyBuilder::netFor(const sast::ValueSymbol& s) {
         n.width = n.elemWidth * n.arrayDepth;
         n.msb = r.left;
         n.lsb = r.right;
+        const auto& element = elem->getCanonicalType();
+        if (element.kind == sast::SymbolKind::ScalarType) {
+            n.arrayElementShape = Net::ArrayElementShape{false};
+        }
+        else if (element.isPackedArray() && element.getArrayElementType()->getCanonicalType().kind ==
+                                              sast::SymbolKind::ScalarType) {
+            const auto range = element.getFixedRange();
+            n.arrayElementShape = Net::ArrayElementShape{true, range.left, range.right};
+        }
     }
     else if (t.isUnpackedStruct() && flatUnpacked(t)) {
         n.width = typeWidth(t);
@@ -681,6 +779,8 @@ void BodyBuilder::finishVirtualPorts() {
 }
 
 void BodyBuilder::declarePorts() {
+    slang::BumpAllocator selectionTypes;
+    const sast::TypeProvider types(selectionTypes);
     for (const auto* p : sym_.getPortList()) {
         if (p->kind == sast::SymbolKind::InterfacePort) {
             const auto conn = p->as<sast::InterfacePortSymbol>().getConnection();
@@ -710,16 +810,26 @@ void BodyBuilder::declarePorts() {
                             ps.location);
             continue;
         }
-        auto net = netFor(ps.internalSymbol->as<sast::ValueSymbol>());
+        const auto& value = ps.internalSymbol->as<sast::ValueSymbol>();
+        auto net = netFor(value);
         if (!net)
             continue;
         body_.net(*net).dir = convertDir(ps.direction);
-        body_.ports.push_back({std::string(ps.name), convertDir(ps.direction), *net});
+        const auto& type = value.getType().getCanonicalType();
+        auto shape = type.isPackedArray() || (type.isUnpackedArray() && type.isFixedSize()) ||
+                             type.kind == sast::SymbolKind::PackedStructType
+                         ? portShape(value.getType(), types) : nullptr;
+        body_.ports.push_back({std::string(ps.name), convertDir(ps.direction), *net, std::move(shape)});
+        // Slang stores an ANSI output variable initializer on the port symbol.
+        if (ps.direction == sast::ArgumentDirection::Out && ps.internalSymbol->kind == sast::SymbolKind::Variable)
+            if (const auto* init = ps.getInitializer())
+                lowerNetInitializer(value, init);
     }
 }
 
 void BodyBuilder::declareScope(const sast::Scope& scope) {
     for (const auto& m : scope.members()) {
+        owner_.checkpoint();
         switch (m.kind) {
             case sast::SymbolKind::Net:
             case sast::SymbolKind::Variable: (void)netFor(m.as<sast::ValueSymbol>()); break;
@@ -743,12 +853,13 @@ void BodyBuilder::lowerScope(const sast::Scope& scope) {
 }
 
 void BodyBuilder::lowerMember(const sast::Symbol& m) {
+    owner_.checkpoint();
     switch (m.kind) {
         case sast::SymbolKind::ContinuousAssign: lowerContinuousAssign(m.as<sast::ContinuousAssignSymbol>()); break;
         case sast::SymbolKind::Net:
         case sast::SymbolKind::Variable:
-            if (m.as<sast::ValueSymbol>().getInitializer())
-                lowerNetInitializer(m.as<sast::ValueSymbol>());
+            if (const auto* init = m.as<sast::ValueSymbol>().getInitializer())
+                lowerNetInitializer(m.as<sast::ValueSymbol>(), init);
             break;
         case sast::SymbolKind::ProceduralBlock: lowerProcedure(m.as<sast::ProceduralBlockSymbol>()); break;
         case sast::SymbolKind::Instance: lowerInstance(m.as<sast::InstanceSymbol>()); break;
@@ -781,8 +892,7 @@ void BodyBuilder::lowerContinuousAssign(const sast::ContinuousAssignSymbol& ca) 
         assignTargets(*targets, rhs, false, ca.location);
 }
 
-void BodyBuilder::lowerNetInitializer(const sast::ValueSymbol& s) {
-    const auto* init = s.getInitializer();
+void BodyBuilder::lowerNetInitializer(const sast::ValueSymbol& s, const sast::Expression* init) {
     auto net = netFor(s);
     if (!init || !net)
         return;
@@ -791,7 +901,21 @@ void BodyBuilder::lowerNetInitializer(const sast::ValueSymbol& s) {
         body_.connections.push_back({body_.netSig(*net), value, ConnKind::Assign, loc(s.location)});
     }
     else if (auto c = value.asConst()) {
-        body_.net(*net).init = *c; // variable initializer = power-up value
+        auto& n = body_.net(*net);
+        if (auto found = initialStates_.find(*net); found != initialStates_.end()) {
+            auto& [known, processWrites] = found->second;
+            // A declaration initializer precedes the procedural initial writes.
+            auto values = n.init.value_or(ConstBits(n.width, Logic::X));
+            for (std::uint32_t bit = 0; bit < n.width; ++bit)
+                if (!processWrites[bit]) {
+                    values[bit] = (*c)[bit];
+                    known[bit] = true;
+                }
+            n.init = std::move(values);
+        }
+        else {
+            n.init = std::move(*c);
+        }
     }
     else {
         unsupported("IR-UNSUPPORTED-INIT", "non-constant initializer of variable '" + std::string(s.name) + "'",
@@ -851,16 +975,20 @@ void BodyBuilder::lowerInstance(const sast::InstanceSymbol& inst) {
         if (expr && expr->kind != sast::ExpressionKind::EmptyArgument) {
             if (pb.dir == PortDir::In) {
                 pb.actual = lower(*expr);
+                if (ps.getType().isIntegral() && !ps.getType().isFourState() && expr->type->isFourState())
+                    pb.actual = coerceTwoState(std::move(pb.actual), expr->sourceRange.start());
             }
             else {
                 const sast::Expression* lv = expr;
-                if (expr->kind == sast::ExpressionKind::Assignment &&
-                    expr->as<sast::AssignmentExpression>().isLValueArg())
+                // Slang binds the connection as an assignment, with a typed
+                // placeholder on the right. Signed width changes can wrap it
+                // in two conversions, so isLValueArg() need not recognize it.
+                if (expr->kind == sast::ExpressionKind::Assignment)
                     lv = &expr->as<sast::AssignmentExpression>().left();
                 if (auto targets = lvalue(*lv)) {
                     for (const auto& t : *targets) {
-                        auto n = t.dynamic ? std::nullopt : netFor(*t.sym);
-                        if (!n) {
+                        const auto bits = staticTargetBits(t);
+                        if (!bits) {
                             unsupported("IR-UNSUPPORTED-PORT",
                                         "output port '" + pb.port + "' of '" + ci.name +
                                             "' connected to an unsupported expression",
@@ -868,14 +996,139 @@ void BodyBuilder::lowerInstance(const sast::InstanceSymbol& inst) {
                             pb.actual = {};
                             break;
                         }
-                        pb.actual.append(SigSpec::net(*n, t.width, t.offset));
+                        pb.actual.append(*bits);
                     }
+                    if (pb.dir == PortDir::Out && ps.getType().isFourState())
+                        pb.actual = bindTwoStateOutputs(*targets, pb.actual, expr->sourceRange.start());
+                }
+                if (pb.dir == PortDir::Out && pb.childNet.valid() &&
+                    ps.getType().isIntegral() && lv->type->isIntegral()) {
+                    const auto width = owner_.design().body(cid).net(pb.childNet).width;
+                    if (pb.actual.width() > width)
+                        pb.actual = bindOutputExtension(body_, pb.actual, width, ps.getType().isSigned(),
+                                                        loc(expr->sourceRange.start()));
                 }
             }
         }
         ci.ports.push_back(std::move(pb));
     }
     body_.children.push_back(std::move(ci));
+}
+
+SigSpec BodyBuilder::lowerForeignOutput(const sast::Expression& expr, const sast::UninstantiatedDefSymbol& u,
+                                        const VhdlPortDeclaration& formal) {
+    const auto where = expr.sourceRange.start();
+    const std::string port = "VHDL port '" + formal.name + "' of '" + relativeName(u) + "'";
+    if (!expr.bad()) {
+        const auto& scope = *u.getParentScope();
+        const sast::ASTContext ctx(scope, sast::LookupLocation::after(u), sast::ASTFlags::NonProcedural);
+        slang::bitmask<sast::AssignFlags> flags;
+        if (formal.direction == PortDir::InOut)
+            flags |= sast::AssignFlags::InOutPort;
+        if (!expr.requireLValue(ctx, where, flags)) {
+            warn("FE-MIXED-PORT", Severity::Error, port + " requires a writable SystemVerilog target", where);
+            return {};
+        }
+
+        std::vector<LTarget> targets;
+        if (lvalueInto(expr, targets)) {
+            SigSpec actual;
+            for (const auto& target : targets) {
+                const auto bits = staticTargetBits(target);
+                if (!bits) {
+                    actual = {};
+                    break;
+                }
+                actual.append(*bits);
+            }
+            if (!actual.empty())
+                return formal.direction == PortDir::Out ? bindTwoStateOutputs(targets, actual, where) : actual;
+        }
+    }
+    unsupported("IR-UNSUPPORTED-PORT", port + " requires a statically representable SystemVerilog target", where);
+    return {};
+}
+
+SigSpec BodyBuilder::lowerForeignInput(const sast::Expression& expr, const sast::UninstantiatedDefSymbol& instance,
+                                       const VhdlPortDeclaration& formal, std::uint32_t width) {
+    const bool needsContext = expr.bad() || (expr.type->isIntegral() && width > expr.type->getBitWidth());
+    const auto* value = &expr;
+    if (needsContext && expr.syntax && width > 0 && width <= slang::SVInt::MAX_BITS) {
+        const auto& scope = *instance.getParentScope();
+        const auto& type = scope.getCompilation().getType(width, sast::IntegralFlags::FourState);
+        const sast::ASTContext context(scope, sast::LookupLocation::after(instance), sast::ASTFlags::NonProcedural);
+        value = &sast::Expression::bindRValue(type, *expr.syntax, {}, context);
+    }
+    if (!value->bad()) {
+        auto actual = lower(*value);
+        if (!actual.empty()) {
+            if (needsContext && value == &expr)
+                return actual.resized(width, expr.type->isSigned() ||
+                                                 expr.kind == sast::ExpressionKind::UnbasedUnsizedIntegerLiteral);
+            return actual;
+        }
+    }
+    warn("FE-MIXED-PORT", Severity::Error,
+         "cannot bind the SystemVerilog expression for VHDL input port '" + formal.name + "'",
+         expr.sourceRange.start() ? expr.sourceRange.start() : instance.location);
+    return SigSpec::allX(width);
+}
+
+void BodyBuilder::lowerForeignWildcard(const sast::UninstantiatedDefSymbol& u, std::string_view entityKey,
+                                       slang::SourceRange range, ChildInstance& child) {
+    const auto* ports = owner_.foreignPorts(entityKey);
+    if (!ports) {
+        unsupported("IR-UNSUPPORTED-PORT", "wildcard port binding of '" + child.definition + "'", range.start());
+        return;
+    }
+    if (std::ranges::any_of(child.ports, [](const PortBinding& port) { return port.port.empty(); })) {
+        warn("FE-MIXED-PORT", Severity::Error, "ordered port connections cannot be combined with '.*'",
+             range.start());
+        return;
+    }
+    const auto& scope = *u.getParentScope();
+    for (const auto& formal : *ports) {
+        if (std::ranges::any_of(child.ports, [&](const PortBinding& port) {
+                return sameVhdlPortName(port.port, formal.name);
+            }))
+            continue;
+        const auto* symbol = sast::Lookup::unqualified(scope, formal.name, sast::LookupFlags::DisallowWildcardImport);
+        if (!symbol) {
+            if (!formal.hasInputDefault)
+                warn("FE-MIXED-PORT", Severity::Error,
+                     "no same-name SystemVerilog signal for wildcard port '" + formal.name + "' of '" + child.definition +
+                         "'",
+                     range.start());
+            continue;
+        }
+
+        PortBinding pb;
+        pb.port = formal.name;
+        pb.dir = formal.direction;
+        pb.implicitWildcard = true;
+        sast::ASTContext ctx(scope, sast::LookupLocation::after(u), sast::ASTFlags::NonProcedural);
+        if (symbol->isValue() && formal.direction != PortDir::None) {
+            const auto& expr = sast::ValueExpressionBase::fromSymbol(ctx, *symbol, nullptr, range);
+            if (!expr.bad()) {
+                if (formal.direction == PortDir::In) {
+                    pb.actual = lower(expr);
+                }
+                else if (isModuleLevelStorage(symbol->as<sast::ValueSymbol>())) {
+                    slang::bitmask<sast::AssignFlags> flags;
+                    if (formal.direction == PortDir::InOut)
+                        flags |= sast::AssignFlags::InOutPort;
+                    if (expr.requireLValue(ctx, range.start(), flags))
+                        if (const auto net = netFor(symbol->as<sast::ValueSymbol>()))
+                            pb.actual = body_.netSig(*net);
+                }
+            }
+        }
+        if (pb.actual.empty())
+            warn("FE-MIXED-PORT", Severity::Error,
+                 "invalid SystemVerilog actual for wildcard port '" + formal.name + "' of '" + child.definition + "'",
+                 range.start());
+        child.ports.push_back(std::move(pb));
+    }
 }
 
 void BodyBuilder::lowerUninstantiated(const sast::UninstantiatedDefSymbol& u) {
@@ -890,25 +1143,61 @@ void BodyBuilder::lowerUninstantiated(const sast::UninstantiatedDefSymbol& u) {
         for (const auto* attr : scope->getCompilation().getAttributes(u))
             ci.attrs.push_back({std::string(attr->name), attributeText(attr->getValue())});
     }
-    std::string key = ci.definition;
-    std::ranges::transform(key, key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::string key = vhdlNameKey(ci.definition);
     if (key == "opencdc_async_source") {
-        // Built-in black box of the primitive models: its single output is a
-        // signal without a clock domain (e.g. the LOCKED output of an MMCM).
+        // An opaque part of a primitive can produce an unclocked value and
+        // consume a sampled input without exposing a dependency between them.
         const auto conns = u.getPortConnections();
-        PortBinding pb;
-        pb.port = "O";
-        pb.dir = PortDir::Out;
-        if (!conns.empty() && conns[0] && conns[0]->kind == sast::AssertionExprKind::Simple) {
-            const auto& e = conns[0]->as<sast::SimpleAssertionExpr>().expr;
-            if (e.kind != sast::ExpressionKind::EmptyArgument && !e.bad())
-                pb.actual = lower(e);
+        const auto names = u.getPortNames();
+        for (std::size_t i = 0; i < conns.size(); ++i) {
+            const auto name = i < names.size() ? names[i] : std::string_view{};
+            const bool input = name == "I";
+            if (!input && name != "O" && !(i == 0 && name.empty()))
+                continue;
+            PortBinding pb;
+            pb.port = input ? "I" : "O";
+            pb.dir = input ? PortDir::In : PortDir::Out;
+            if (conns[i] && conns[i]->kind == sast::AssertionExprKind::Simple) {
+                const auto& e = conns[i]->as<sast::SimpleAssertionExpr>().expr;
+                if (e.kind != sast::ExpressionKind::EmptyArgument && !e.bad())
+                    pb.actual = lower(e);
+            }
+            ci.ports.push_back(std::move(pb));
         }
-        ci.ports.push_back(std::move(pb));
         body_.children.push_back(std::move(ci));
         return;
     }
     if (owner_.foreignDefinitions().contains(key)) { // VHDL names are case-insensitive
+        const auto* formals = owner_.foreignPorts(key);
+        deferDriverChecks_ = deferDriverChecks_ || formals != nullptr;
+        struct Associations {
+            std::optional<bool> ordered;
+            bool mixed = false;
+            std::map<std::string, slang::SourceLocation> named;
+        } parameters, ports;
+        auto acceptAssociation = [&](Associations& entries, std::string_view name, const char* kind,
+                                     const char* code, slang::SourceLocation where) {
+            if (!formals)
+                return true; // generated Verilog models are checked by slang once available
+            const bool ordered = name.empty();
+            if (entries.ordered && *entries.ordered != ordered) {
+                if (!entries.mixed) {
+                    entries.mixed = true;
+                    warn(code, Severity::Error, "cannot mix ordered and named " + std::string(kind) +
+                         " associations in instance '" + ci.name + "'", where);
+                }
+                return false;
+            }
+            entries.ordered = ordered;
+            if (ordered)
+                return true;
+            const auto [first, inserted] = entries.named.try_emplace(vhdlNameKey(name), where);
+            if (!inserted && quiet_ == 0)
+                owner_.report({code, Severity::Error, "VHDL " + std::string(kind) + " '" + std::string(name) +
+                               "' of '" + ci.name + "' is associated more than once", loc(where),
+                               {"first association at " + toString(loc(first->second))}});
+            return inserted;
+        };
         // parameter values: bound again from the syntax (slang binds them
         // against an unknown destination type, which fails for operators)
         std::vector<std::pair<std::string, const slang::syntax::ExpressionSyntax*>> pexprs;
@@ -917,13 +1206,22 @@ void BodyBuilder::lowerUninstantiated(const sast::UninstantiatedDefSymbol& u) {
             const auto& his = syn->parent->as<slang::syntax::HierarchyInstantiationSyntax>();
             if (his.parameters) {
                 for (const auto* pa : his.parameters->parameters) {
-                    if (pa->kind == slang::syntax::SyntaxKind::OrderedParamAssignment)
-                        pexprs.emplace_back(std::string(), pa->as<slang::syntax::OrderedParamAssignmentSyntax>().expr);
-                    else if (pa->kind == slang::syntax::SyntaxKind::NamedParamAssignment &&
-                             pa->as<slang::syntax::NamedParamAssignmentSyntax>().expr)
-                        pexprs.emplace_back(
-                            std::string(pa->as<slang::syntax::NamedParamAssignmentSyntax>().name.valueText()),
-                            pa->as<slang::syntax::NamedParamAssignmentSyntax>().expr);
+                    std::string_view name;
+                    const slang::syntax::ExpressionSyntax* expr = nullptr;
+                    if (pa->kind == slang::syntax::SyntaxKind::OrderedParamAssignment) {
+                        expr = pa->as<slang::syntax::OrderedParamAssignmentSyntax>().expr;
+                    }
+                    else if (pa->kind == slang::syntax::SyntaxKind::NamedParamAssignment) {
+                        const auto& named = pa->as<slang::syntax::NamedParamAssignmentSyntax>();
+                        name = named.name.valueText();
+                        expr = named.expr;
+                    }
+                    else {
+                        continue;
+                    }
+                    if (acceptAssociation(parameters, name, "generic", "FE-MIXED-PARAM", pa->sourceRange().start()) &&
+                        expr)
+                        pexprs.emplace_back(std::string(name), expr);
                 }
             }
         }
@@ -968,15 +1266,64 @@ void BodyBuilder::lowerUninstantiated(const sast::UninstantiatedDefSymbol& u) {
         }
         const auto conns = u.getPortConnections();
         const auto pnames = u.getPortNames();
-        for (std::size_t k = 0; k < conns.size(); ++k) {
+        const auto inputWidths = formals ? owner_.foreignInputWidths(ci) : std::vector<std::uint32_t>{};
+        // The unresolved AST omits blank ordered connections. Keep their
+        // positions so the following actuals still bind to the correct formals.
+        using SK = slang::syntax::SyntaxKind;
+        const auto& inst = u.getSyntax()->as<slang::syntax::HierarchicalInstanceSyntax>();
+        std::size_t bound = 0;
+        std::optional<slang::SourceRange> wildcard;
+        for (const auto* port : inst.connections) {
+            if (port->kind == SK::EmptyPortConnection) {
+                if (acceptAssociation(ports, {}, "port", "FE-MIXED-PORT", port->sourceRange().start()))
+                    ci.ports.emplace_back();
+                continue;
+            }
+            if (port->kind == SK::WildcardPortConnection) {
+                if (wildcard)
+                    warn("FE-MIXED-PORT", Severity::Error, "duplicate wildcard port connection",
+                         port->sourceRange().start());
+                else
+                    wildcard = port->sourceRange();
+                continue;
+            }
+            if (port->kind != SK::OrderedPortConnection && port->kind != SK::NamedPortConnection)
+                continue;
             PortBinding pb;
-            pb.port = k < pnames.size() ? std::string(pnames[k]) : std::string();
-            pb.dir = PortDir::None;
-            const auto* ae = conns[k];
+            pb.port = pnames[bound];
+            const auto* ae = conns[bound++];
+            if (!acceptAssociation(ports, pb.port, "port", "FE-MIXED-PORT", port->sourceRange().start()))
+                continue;
+            const VhdlPortDeclaration* formal = nullptr;
+            if (formals && pb.port.empty()) {
+                if (ci.ports.size() < formals->size())
+                    formal = &(*formals)[ci.ports.size()];
+            }
+            else if (formals) {
+                const auto it = std::ranges::find_if(*formals, [&](const VhdlPortDeclaration& p) {
+                    return sameVhdlPortName(pb.port, p.name);
+                });
+                if (it != formals->end())
+                    formal = &(*it);
+            }
+            const auto idx = formal ? static_cast<std::size_t>(formal - formals->data()) : inputWidths.size();
+            const auto width = idx < inputWidths.size() ? inputWidths[idx] : 0;
             if (ae && ae->kind == sast::AssertionExprKind::Simple) {
                 const auto& e = ae->as<sast::SimpleAssertionExpr>().expr;
-                if (e.kind != sast::ExpressionKind::EmptyArgument && !e.bad())
-                    pb.actual = lower(e);
+                if (e.kind != sast::ExpressionKind::EmptyArgument) {
+                    if (formal && (formal->direction == PortDir::Out || formal->direction == PortDir::InOut))
+                        pb.actual = lowerForeignOutput(e, u, *formal);
+                    else if (formal && formal->direction == PortDir::In)
+                        pb.actual = lowerForeignInput(e, u, *formal, width);
+                    else if (!e.bad())
+                        pb.actual = lower(e);
+                }
+            }
+            else if (formal && formal->direction == PortDir::In) {
+                warn("FE-MIXED-PORT", Severity::Error,
+                     "connection to VHDL input port '" + formal->name + "' requires a SystemVerilog expression",
+                     port->sourceRange().start());
+                pb.actual = SigSpec::allX(width);
             }
             else if (ae) {
                 unsupported("IR-UNSUPPORTED-PORT", "port connection of '" + ci.name + "' is not an expression",
@@ -984,10 +1331,20 @@ void BodyBuilder::lowerUninstantiated(const sast::UninstantiatedDefSymbol& u) {
             }
             ci.ports.push_back(std::move(pb));
         }
+        if (wildcard && !ports.mixed)
+            lowerForeignWildcard(u, key, *wildcard, ci);
     }
     else {
+        // Generated primitive models use these instances to reject unsupported parameters.
+        const bool unsupportedVendorConfiguration =
+            key.starts_with("opencdc_unsupported_") && owner_.isVendorModel(body_.name);
+        const bool blackBox = owner_.blackBoxUnknown() && !unsupportedVendorConfiguration;
         if (owner_.mixed()) { // slang does not report unknown modules in mixed designs
-            if (owner_.blackBoxUnknown())
+            if (unsupportedVendorConfiguration)
+                owner_.report({"FE-UNKNOWN-MODULE", Severity::Error,
+                               "unsupported configuration of vendor primitive '" + body_.name +
+                                   "' (" + ci.definition + ")", ci.loc, {}});
+            else if (blackBox)
                 owner_.report({"FE-BLACKBOX-MODULE", Severity::Warning,
                                "unknown module '" + ci.definition + "': instance '" + std::string(u.name) +
                                    "' is analyzed as a black box (signals it alone connects are its outputs: "
@@ -999,11 +1356,13 @@ void BodyBuilder::lowerUninstantiated(const sast::UninstantiatedDefSymbol& u) {
                                "unknown module '" + ci.definition + "' (neither Verilog nor VHDL)", ci.loc,
                                {std::string(kUnknownModuleHint)}});
         }
+        if (blackBox)
+            ci.opaqueDefinition = std::move(ci.definition);
         ci.definition = "?";
         owner_.design().unsupported.push_back(
             {"IR-UNRESOLVED-INSTANCE", body_.name, "instance '" + std::string(u.name) + "' of an unknown module",
              loc(u.location)});
-        if (owner_.blackBoxUnknown()) {
+        if (blackBox) {
             // its connections, direction unknown: what nothing else drives is its output
             const auto conns = u.getPortConnections();
             const auto pnames = u.getPortNames();
@@ -1119,10 +1478,14 @@ SigSpec BodyBuilder::opaque(const sast::Expression& e, const std::string& what) 
 
 std::optional<SigSpec> BodyBuilder::tryConstant(const sast::Expression& e) {
     const std::uint32_t w = exprWidth(e);
-    if (w == 0)
+    const auto* cv = e.getConstant();
+    if (w == 0 || !cv)
         return std::nullopt;
-    if (const auto* cv = e.getConstant(); cv && cv->isInteger())
+    if (cv->isInteger())
         return SigSpec::constant(fromSVInt(cv->integer(), w));
+    if (cv->isUnpacked())
+        if (auto bits = flatConstant(*cv, *e.type))
+            return SigSpec::constant(*bits);
     return std::nullopt;
 }
 
@@ -1284,10 +1647,13 @@ SigSpec BodyBuilder::lowerImpl(const sast::Expression& e) {
             }
             if (!op.type->isIntegral() || !e.type->isIntegral()) {
                 if (typeWidth(*op.type) == w && w > 0)
-                    return lower(op); // e.g. unpacked array to same-size array
+                    return coerceFlatType(lower(op), *e.type, e.sourceRange.start());
                 return opaque(e, "conversion from '" + op.type->toString() + "' to '" + e.type->toString() + "'");
             }
-            return lower(op).resized(w, op.type->isSigned());
+            auto bits = lower(op).resized(w, op.type->isSigned());
+            if (!e.type->isFourState() && op.type->isFourState())
+                return coerceTwoState(std::move(bits), e.sourceRange.start());
+            return bits;
         }
         case EK::Call: return lowerCall(e);
         case EK::Streaming: {
@@ -1343,7 +1709,6 @@ std::optional<CellKind> binaryKind(sast::BinaryOperator op) {
         case Op::CaseEquality: return CellKind::Eq;
         case Op::Inequality:
         case Op::CaseInequality: return CellKind::Ne;
-        case Op::WildcardEquality: return CellKind::EqWild;
         case Op::GreaterThanEqual: return CellKind::Ge;
         case Op::GreaterThan: return CellKind::Gt;
         case Op::LessThanEqual: return CellKind::Le;
@@ -1364,6 +1729,7 @@ bool isComparison(CellKind k) {
         case CellKind::Eq:
         case CellKind::Ne:
         case CellKind::EqWild:
+        case CellKind::EqWildRight:
         case CellKind::Lt:
         case CellKind::Le:
         case CellKind::Gt:
@@ -1376,6 +1742,50 @@ bool isComparison(CellKind k) {
 
 } // namespace
 
+SigSpec BodyBuilder::wildcardEqual(const SigSpec& lhs, const SigSpec& rhs, bool isSigned,
+                                   slang::SourceLocation location) {
+    if (lhs.empty() || rhs.empty())
+        return cell(CellKind::EqWild, {lhs, rhs}, 1, location, isSigned);
+    const auto width = std::max(lhs.width(), rhs.width());
+    const auto left = lhs.resized(width, isSigned);
+    const auto right = rhs.resized(width, isSigned);
+    SigSpec testedLeft;
+    SigSpec testedRight;
+    std::uint32_t offset = 0;
+    for (const auto& chunk : right.chunks()) {
+        if (!chunk.isConst() || chunk.constant.isFullyDefined()) {
+            testedLeft.append(left.extract(offset, chunk.width));
+            testedRight.append(chunk);
+        }
+        else {
+            // A right-side X/Z matches every left value, including X/Z.
+            // Keep runs of binary pattern bits in their original order.
+            const auto wildcard = [&](std::uint32_t bit) {
+                const auto value = chunk.constant[bit];
+                return value == Logic::X || value == Logic::Z;
+            };
+            for (std::uint32_t bit = 0; bit < chunk.width;) {
+                owner_.checkpoint();
+                const auto first = bit;
+                const bool ignored = wildcard(bit);
+                while (++bit < chunk.width && wildcard(bit) == ignored) {
+                    if (bit % 256 == 0)
+                        owner_.checkpoint();
+                }
+                if (!ignored) {
+                    testedLeft.append(left.extract(offset + first, bit - first));
+                    testedRight.append(right.extract(offset + first, bit - first));
+                }
+            }
+        }
+        offset += chunk.width;
+    }
+    if (testedRight.empty())
+        return SigSpec::constant(1, 1);
+    const auto kind = testedRight.isFullyConst() ? CellKind::Eq : CellKind::EqWildRight;
+    return cell(kind, {std::move(testedLeft), std::move(testedRight)}, 1, location);
+}
+
 SigSpec BodyBuilder::lowerBinary(const sast::Expression& e) {
     using Op = sast::BinaryOperator;
     const auto& b = e.as<sast::BinaryExpression>();
@@ -1386,8 +1796,22 @@ SigSpec BodyBuilder::lowerBinary(const sast::Expression& e) {
     const bool isSigned = b.left().type->isSigned() && b.right().type->isSigned();
 
     switch (b.op) {
+        case Op::CaseEquality:
+        case Op::CaseInequality:
+            if (b.left().type->isIntegral() && b.right().type->isIntegral() &&
+                (b.left().unwrapImplicitConversions().type->isFourState() ||
+                 b.right().unwrapImplicitConversions().type->isFourState())) {
+                const auto width = std::max(lhs.width(), rhs.width());
+                auto match = cell(CellKind::CaseEq, {lhs.resized(width, isSigned), rhs.resized(width, isSigned)}, 1, l);
+                if (b.op == Op::CaseInequality)
+                    match = cell(CellKind::Not, {std::move(match)}, 1, l);
+                return match.resized(w, false);
+            }
+            break;
+        case Op::WildcardEquality:
+            return wildcardEqual(lhs, rhs, isSigned, l).resized(w, false);
         case Op::WildcardInequality:
-            return cell(CellKind::Not, {cell(CellKind::EqWild, {lhs, rhs}, 1, l)}, 1, l).resized(w, false);
+            return cell(CellKind::Not, {wildcardEqual(lhs, rhs, isSigned, l)}, 1, l).resized(w, false);
         case Op::LogicalImplication:
             return cell(CellKind::LogicOr, {cell(CellKind::LogicNot, {lhs}, 1, l), rhs}, 1, l).resized(w, false);
         case Op::LogicalEquivalence:
@@ -1432,15 +1856,7 @@ std::optional<SigSpec> BodyBuilder::insideItem(const SigSpec& v, bool vSigned, c
     }
     if (!item.type->isIntegral())
         return std::nullopt;
-    SigSpec b = lower(item);
-    const bool sgn = vSigned && item.type->isSigned();
-    const std::uint32_t w = std::max(v.width(), b.width());
-    SigSpec a = v.resized(w, sgn);
-    b = b.resized(w, sgn);
-    const auto bc = b.asConst();
-    if (const auto ac = a.asConst(); ac && bc && ac->isFullyDefined() && bc->isFullyDefined())
-        return SigSpec::constant(*ac == *bc ? 1 : 0, 1);
-    return cell(bc && bc->isFullyDefined() ? CellKind::Eq : CellKind::EqWild, {a, b}, 1, l);
+    return wildcardEqual(v, lower(item), vSigned && item.type->isSigned(), l);
 }
 
 SigSpec BodyBuilder::lowerSelect(const sast::Expression& e) {
@@ -1455,7 +1871,11 @@ SigSpec BodyBuilder::lowerSelect(const sast::Expression& e) {
         SigSpec base = lower(ma.value());
         if (off + w > base.width())
             return opaque(e, "member access out of range");
-        return base.extract(static_cast<std::uint32_t>(off), w);
+        auto member = base.extract(static_cast<std::uint32_t>(off), w);
+        if (ma.value().type->isIntegral() && ma.value().type->isFourState() &&
+            e.type->isIntegral() && !e.type->isFourState())
+            return coerceTwoState(std::move(member), l);
+        return member;
     }
 
     const sast::Expression& valueExpr = e.kind == sast::ExpressionKind::ElementSelect
@@ -1465,19 +1885,22 @@ SigSpec BodyBuilder::lowerSelect(const sast::Expression& e) {
     if (!info)
         return opaque(e, "select from type '" + valueExpr.type->toString() + "'");
     SigSpec base = lower(valueExpr);
+    const auto states = flatStates(*e.type);
+    const bool zeroPadding = states == FlatStates::Two;
+    const auto padding = [&] { return zeroPadding ? SigSpec::constant(0, w) : SigSpec::allX(w); };
 
     auto staticSlice = [&](std::int64_t lowIndex, std::int64_t highIndex) -> SigSpec {
         // bits of elements lowIndex..highIndex (declared indices, any order)
         auto o1 = elementOffset(lowIndex, info->left, info->right);
         auto o2 = elementOffset(highIndex, info->left, info->right);
         if (!o1 || !o2)
-            return SigSpec::allX(w);
+            return padding();
         const std::uint32_t off = std::min(*o1, *o2) * info->elemWidth;
         if (off + w > base.width())
-            return SigSpec::allX(w);
+            return padding();
         return base.extract(off, w);
     };
-    auto dynamicSelect = [&](SigSpec index, bool idxSigned) -> SigSpec {
+    auto dynamicSelect = [&](SigSpec index, bool idxSigned, bool pad = false, std::int32_t adjustment = 0) -> SigSpec {
         Cell c;
         c.kind = CellKind::DynSelect;
         c.inputs = {base, std::move(index)};
@@ -1486,6 +1909,12 @@ SigSpec BodyBuilder::lowerSelect(const sast::Expression& e) {
         c.elemWidth = info->elemWidth;
         c.rangeLeft = info->left;
         c.rangeRight = info->right;
+        c.indexAdjustment = adjustment;
+        c.padPartialRead = pad;
+        if (zeroPadding)
+            c.indexedReadFill = IndexedReadFill::Zero;
+        else if (states == FlatStates::Four)
+            c.indexedReadFill = IndexedReadFill::X;
         c.origin = loc(l);
         return emit(std::move(c));
     };
@@ -1499,27 +1928,37 @@ SigSpec BodyBuilder::lowerSelect(const sast::Expression& e) {
     }
 
     const auto& rs = e.as<sast::RangeSelectExpression>();
+    const bool packed = valueExpr.type->isIntegral();
     SigSpec leftSig = lower(rs.left());
     auto leftConst = constIndex(leftSig, rs.left().type->isSigned());
     if (rs.getSelectionKind() == sast::RangeSelectionKind::Simple) {
-        auto rightConst = constIndex(lower(rs.right()), rs.right().type->isSigned());
+        auto rightSig = lower(rs.right());
+        auto rightConst = constIndex(rightSig, rs.right().type->isSigned());
         if (!leftConst || !rightConst)
             return opaque(e, "range select with non-constant bounds");
+        if (packed)
+            return dynamicSelect(std::move(rightSig), rs.right().type->isSigned(), true);
         return staticSlice(*leftConst, *rightConst);
     }
     // Indexed part-select: base +: count / base -: count
     auto countConst = constIndex(lower(rs.right()), false);
-    if (!countConst || *countConst <= 0)
+    if (!countConst || *countConst <= 0 || *countConst > INT32_MAX)
         return opaque(e, "indexed part-select with non-constant width");
     const std::int64_t count = *countConst;
     const bool up = rs.getSelectionKind() == sast::RangeSelectionKind::IndexedUp;
+    // Keep the adjustment separate from the source index, so a narrow
+    // selector cannot wrap when computing the least significant element.
+    const bool descending = info->left >= info->right;
+    const bool needsAdjust = (up && !descending) || (!up && descending);
+    if (packed) {
+        const auto adjustment = needsAdjust ? static_cast<std::int32_t>(up ? count - 1 : 1 - count) : 0;
+        return dynamicSelect(std::move(leftSig), rs.left().type->isSigned(), true, adjustment);
+    }
     if (leftConst) {
         const std::int64_t other = up ? *leftConst + count - 1 : *leftConst - count + 1;
         return staticSlice(*leftConst, other);
     }
     // Dynamic base: compute the declared index of the least significant element.
-    const bool descending = info->left >= info->right;
-    const bool needsAdjust = (up && !descending) || (!up && descending);
     SigSpec lsbIndex = leftSig;
     if (needsAdjust) {
         const auto iw = leftSig.width();
@@ -1633,6 +2072,92 @@ std::optional<std::vector<LTarget>> BodyBuilder::lvalue(const sast::Expression& 
     return out;
 }
 
+std::optional<SigSpec> BodyBuilder::staticTargetBits(const LTarget& target) {
+    if (target.dynamic)
+        return std::nullopt;
+    if (!target.writeWidth())
+        return SigSpec::allX(target.width);
+    const auto net = netFor(*target.sym);
+    if (!net)
+        return std::nullopt;
+    auto bits = SigSpec::allX(target.lowDiscard);
+    bits.append(SigSpec::net(*net, target.writeWidth(), target.offset));
+    bits.append(SigSpec::allX(target.highDiscard));
+    return bits;
+}
+
+SigSpec BodyBuilder::coerceTwoState(SigSpec signal, slang::SourceLocation where) {
+    if (signal.chunks().size() == 1 && !signal.chunks()[0].isConst()) {
+        const auto& part = signal.chunks()[0];
+        if (const auto* read = ed_.driverOf(part.net); read && read->kind == CellKind::DynSelect) {
+            if (read->usesZeroReadPadding())
+                return signal;
+            Cell cast = *read;
+            cast.indexedReadFill = IndexedReadFill::CastToTwoState;
+            return emit(std::move(cast)).extract(part.offset, part.width);
+        }
+    }
+    if (std::ranges::all_of(signal.chunks(), [&](const SigChunk& chunk) {
+            if (chunk.isConst())
+                return chunk.constant.isFullyDefined();
+            const auto* driver = ed_.driverOf(chunk.net);
+            return driver && driver->kind == CellKind::ToTwoState;
+        }))
+        return signal;
+    const auto width = signal.width();
+    return cell(CellKind::ToTwoState, {std::move(signal)}, width, where);
+}
+
+SigSpec BodyBuilder::coerceFlatType(SigSpec signal, const sast::Type& type, slang::SourceLocation where) {
+    if (signal.empty())
+        return signal;
+    switch (flatStates(type)) {
+        case FlatStates::Four: return signal;
+        case FlatStates::Two: return coerceTwoState(std::move(signal), where);
+        case FlatStates::Mixed: break;
+    }
+    const auto& t = type.getCanonicalType();
+    SigSpec result;
+    if (t.isUnpackedArray()) {
+        const auto& element = *t.getArrayElementType();
+        const auto width = typeWidth(element);
+        for (std::uint32_t offset = 0; offset < signal.width(); offset += width) {
+            owner_.checkpoint();
+            result.append(coerceFlatType(signal.extract(offset, width), element, where));
+        }
+    }
+    else {
+        for (const auto* field : t.as<sast::UnpackedStructType>().fields) {
+            const auto width = typeWidth(field->getType());
+            result.append(coerceFlatType(signal.extract(static_cast<std::uint32_t>(field->bitOffset), width),
+                                         field->getType(), where));
+        }
+    }
+    return result;
+}
+
+SigSpec BodyBuilder::bindTwoStateOutputs(const std::vector<LTarget>& targets, const SigSpec& actual,
+                                         slang::SourceLocation where) {
+    const auto needsConversion = [](const LTarget& target) {
+        return target.writeWidth() && target.twoState;
+    };
+    if (actual.empty() || !std::ranges::any_of(targets, needsConversion))
+        return actual;
+    const auto raw = body_.netSig(body_.addTemp("port_raw", actual.width()));
+    std::uint32_t offset = 0;
+    for (const auto& target : targets) {
+        if (const auto width = target.writeWidth()) {
+            const auto start = offset + target.lowDiscard;
+            auto source = raw.extract(start, width);
+            if (needsConversion(target))
+                source = coerceTwoState(std::move(source), where);
+            body_.connections.push_back({actual.extract(start, width), source, ConnKind::Assign, loc(where)});
+        }
+        offset += target.width;
+    }
+    return raw;
+}
+
 bool BodyBuilder::lvalueInto(const sast::Expression& e, std::vector<LTarget>& out) {
     using EK = sast::ExpressionKind;
     switch (e.kind) {
@@ -1686,11 +2211,13 @@ bool BodyBuilder::lvalueInto(const sast::Expression& e, std::vector<LTarget>& ou
             if (ma.member.kind != sast::SymbolKind::Field || !flatUnpacked(*ma.value().type))
                 return false;
             std::vector<LTarget> inner;
-            if (!lvalueInto(ma.value(), inner) || inner.size() != 1 || inner[0].dynamic)
+            if (!lvalueInto(ma.value(), inner) || inner.size() != 1 || inner[0].dynamic ||
+                inner[0].writeWidth() != inner[0].width)
                 return false;
             LTarget t = inner[0];
             t.offset += static_cast<std::uint32_t>(ma.member.as<sast::FieldSymbol>().bitOffset);
             t.width = exprWidth(e);
+            t.twoState = e.type->isIntegral() && !e.type->isFourState();
             out.push_back(t);
             return true;
         }
@@ -1706,161 +2233,108 @@ bool BodyBuilder::lvalueInto(const sast::Expression& e, std::vector<LTarget>& ou
                 return false;
             LTarget t = inner[0];
             const std::uint32_t w = exprWidth(e);
-            if (t.dynamic && t.subDynamic && !t.subInner) {
-                // mem[i][j][0], mem[i][j][7:0] (nestang packet_picker.sv): a static part of the
-                // variably selected part of a dynamically indexed element
-                std::optional<std::int64_t> i1, i2;
-                if (e.kind == EK::ElementSelect) {
-                    const auto& sel = e.as<sast::ElementSelectExpression>().selector();
-                    i1 = i2 = constIndex(lower(sel), sel.type->isSigned());
+            t.twoState = e.type->isIntegral() && !e.type->isFourState();
+            const bool element = e.kind == EK::ElementSelect;
+            const bool packed = valueExpr.type->isIntegral();
+            const auto& selector = element ? e.as<sast::ElementSelectExpression>().selector()
+                                           : e.as<sast::RangeSelectExpression>().left();
+            auto index = lower(selector);
+            const bool signedIndex = selector.type->isSigned();
+            auto first = constIndex(index, signedIndex);
+            auto last = first;
+            std::int32_t adjustment = 0;
+            if (!element) {
+                const auto& rs = e.as<sast::RangeSelectExpression>();
+                const auto right = constIndex(lower(rs.right()), rs.right().type->isSigned());
+                if (!right)
+                    return false;
+                if (rs.getSelectionKind() == sast::RangeSelectionKind::Simple) {
+                    if (!first)
+                        return false;
+                    last = right;
                 }
                 else {
-                    const auto& rs = e.as<sast::RangeSelectExpression>();
-                    i1 = constIndex(lower(rs.left()), rs.left().type->isSigned());
-                    const auto r = constIndex(lower(rs.right()), rs.right().type->isSigned());
-                    if (i1 && r) {
-                        if (rs.getSelectionKind() == sast::RangeSelectionKind::Simple)
-                            i2 = r;
-                        else if (*r > 0)
-                            i2 = rs.getSelectionKind() == sast::RangeSelectionKind::IndexedUp ? *i1 + *r - 1
-                                                                                              : *i1 - *r + 1;
+                    if (*right <= 0 || *right > INT32_MAX)
+                        return false;
+                    const bool up = rs.getSelectionKind() == sast::RangeSelectionKind::IndexedUp;
+                    const auto delta = *right - 1;
+                    if (first) {
+                        // A base farther away cannot overlap. Clamp before
+                        // computing the other endpoint to avoid signed overflow.
+                        first = std::clamp(*first, static_cast<std::int64_t>(std::min(info->left, info->right)) - *right,
+                                          static_cast<std::int64_t>(std::max(info->left, info->right)) + *right);
+                        last = *first + (up ? delta : -delta);
+                    }
+                    else if (up != (info->left >= info->right)) {
+                        if (packed)
+                            adjustment = static_cast<std::int32_t>(up ? delta : -delta);
+                        else {
+                            const auto iw = index.width();
+                            index = cell(up ? CellKind::Add : CellKind::Sub,
+                                         {index, SigSpec::constant(static_cast<std::uint64_t>(delta), iw)}, iw,
+                                         e.sourceRange.start());
+                        }
                     }
                 }
-                if (!i1 || !i2)
-                    return false;
-                const auto o1 = elementOffset(*i1, info->left, info->right);
-                const auto o2 = elementOffset(*i2, info->left, info->right);
-                if (!o1 || !o2)
-                    return false;
-                t.subInner = true;
-                t.subInnerOffset = std::min(*o1, *o2) * info->elemWidth;
-                t.subElemWidth = t.width;
-                if (t.subInnerOffset + w > t.subElemWidth)
-                    return false;
-                t.width = w;
-                out.push_back(t);
-                return true;
-            }
-            if (t.dynamic) {
-                // mem[i][7:0], mem[i][k*8 +: 8]: a static part of a dynamically indexed element
-                if (t.sub || t.width != t.unitWidth)
-                    return false;
-                std::optional<std::int64_t> i1, i2;
-                if (e.kind == EK::ElementSelect) {
-                    const auto& sel = e.as<sast::ElementSelectExpression>().selector();
-                    SigSpec idx = lower(sel);
-                    i1 = i2 = constIndex(idx, sel.type->isSigned());
-                    if (!i1 && w == info->elemWidth) {
-                        // mem[i][j] with a variable j (C64_MiSTer iecdrv_misc.sv, opl3fm.sv):
-                        // read-modify-write of element i at a variable position
-                        t.sub = true;
-                        t.subDynamic = true;
-                        t.subIndex = std::move(idx);
-                        t.subIndexSigned = sel.type->isSigned();
-                        t.subLeft = info->left;
-                        t.subRight = info->right;
-                        t.width = w;
-                        out.push_back(t);
-                        return true;
-                    }
-                }
-                else {
-                    const auto& rs = e.as<sast::RangeSelectExpression>();
-                    i1 = constIndex(lower(rs.left()), rs.left().type->isSigned());
-                    const auto r = constIndex(lower(rs.right()), rs.right().type->isSigned());
-                    if (i1 && r) {
-                        if (rs.getSelectionKind() == sast::RangeSelectionKind::Simple)
-                            i2 = r;
-                        else if (*r > 0)
-                            i2 = rs.getSelectionKind() == sast::RangeSelectionKind::IndexedUp ? *i1 + *r - 1
-                                                                                              : *i1 - *r + 1;
-                    }
-                }
-                if (!i1 || !i2)
-                    return false;
-                const auto o1 = elementOffset(*i1, info->left, info->right);
-                const auto o2 = elementOffset(*i2, info->left, info->right);
-                if (!o1 || !o2)
-                    return false;
-                t.sub = true;
-                t.subOffset = std::min(*o1, *o2) * info->elemWidth;
-                t.width = w;
-                if (t.subOffset + t.width > t.unitWidth)
-                    return false;
-                out.push_back(t);
-                return true;
             }
 
-            auto setStatic = [&](std::int64_t i1, std::int64_t i2) -> bool {
-                auto o1 = elementOffset(i1, info->left, info->right);
-                auto o2 = elementOffset(i2, info->left, info->right);
-                if (!o1 || !o2)
-                    return false;
-                t.offset += std::min(*o1, *o2) * info->elemWidth;
-                t.width = w;
-                return true;
-            };
-
-            if (e.kind == EK::ElementSelect) {
-                const auto& sel = e.as<sast::ElementSelectExpression>().selector();
-                SigSpec idx = lower(sel);
-                if (auto ci = constIndex(idx, sel.type->isSigned())) {
-                    if (!setStatic(*ci, *ci)) {
+            if (first && last) {
+                if (!t.dynamic) {
+                    if (!restrictStaticWrite(t, *info, *first, *last, w, packed || element))
+                        return false;
+                    if (element && !t.writeWidth())
                         warn("IR-OUT-OF-RANGE", Severity::Warning, "constant index out of range; assignment ignored",
                              e.sourceRange.start());
-                        t.width = 0;
-                    }
                 }
                 else {
-                    t.dynamic = true;
-                    t.index = std::move(idx);
-                    t.indexSigned = sel.type->isSigned();
-                    t.regionWidth = t.width;
+                    LTarget slice;
+                    slice.width = t.width;
+                    if (!restrictStaticWrite(slice, *info, *first, *last, w, packed))
+                        return false;
+                    if (t.subDynamic && !t.subInner) {
+                        t.subInner = true;
+                        t.subInnerOffset = slice.offset;
+                        t.subElemWidth = t.width;
+                    }
+                    else if (!t.sub && t.width == t.unitWidth) {
+                        t.sub = true;
+                        t.subOffset = slice.offset;
+                    }
+                    else
+                        return false;
                     t.width = w;
-                    t.unitWidth = info->elemWidth;
-                    t.left = info->left;
-                    t.right = info->right;
+                    t.lowDiscard = slice.lowDiscard;
+                    t.highDiscard = slice.highDiscard;
                 }
-                out.push_back(t);
-                return true;
             }
-            const auto& rs = e.as<sast::RangeSelectExpression>();
-            SigSpec leftSig = lower(rs.left());
-            auto leftConst = constIndex(leftSig, rs.left().type->isSigned());
-            auto rightConst = constIndex(lower(rs.right()), rs.right().type->isSigned());
-            if (!leftConst && rightConst && *rightConst > 0 &&
-                rs.getSelectionKind() != sast::RangeSelectionKind::Simple) {
-                // x[base +: N] <= ... with a variable base: dynamic insert of
-                // N elements starting at the least significant element.
-                const bool up = rs.getSelectionKind() == sast::RangeSelectionKind::IndexedUp;
-                const bool descending = info->left >= info->right;
-                SigSpec lsbIndex = leftSig;
-                if ((up && !descending) || (!up && descending)) {
-                    const auto iw = leftSig.width();
-                    lsbIndex = cell(up ? CellKind::Add : CellKind::Sub,
-                                    {leftSig, SigSpec::constant(static_cast<std::uint64_t>(*rightConst - 1), iw)}, iw,
-                                    e.sourceRange.start());
-                }
+            else if (t.dynamic) {
+                if (t.sub || t.width != t.unitWidth || (!element && !packed))
+                    return false;
+                t.sub = true;
+                t.subDynamic = true;
+                t.subIndex = std::move(index);
+                t.subIndexSigned = signedIndex;
+                t.subIndexAdjustment = adjustment;
+                t.subClipPartialWrite = packed && !element;
+                t.subUnitWidth = info->elemWidth;
+                t.subLeft = info->left;
+                t.subRight = info->right;
+                t.width = w;
+            }
+            else {
+                if (t.writeWidth() != t.width)
+                    return false;
                 t.dynamic = true;
-                t.index = std::move(lsbIndex);
-                t.indexSigned = rs.left().type->isSigned();
+                t.index = std::move(index);
+                t.indexSigned = signedIndex;
+                t.indexAdjustment = adjustment;
+                t.clipPartialWrite = packed && !element;
                 t.regionWidth = t.width;
                 t.width = w;
                 t.unitWidth = info->elemWidth;
                 t.left = info->left;
                 t.right = info->right;
-                out.push_back(t);
-                return true;
             }
-            if (!leftConst || !rightConst)
-                return false; // non-constant simple range as assignment target
-            std::int64_t other = *rightConst;
-            if (rs.getSelectionKind() == sast::RangeSelectionKind::IndexedUp)
-                other = *leftConst + *rightConst - 1;
-            else if (rs.getSelectionKind() == sast::RangeSelectionKind::IndexedDown)
-                other = *leftConst - *rightConst + 1;
-            if (!setStatic(*leftConst, other))
-                return false;
             out.push_back(t);
             return true;
         }

@@ -9,14 +9,17 @@ find_package(Git REQUIRED)
 function(opencdc_apply_patches source_dir prefix)
     file(GLOB patches "${PROJECT_SOURCE_DIR}/third_party/patches/${prefix}-*.patch")
     list(SORT patches)
+    # Apply only to files in the dependency. Without explicit roots, Git can
+    # discover an enclosing checkout and silently skip archive-relative paths.
+    set(apply_command "${GIT_EXECUTABLE}" --git-dir=. --work-tree=. apply --ignore-whitespace)
     foreach(patch IN LISTS patches)
         get_filename_component(name "${patch}" NAME)
-        execute_process(COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace --reverse --check "${patch}"
+        execute_process(COMMAND ${apply_command} --reverse --check "${patch}"
                         WORKING_DIRECTORY "${source_dir}" RESULT_VARIABLE already OUTPUT_QUIET ERROR_QUIET)
         if(already EQUAL 0)
             continue()
         endif()
-        execute_process(COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace "${patch}"
+        execute_process(COMMAND ${apply_command} "${patch}"
                         WORKING_DIRECTORY "${source_dir}" RESULT_VARIABLE rc ERROR_VARIABLE err)
         if(NOT rc EQUAL 0)
             message(FATAL_ERROR "cannot apply ${name} to ${source_dir}:\n${err}")

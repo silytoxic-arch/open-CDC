@@ -55,6 +55,11 @@ void CollectingDiagnosticSink::report(Diagnostic diag) {
     diags_.push_back(std::move(diag));
 }
 
+void CollectingDiagnosticSink::truncate(std::size_t count) noexcept {
+    if (count < diags_.size())
+        diags_.resize(count);
+}
+
 std::vector<Diagnostic> CollectingDiagnosticSink::take() noexcept {
     return std::exchange(diags_, {});
 }

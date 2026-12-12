@@ -14,8 +14,8 @@ inline constexpr int kResultFormatVersion = 2; ///< 2: stage-5 CDC fields (struc
 /// Serializes a result as JSON (UTF-8). `indent` < 0 gives compact output.
 [[nodiscard]] std::string toJson(const AnalysisResult& result, int indent = 2);
 
-/// Same text as toJson(), streamed: the register and path lists are written
-/// element by element, so memory does not grow with the output size.
+/// Same text as toJson(), with clock relations, diagnostics, the hierarchy,
+/// register list, CDC paths and synchronizer structures emitted incrementally.
 void writeJson(const AnalysisResult& result, std::ostream& os, int indent = 2,
                const AcceptanceResult* acceptance = nullptr);
 

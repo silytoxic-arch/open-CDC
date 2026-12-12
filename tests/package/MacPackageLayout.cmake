@@ -1,0 +1,15 @@
+function(check_layout generator expected)
+    include("${CONFIG_FILE}")
+    if(NOT EXISTS "${CPACK_PROJECT_CONFIG_FILE}")
+        message(FATAL_ERROR "The macOS CPack configuration has no generator-specific settings")
+    endif()
+    # CPack selects one generator before loading its project configuration.
+    set(CPACK_GENERATOR "${generator}")
+    include("${CPACK_PROJECT_CONFIG_FILE}")
+    if(NOT CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY STREQUAL expected)
+        message(FATAL_ERROR "${generator} expected top-level directory ${expected}, got ${CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY}")
+    endif()
+endfunction()
+
+check_layout(DragNDrop OFF)
+check_layout(TGZ ON)

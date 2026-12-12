@@ -520,7 +520,13 @@ end configuration;
     REQUIRE(gp.context.size() == 1);
     CHECK(gp.context[0].kind == ContextItem::Kind::Context);
     CHECK(unit(r, UnitKind::PackageInstance).genericMap.size() == 1);
-    CHECK(unit(r, UnitKind::Configuration).entity.key == "top");
+    const auto& cfg = unit(r, UnitKind::Configuration);
+    CHECK(cfg.entity.key == "top");
+    REQUIRE(cfg.configuration);
+    CHECK(cfg.configuration->label.key == "rtl");
+    REQUIRE(cfg.configuration->components.size() == 2);
+    CHECK(cfg.configuration->components[0]->architecture.key == "rtl");
+    CHECK(cfg.configuration->components[1]->aspect == ConfigurationSpec::Aspect::Configuration);
 }
 
 TEST_CASE("VHDL parser: errors are reported with location and parsing recovers", "[vhdl][parser]") {

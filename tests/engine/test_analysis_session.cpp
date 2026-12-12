@@ -1,9 +1,11 @@
+#include "engine/Acceptance.h"
 #include "engine/AnalysisSession.h"
 #include "engine/ResultJson.h"
 
 #include "../TestUtil.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -31,6 +33,19 @@ public:
 
 private:
     std::mutex mutex_;
+};
+
+class CancelAtStage final : public ProgressSink {
+public:
+    CancelAtStage(CancellationToken& cancel, std::string_view target) : cancel_(cancel), target_(target) {}
+    void update(std::string_view stage, double) override {
+        if (stage == target_)
+            cancel_.cancel();
+    }
+
+private:
+    CancellationToken& cancel_;
+    std::string_view target_;
 };
 
 /// Frontend stub used to test the session independently of slang.
@@ -129,6 +144,94 @@ TEST_CASE("Session honours a cancelled token", "[engine][session]") {
     CHECK(fe->status == StageStatus::Cancelled);
 }
 
+TEST_CASE("Cancellation stops the frontend, constraints and clocks at their entry boundaries", "[engine][session]") {
+    const auto target = GENERATE("Parse & elaborate (frontend)", "Constraint reading (SDC/XDC subset)",
+                                 "Clock domain analysis");
+    const auto project = smokeProject();
+    AnalysisSession session;
+    CancellationToken cancel;
+    CancelAtStage progress(cancel, target);
+    const auto result = session.run(project, progress, cancel);
+    REQUIRE(result->wasCancelled());
+    CHECK_FALSE(result->clocks);
+    CHECK_FALSE(result->cdc);
+    CHECK(static_cast<bool>(result->design) == (std::string_view(target) != "Parse & elaborate (frontend)"));
+    CHECK(static_cast<bool>(result->constraints) == (std::string_view(target) == "Clock domain analysis"));
+    const auto* stopped = findStage(*result, target);
+    REQUIRE(stopped);
+    CHECK(stopped->status == StageStatus::Cancelled);
+    CHECK(std::ranges::count(result->stages, std::string(target), &StageReport::name) == 1);
+    CHECK_FALSE(evaluateAcceptance(*result).passed());
+
+    CancellationToken retryToken;
+    NullProgressSink retryProgress;
+    const auto retry = session.run(project, retryProgress, retryToken);
+    CHECK_FALSE(retry->wasCancelled());
+    REQUIRE(retry->cdc);
+    CHECK_FALSE(retry->cdc->paths.empty());
+}
+
+TEST_CASE("A cancelled frontend cannot publish partial diagnostics", "[engine][session]") {
+    class CancelWhileElaborating final : public frontend::IFrontend {
+    public:
+        explicit CancelWhileElaborating(CancellationToken& cancel) : cancel_(cancel) {}
+        Result<frontend::FrontendOutput> elaborate(const frontend::FrontendInput& input,
+                                                    DiagnosticSink& sink) override {
+            REQUIRE(input.cancellation == &cancel_);
+            sink.report({"FE-TEST-PARTIAL", Severity::Warning, "unfinished diagnostic", {}, {}});
+            cancel_.cancel();
+            input.checkpoint();
+            return frontend::FrontendOutput{};
+        }
+
+    private:
+        CancellationToken& cancel_;
+    };
+
+    CancellationToken cancel;
+    NullProgressSink progress;
+    AnalysisSession session(std::make_unique<CancelWhileElaborating>(cancel));
+    auto project = smokeProject();
+    project.importNotes.push_back({"PRJ-TEST-NOTE", Severity::Info, "retained import note", {}, {}});
+    const auto result = session.run(project, progress, cancel);
+    CHECK(result->wasCancelled());
+    CHECK_FALSE(result->elaboration);
+    REQUIRE(result->diagnostics.size() == 1);
+    CHECK(result->diagnostics.front().code == "PRJ-TEST-NOTE");
+}
+
+TEST_CASE("Cancellation with clocks available discards unfinished CDC and allows a fresh run", "[engine][session]") {
+    const auto cancelledStage = GENERATE("CDC path analysis", "CDC rule checks", "Waiver application");
+    const auto project = smokeProject();
+    AnalysisSession session;
+    CancellationToken cancel;
+    CancelAtStage progress(cancel, cancelledStage);
+    const auto cancelled = session.run(project, progress, cancel);
+    REQUIRE(cancelled->wasCancelled());
+    CHECK(cancelled->clocks);
+    CHECK_FALSE(cancelled->cdc);
+
+    const auto* stage = findStage(*cancelled, cancelledStage);
+    REQUIRE(stage);
+    CHECK(stage->status == StageStatus::Cancelled);
+    CHECK(std::ranges::count(cancelled->stages, std::string(cancelledStage), &StageReport::name) == 1);
+    const auto* cdcStage = findStage(*cancelled, "CDC path analysis");
+    REQUIRE(cdcStage);
+    CHECK(cdcStage->status == (stage == cdcStage ? StageStatus::Cancelled : StageStatus::Completed));
+    REQUIRE(findStage(*cancelled, "Waiver application"));
+    CHECK(findStage(*cancelled, "Waiver application")->status == StageStatus::Cancelled);
+    CHECK_FALSE(evaluateAcceptance(*cancelled).passed());
+    const auto report = nlohmann::json::parse(toJson(*cancelled));
+    CHECK(report["cdcAnalysisAvailable"] == false);
+
+    CancellationToken retryToken;
+    NullProgressSink retryProgress;
+    const auto retry = session.run(project, retryProgress, retryToken);
+    CHECK_FALSE(retry->wasCancelled());
+    REQUIRE(retry->cdc);
+    CHECK_FALSE(retry->cdc->paths.empty());
+}
+
 TEST_CASE("Session reports frontend failure", "[engine][session]") {
     NullProgressSink progress;
     CancellationToken cancel;
@@ -205,6 +308,98 @@ TEST_CASE("Result JSON contains the elaborated hierarchy", "[engine][json]") {
     CHECK(j["clockAnalysis"]["constraints"]["pathExceptions"] == 1);
     CHECK(j["clockAnalysis"]["constraints"]["clockExceptions"] == 0);
     CHECK_FALSE(j["clockAnalysis"]["constraints"]["ignoredCommands"].contains("set_false_path"));
+}
+
+TEST_CASE("Streamed JSON hierarchy and structures preserve serialized values and layout", "[engine][json]") {
+    using nlohmann::json;
+    AnalysisResult result;
+    auto& elaboration = result.elaboration.emplace();
+    elaboration.instanceCount = 3;
+    const std::string name = "节点 \"quoted\"\n" + std::string(70 * 1024, 'a');
+    elaboration.topInstances = {
+        {"top", "board", "top", {}, {{name, "\xff", "top.child", {"board.sv", 18, 4}, {}}}},
+        {"other", "board", "other", {}, {}},
+    };
+    auto cdc = std::make_shared<cdc::CdcResult>();
+    cdc->structures.resize(2);
+    cdc->structures[0].id = 5;
+    cdc->structures[0].registers = {"top.meta", "top.sync"};
+    cdc->structures[0].notes = {"note\nwith a newline"};
+    cdc->structures[1].id = 6;
+    result.cdc = cdc;
+
+    const auto indent = GENERATE(-1, 0, 2, 4);
+    const auto text = toJson(result, indent);
+    const auto report = json::parse(text);
+    const auto canonical = nlohmann::ordered_json::parse(text).dump(indent);
+    const auto offset = static_cast<std::size_t>(std::ranges::mismatch(text, canonical).in1 - text.begin());
+    INFO("Actual fragment: " << text.substr(offset, 32));
+    INFO("Expected fragment: " << canonical.substr(offset, 32));
+    CHECK(offset == text.size());
+    CHECK(text.size() == canonical.size());
+    const auto& hierarchy = report.at("elaboration").at("hierarchy");
+    REQUIRE(hierarchy.size() == 2);
+    CHECK(hierarchy[1].at("children") == json::array());
+    const auto& child = hierarchy[0].at("children").at(0);
+    CHECK(child.at("name") == name);
+    CHECK(child.at("definition") == "\xef\xbf\xbd");
+    CHECK(child.at("location") == json{{"file", "board.sv"}, {"line", 18}, {"column", 4}});
+    const auto& structures = report.at("cdc").at("structures");
+    REQUIRE(structures.size() == 2);
+    CHECK(structures[0].at("id") == 5);
+    CHECK(structures[0].at("registers") == json::array({"top.meta", "top.sync"}));
+    CHECK(structures[0].at("notes") == json::array({"note\nwith a newline"}));
+    CHECK(structures[1].at("id") == 6);
+}
+
+TEST_CASE("Streamed clock JSON preserves pair order and directional evidence", "[engine][json]") {
+    using nlohmann::json;
+    using clock::ClockId;
+    using clock::ClockRelation;
+    AnalysisResult result;
+    CHECK(json::parse(toJson(result)).at("clockAnalysis").is_null());
+    result.diagnostics = {
+        {"CLK-TEST", Severity::Info, "Different evidence for each direction", {"board.sdc", 7, 5}, {"证据\n第二行"}},
+        {"CLK-OTHER", Severity::Warning, "Another finding", {}, {}},
+    };
+    auto model = std::make_shared<clock::ClockModel>();
+    for (const char* name : {"launch", "capture", "other"})
+        model->clocks.emplace_back().name = name;
+    model->initRelations();
+    const ClockId a{0}, b{1}, c{2};
+    model->setDirectionalRelation(a, b, ClockRelation::Synchronous, "forward reference");
+    model->setDirectionalRelation(b, a, ClockRelation::Synchronous, "reverse reference");
+    model->setRelation(a, c, ClockRelation::Asynchronous, "declared groups");
+    model->setDirectionalRelation(c, b, ClockRelation::Exclusive, "reverse exception");
+    result.clocks = model;
+
+    const auto indent = GENERATE(-1, 2, 4);
+    const auto serialized = toJson(result, indent);
+    const auto report = json::parse(serialized);
+    CHECK(serialized == report.dump(indent));
+    const auto& analysis = report.at("clockAnalysis");
+    CHECK_FALSE(analysis.contains("constraints"));
+    const auto& pairs = analysis.at("relations");
+    REQUIRE(pairs.size() == 3);
+    CHECK(pairs[0] == json{{"a", "launch"}, {"b", "capture"}, {"relation", "synchronous"},
+                           {"reason", "forward reference"}, {"reverseRelation", "synchronous"},
+                           {"reverseReason", "reverse reference"}});
+    CHECK(pairs[1] == json{{"a", "launch"}, {"b", "other"}, {"relation", "asynchronous"},
+                           {"reason", "declared groups"}});
+    CHECK(pairs[2] == json{{"a", "capture"}, {"b", "other"}, {"relation", "unknown"},
+                           {"reason", ""}, {"reverseRelation", "exclusive"}, {"reverseReason", "reverse exception"}});
+    const auto& diagnostics = report.at("diagnostics");
+    REQUIRE(diagnostics.size() == 2);
+    CHECK(diagnostics[0].at("location") == json{{"file", "board.sdc"}, {"line", 7}, {"column", 5}});
+    CHECK(diagnostics[0].at("notes") == json::array({"证据\n第二行"}));
+    CHECK(diagnostics[1].at("code") == "CLK-OTHER");
+    CHECK(diagnostics[1].at("location").is_null());
+
+    auto singleton = std::make_shared<clock::ClockModel>();
+    singleton->clocks.emplace_back().name = "only";
+    singleton->initRelations();
+    result.clocks = singleton;
+    CHECK(json::parse(toJson(result)).at("clockAnalysis").at("relations").empty());
 }
 
 TEST_CASE("Session reports the RTL extraction stage", "[engine][session]") {

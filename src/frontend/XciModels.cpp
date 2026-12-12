@@ -12,9 +12,9 @@
 #include <cctype>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
-#include <mutex>
 #include <map>
 #include <set>
 #include <optional>
@@ -23,7 +23,22 @@
 
 namespace opencdc::frontend {
 
+struct XciRepositoryIndex {
+    struct Entry {
+        std::filesystem::path file;
+        std::string vendor, library, name, version;
+    };
+
+    std::vector<std::filesystem::path> repositories;
+    std::vector<Entry> entries;
+    SourceFileReads files;
+};
+
 namespace {
+
+// Activity surrogates retain their clock domain even when the expressions
+// used to stand in for hardware behaviour happen to evaluate to a constant.
+constexpr char kModeledActivity[] = "  (* OPENCDC_MODEL_ACTIVITY = 1 *) reg ";
 
 std::string lower(std::string s) {
     std::ranges::transform(s, s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -279,6 +294,8 @@ struct Port {
     bool countMsbs = false; ///< data count: the most significant bits (FIFO Generator), else the low bits
 };
 
+enum class FifoReadOutput { Bypass, Registered, ReadEnableRegistered };
+
 struct FifoSpec {
     std::string module;
     bool independent = true;
@@ -286,6 +303,8 @@ struct FifoSpec {
     unsigned memWidth = 1;
     unsigned stages = 2;
     bool fwft = false;
+    bool registeredOccupancy = false;
+    FifoReadOutput readOutput = FifoReadOutput::Bypass;
     long long progFull = 0, progEmpty = 0;
     std::vector<Port> ports;
 };
@@ -450,9 +469,25 @@ std::string generate(const FifoSpec& s, std::vector<std::string>& notes) {
     v << "  wire [AW:0] oc_rbin_n = oc_rbin + {{AW{1'b0}}, oc_re};\n"
       << "  always @(posedge " << R << ")\n"
       << "    if (" << rrst << ") begin oc_rbin <= 0; oc_rgray <= 0; end\n"
-      << "    else begin oc_rbin <= oc_rbin_n; oc_rgray <= (oc_rbin_n >> 1) ^ oc_rbin_n; end\n"
-      << "  always @(posedge " << R << ") if (oc_re) oc_rdata <= oc_mem[oc_rbin[AW-1:0]];\n"
-      << "  wire [AW:0] oc_rcount = oc_wqb - oc_rbin;\n";
+      << "    else begin oc_rbin <= oc_rbin_n; oc_rgray <= (oc_rbin_n >> 1) ^ oc_rbin_n; end\n";
+    std::string readData = "oc_rdata";
+    if (s.readOutput == FifoReadOutput::Bypass) {
+        v << "  always @(posedge " << R << ") if (oc_re) oc_rdata <= oc_mem[oc_rbin[AW-1:0]];\n";
+    }
+    else {
+        // In the generated Gowin B-SRAM, the read and the output clocks
+        // are the same. RdEn control connects OCE to the accepted read.
+        const auto outputEnable = s.readOutput == FifoReadOutput::ReadEnableRegistered ? "oc_re" : "oc_ov";
+        v << "  always @(posedge " << R << " or posedge " << rrst << ")\n"
+          << "    if (" << rrst << ") oc_rdata <= 0;\n"
+          << "    else if (oc_re) oc_rdata <= oc_mem[oc_rbin[AW-1:0]];\n"
+          << "  reg " << vec(MW) << " oc_registered_q = 0;\n"
+          << "  always @(posedge " << R << " or posedge " << rrst << ")\n"
+          << "    if (" << rrst << ") oc_registered_q <= 0;\n"
+          << "    else if (" << outputEnable << ") oc_registered_q <= oc_rdata;\n";
+        readData = "oc_registered_q";
+    }
+    v << "  wire [AW:0] oc_rcount = oc_wqb - oc_rbin;\n";
     const std::string emptyOut = s.fwft ? "~oc_ov" : "oc_empty";
 
     // registered status outputs
@@ -475,7 +510,7 @@ std::string generate(const FifoSpec& s, std::vector<std::string>& notes) {
             return c + "[" + std::to_string(p.width - 1) + ":0]";
         };
         switch (p.role) {
-            case Role::Dout: rhs = "oc_rdata[" + std::to_string(p.width - 1) + ":0]"; break;
+            case Role::Dout: rhs = readData + "[" + std::to_string(p.width - 1) + ":0]"; break;
             case Role::MField:
                 rhs = "oc_rdata[" + std::to_string(p.offset + p.width - 1) + ":" + std::to_string(p.offset) + "]";
                 break;
@@ -499,6 +534,17 @@ std::string generate(const FifoSpec& s, std::vector<std::string>& notes) {
                 rhs = p.vector ? std::to_string(p.width) + "'b0" : "1'b0";
                 zero.push_back(p.name);
                 break;
+        }
+        const bool writeStatus = p.role == Role::WrCount;
+        const bool readStatus = p.role == Role::RdCount || p.role == Role::ProgEmpty;
+        if (s.registeredOccupancy && (writeStatus || readStatus)) {
+            const auto reg = "oc_status_" + p.name;
+            v << "  reg " << (p.vector ? vec(p.width) + " " : std::string()) << reg << ";\n"
+              << "  always @(posedge " << (writeStatus ? W : R) << ")\n"
+              << "    if (" << (writeStatus ? wrst : rrst) << ") " << reg
+              << " <= " << (p.role == Role::ProgEmpty ? "1" : "0") << ";\n"
+              << "    else " << reg << " <= " << rhs << ";\n";
+            rhs = reg;
         }
         v << "  assign " << p.name << " = " << rhs << ";\n";
     }
@@ -1001,7 +1047,7 @@ Result<XciModel> debugCore(const XciInfo& info, bool vio) {
                           : static_cast<unsigned long long>(p.init) & ((1ULL << p.width) - 1);
         if (hasClk) {
             // a value in the clk domain (VIO: set over JTAG and synchronized inside the core)
-            v << "  reg [" << p.width - 1 << ":0] oc_" << p.name << " = " << w << "'d" << init << ";\n"
+            v << kModeledActivity << "[" << p.width - 1 << ":0] oc_" << p.name << " = " << w << "'d" << init << ";\n"
               << "  always @(posedge clk) oc_" << p.name << " <= " << w << "'d" << init << ";\n"
               << "  assign " << p.name << " = oc_" << p.name << ";\n";
         }
@@ -1349,7 +1395,6 @@ Result<XciModel> blockMemory(const XciInfo& info) {
     const unsigned ra = static_cast<unsigned>(num(m, "C_READ_WIDTH_A", wa));
     const unsigned wb = static_cast<unsigned>(num(m, "C_WRITE_WIDTH_B", wa));
     const unsigned rb = static_cast<unsigned>(num(m, "C_READ_WIDTH_B", wa));
-    const unsigned mw = std::max({wa, ra, hasB ? wb : 1U, hasB ? rb : 1U, 1U});
     const long long latencyA = 1 + num(m, "C_HAS_MEM_OUTPUT_REGS_A", 0) + num(m, "C_HAS_MUX_OUTPUT_REGS_A", 0);
     const long long latencyB = 1 + num(m, "C_HAS_MEM_OUTPUT_REGS_B", 0) + num(m, "C_HAS_MUX_OUTPUT_REGS_B", 0);
 
@@ -1409,48 +1454,134 @@ Result<XciModel> blockMemory(const XciInfo& info) {
         auto it = std::ranges::find(ports, n, &SimplePort::name);
         return it == ports.end() ? nullptr : &*it;
     };
+    const auto width = [&](const char* port) { const auto* p = find(port); return p ? p->width : 0U; };
+    const unsigned writeAWidth = rom ? 0 : width("dina");
+    const unsigned writeBWidth = writeB ? width("dinb") : 0;
+    const unsigned readAWidth = width("douta");
+    const unsigned readBWidth = width("doutb");
+    if ((!rom && (!writeAWidth || !find("wea"))) || (writeB && (!writeBWidth || !find("web"))))
+        return unsupported("IP '" + info.instance + "': incomplete native Block Memory Generator write interface");
+    const auto activeWidths = {writeAWidth, writeBWidth, readAWidth, readBWidth};
+    const unsigned maxWidth = std::max(activeWidths);
+    unsigned minWidth = writeAWidth;
+    if (!rom) {
+        for (const auto w : activeWidths)
+            if (w)
+                minWidth = std::min(minWidth, w);
+        for (const auto w : activeWidths)
+            if (w && (w % minWidth != 0 || !std::has_single_bit(w / minWidth) || w / minWidth > 32))
+                return unsupported("IP '" + info.instance +
+                                   "': unsupported native Block Memory Generator data width ratio");
+    }
     std::ostringstream v;
     emitHeader(v, info.instance, ports);
-    constexpr unsigned kModelAddrBits = 8; // contents do not matter for CDC: 256 entries
-    v << "  reg [" << mw - 1 << ":0] oc_mem_a [0:" << (1U << kModelAddrBits) - 1 << "];\n"
-      << "  reg [" << mw - 1 << ":0] oc_mem_b [0:" << (1U << kModelAddrBits) - 1 << "];\n";
-    auto addr = [&](const char* port) -> std::string {
-        const SimplePort* p = find(port);
-        if (!p)
-            return std::to_string(kModelAddrBits) + "'d0";
-        const unsigned w = std::min(p->width, kModelAddrBits);
-        const std::string a = p->isVec ? std::string(port) + "[" + std::to_string(w - 1) + ":0]" : std::string(port);
-        return w < kModelAddrBits ? "{" + std::to_string(kModelAddrBits - w) + "'d0, " + a + "}" : a;
+    const auto ratioBits = [](unsigned wide, unsigned narrow) {
+        return static_cast<unsigned>(std::countr_zero(wide / narrow));
     };
-    auto data = [&](const char* port) -> std::string {
-        const SimplePort* p = find(port);
-        if (!p)
-            return std::to_string(mw) + "'d0";
-        return p->width < mw ? "{" + std::to_string(mw - p->width) + "'d0, " + std::string(port) + "}" : std::string(port);
+    constexpr unsigned kMaximumIndexBits = 8;
+    const unsigned rowBits = rom ? kMaximumIndexBits : kMaximumIndexBits - ratioBits(maxWidth, minWidth);
+    const auto laneBits = [&](unsigned bits) { return ratioBits(maxWidth, bits); };
+    const auto literal = [](unsigned bits, unsigned val) {
+        return std::to_string(bits) + "'d" + std::to_string(val);
+    };
+    const auto addressBits = [&](const char* port, unsigned low, unsigned count) {
+        const auto* p = find(port);
+        if (!p || low >= p->width)
+            return literal(count, 0);
+        const unsigned bits = std::min(p->width - low, count);
+        std::string part = port;
+        if (p->isVec)
+            part += "[" + std::to_string(low + bits - 1) + ":" + std::to_string(low) + "]";
+        return bits == count ? part : "{" + literal(count - bits, 0) + ", " + part + "}";
+    };
+    // Keep the storage model bounded while retaining every effective row bit
+    // as a CDC dependency. Lane bits are kept separate and never folded.
+    const auto row = [&](const char* port, unsigned low, unsigned count) {
+        std::string index = addressBits(port, low, count);
+        for (unsigned next = low + count; next < width(port); next += count)
+            index += " ^ " + addressBits(port, next, count);
+        return index;
+    };
+    const auto storageIndex = [&](const char* port, unsigned ignored, unsigned bits, unsigned bankWidth,
+                                  unsigned lane = 0) {
+        const unsigned accessLanes = laneBits(bits);
+        const unsigned bankLanes = laneBits(bankWidth);
+        const std::string base = row(port, ignored + accessLanes, rowBits);
+        if (!bankLanes)
+            return base;
+        std::string index = "{" + base;
+        const unsigned shared = std::min(accessLanes, bankLanes);
+        if (shared)
+            index += ", " + addressBits(port, ignored + accessLanes - shared, shared);
+        if (bankLanes > accessLanes)
+            index += ", " + literal(bankLanes - accessLanes, lane);
+        return index + "}";
+    };
+    const auto ignoredAddressBits = [&](unsigned accessWidth, unsigned otherWidth) {
+        return otherWidth && accessWidth > otherWidth ? ratioBits(accessWidth, otherWidth) : 0U;
     };
     auto en = [&](const char* port) { return find(port) ? std::string(port) : std::string("1'b1"); };
-    auto we = [&](const char* port) { return find(port) ? "(|" + std::string(port) + ")" : std::string("1'b0"); };
     const std::string clka = find("clka") ? "clka" : "1'b0";
     const std::string clkb = find("clkb") ? "clkb" : clka;
-    // writes: each port into its own memory (written on its own clock)
-    if (!rom) {
-        v << "  always @(posedge " << clka << ") if (" << en("ena") << " && " << we("wea") << ") oc_mem_a[" << addr("addra")
-          << "] <= " << data("dina") << ";\n";
-        if (find("web"))
-            v << "  always @(posedge " << clkb << ") if (" << en("enb") << " && " << we("web") << ") oc_mem_b["
-              << addr("addrb") << "] <= " << data("dinb") << ";\n";
-    }
+    // Separate the storage written by each clock to preserve both CDC origins
+    // in true dual-port mode. The simple dual-port interface has one writer.
+    const auto writePort = [&](const char* bank, const std::string& clk, const char* enPort, const char* wePort,
+                               const char* addrPort, const char* dataPort, unsigned bits, unsigned readWidth) {
+        if (!bits)
+            return;
+        v << "  reg [" << bits - 1 << ":0] " << bank << " [0:" << (1U << (rowBits + laneBits(bits))) - 1 << "];\n";
+        v << "  always @(posedge " << clk << ") if (" << en(enPort) << " && (|" << wePort << ")) " << bank
+          << "[" << storageIndex(addrPort, ignoredAddressBits(bits, readWidth), bits, bits) << "] <= "
+          << dataPort << ";\n";
+    };
+    writePort("oc_mem_a", clka, "ena", "wea", "addra", "dina", writeAWidth, readAWidth);
+    writePort("oc_mem_b", clkb, "enb", "web", "addrb", "dinb", writeBWidth, readBWidth);
+
+    const auto readBank = [&](const char* bank, unsigned bankWidth, const std::string& name, unsigned bits,
+                              const char* addrPort, unsigned ignored) -> std::string {
+        if (bits == bankWidth)
+            return std::string(bank) + "[" + storageIndex(addrPort, ignored, bits, bankWidth) + "]";
+        if (bits > bankWidth) {
+            const unsigned lanes = bits / bankWidth;
+            std::string words = "{";
+            for (unsigned lane = lanes; lane-- > 0;) {
+                words += std::string(bank) + "[" + storageIndex(addrPort, ignored, bits, bankWidth, lane) + "]";
+                words += lane ? ", " : "}";
+            }
+            return words;
+        }
+        const unsigned lanes = bankWidth / bits;
+        v << "  wire [" << bankWidth - 1 << ":0] " << name << " = " << bank << "["
+          << storageIndex(addrPort, ignored, bits, bankWidth) << "];\n";
+        const unsigned selectWidth = ratioBits(bankWidth, bits);
+        const std::string select = addressBits(addrPort, ignored, selectWidth);
+        std::string word;
+        for (unsigned lane = 0; lane < lanes; ++lane) {
+            if (lane + 1 < lanes)
+                word += select + " == " + literal(selectWidth, lane) + " ? ";
+            word += name + "[" + std::to_string((lane + 1) * bits - 1) + ":" + std::to_string(lane * bits) + "]";
+            if (lane + 1 < lanes)
+                word += " : ";
+        }
+        return "(" + word + ")";
+    };
     // reads: a register on the read port's clock, then the output registers
     auto readPort = [&](const char* side, const std::string& clk, const char* enPort, const char* addrPort,
-                        const char* rstPort, const char* regcePort, long long latency, const char* out) {
+                        const char* rstPort, const char* regcePort, long long latency, const char* out,
+                        unsigned localWriteWidth) {
         const SimplePort* o = find(out);
         if (!o)
             return;
         const std::string pfx = std::string("oc_") + side;
         for (long long k = 1; k <= latency; ++k)
-            v << "  reg [" << mw - 1 << ":0] " << pfx << k << " = 0;\n";
-        const std::string word = rom ? std::to_string(mw) + "'d0"
-                                     : "oc_mem_a[" + addr(addrPort) + "] ^ oc_mem_b[" + addr(addrPort) + "]";
+            v << "  reg [" << o->width - 1 << ":0] " << pfx << k << " = 0;\n";
+        std::string word = literal(o->width, 0);
+        if (!rom) {
+            const unsigned ignored = ignoredAddressBits(o->width, localWriteWidth);
+            word = readBank("oc_mem_a", writeAWidth, pfx + "_from_a", o->width, addrPort, ignored);
+            if (writeBWidth)
+                word += " ^ " + readBank("oc_mem_b", writeBWidth, pfx + "_from_b", o->width, addrPort, ignored);
+        }
         v << "  always @(posedge " << clk << ") if (" << en(enPort) << ") " << pfx << "1 <= " << word << ";\n";
         for (long long k = 2; k <= latency; ++k) {
             v << "  always @(posedge " << clk << ")";
@@ -1460,8 +1591,8 @@ Result<XciModel> blockMemory(const XciInfo& info) {
         }
         v << "  assign " << out << " = " << pfx << latency << "[" << o->width - 1 << ":0];\n";
     };
-    readPort("a", clka, "ena", "addra", "rsta", "regcea", latencyA, "douta");
-    readPort("b", clkb, "enb", "addrb", "rstb", "regceb", latencyB, "doutb");
+    readPort("a", clka, "ena", "addra", "rsta", "regcea", latencyA, "douta", writeAWidth);
+    readPort("b", clkb, "enb", "addrb", "rstb", "regceb", latencyB, "doutb", writeBWidth);
     std::vector<std::string> zero;
     for (const auto& p : ports) {
         if (!p.output || p.name == "douta" || p.name == "doutb")
@@ -1479,7 +1610,7 @@ Result<XciModel> blockMemory(const XciInfo& info) {
     out.summary = std::string(type >= 0 && type <= 4 ? kTypes[type] : "memory") + ", " +
                   std::to_string(num(m, "C_WRITE_DEPTH_A", 0)) + " x " + std::to_string(wa) +
                   (hasB ? (num(m, "C_COMMON_CLK", 0) ? ", common clock" : ", clka/clkb") : std::string()) +
-                  ", read latency " + std::to_string(latencyA);
+                  ", read latency " + std::to_string(readA ? latencyA : latencyB);
     if (!zero.empty()) {
         std::string list;
         for (const auto& z : zero)
@@ -1594,7 +1725,7 @@ Result<XciModel> xadcWizard(const XciInfo& info) {
     for (const auto& p : ports)
         if (!p.output && p.name != "dclk_in" && !analog(p.name))
             inputs += (inputs.empty() ? "" : ", ") + p.name;
-    v << "  reg oc_mix = 1'b0;\n"
+    v << kModeledActivity << "oc_mix = 1'b0;\n"
       << "  always @(posedge dclk_in) oc_mix <= " << (inputs.empty() ? std::string("1'b0") : "^{" + inputs + "}")
       << ";\n";
     std::vector<std::string> noDomain;
@@ -1767,14 +1898,14 @@ Result<XciModel> quadSpi(const XciInfo& info) {
     emitHeader(v, info.instance, ports);
     const std::string rst = has("s_axi_aresetn") ? "~s_axi_aresetn" : "1'b0";
     const std::string rst4 = has("s_axi4_aresetn") ? "~s_axi4_aresetn" : rst;
-    v << "  reg oc_axi_mix = 1'b0, oc_spi_mix = 1'b0;\n"
+    v << kModeledActivity << "oc_axi_mix = 1'b0, oc_spi_mix = 1'b0;\n"
       << "  always @(posedge s_axi_aclk) oc_axi_mix <= " << (axiIn.empty() ? std::string("1'b0") : "^{" + axiIn + "}")
       << ";\n"
       << "  always @(posedge ext_spi_clk) oc_spi_mix <= " << (spiIn.empty() ? std::string("1'b0") : "^{" + spiIn + "}")
       << ";\n"
       << "  wire oc_to_spi, oc_to_axi, oc_to_spi4, oc_to_axi4;\n";
     if (axi4)
-        v << "  reg oc_axi4_mix = 1'b0;\n  always @(posedge s_axi4_aclk) oc_axi4_mix <= "
+        v << kModeledActivity << "oc_axi4_mix = 1'b0;\n  always @(posedge s_axi4_aclk) oc_axi4_mix <= "
           << (axi4In.empty() ? std::string("1'b0") : "^{" + axi4In + "}") << ";\n";
     if (async) {
         v << "  wire oc_tx_full, oc_tx_empty, oc_rx_full, oc_rx_empty;\n"
@@ -1806,7 +1937,13 @@ Result<XciModel> quadSpi(const XciInfo& info) {
         const bool us = fam.find("ultrascale") != std::string::npos || fam.find("kintexu") != std::string::npos ||
                         fam.find("virtexu") != std::string::npos || fam.find("zynquplus") != std::string::npos;
         auto pin = [&](const char* name) { return has(name) ? std::string(name) : std::string(); };
-        v << "  reg oc_sck = 1'b0;\n  always @(posedge ext_spi_clk) oc_sck <= oc_to_spi ^ oc_to_spi4 ^ oc_spi_mix;\n"
+        v << "  ";
+#if defined(__APPLE__)
+        // PG153 names the existing STARTUPE2 launch flip-flop SCK_O_reg_reg/C.
+        if (!us && info.version == "3.2")
+            v << "(* OPENCDC_VIVADO_REG_ALIAS = \"SCK_O_reg_reg\" *) ";
+#endif
+        v << "reg oc_sck = 1'b0;\n  always @(posedge ext_spi_clk) oc_sck <= oc_to_spi ^ oc_to_spi4 ^ oc_spi_mix;\n"
           << "  " << (us ? "STARTUPE3 STARTUP3_ULTRASCALE_inst" : "STARTUPE2 STARTUP2_7SERIES_inst") << " (.CFGCLK("
           << pin("cfgclk") << "), .CFGMCLK(" << pin("cfgmclk") << "), .EOS(" << pin("eos") << "), .PREQ(" << pin("preq")
           << "), .GSR(1'b0), .GTS(1'b0), .KEYCLEARB(1'b1), .PACK(1'b0), .USRCCLKO(oc_sck), .USRCCLKTS(1'b0), "
@@ -2255,7 +2392,7 @@ Result<XciModel> memoryInterface(const XciInfo& info, const std::optional<std::s
         if (p.dir == 0 && p.name != "sys_clk_i" && p.name != "sys_clk_p" && p.name != "sys_clk_n" &&
             !p.name.starts_with("clk_ref") && p.name != "sys_rst" && p.name != "device_temp_i")
             inputs += (inputs.empty() ? "" : ", ") + p.name;
-    v << "  reg oc_mix = 1'b0;\n"
+    v << kModeledActivity << "oc_mix = 1'b0;\n"
       << "  always @(posedge ui_clk) oc_mix <= " << (inputs.empty() ? std::string("1'b0") : "^{" + inputs + "}")
       << ";\n";
     for (const auto& p : ports) {
@@ -2320,60 +2457,38 @@ Result<XciModel> memoryInterface(const XciInfo& info, const std::optional<std::s
 // that has the instance name and passes the configured parameters
 // ---------------------------------------------------------------------------
 
-struct ComponentEntry {
-    std::filesystem::path file; ///< component.xml
-    std::string vendor, library, name, version;
-};
-
 std::string firstTag(const std::string& text, const char* tag) {
     const std::regex re(std::string("<spirit:") + tag + R"(>\s*([^<]*?)\s*</spirit:)" + tag + ">");
     std::smatch m;
     return std::regex_search(text, m, re) ? m[1].str() : std::string();
 }
 
-/// component.xml files under the repositories (cached per repository).
-std::vector<ComponentEntry> componentsIn(const std::vector<std::filesystem::path>& repos) {
-    static std::mutex mutex;
-    static std::map<std::string, std::vector<ComponentEntry>> cache;
-    std::vector<ComponentEntry> all;
-    for (const auto& repo : repos) {
+XciRepositoryIndex indexRepositories(const std::vector<std::filesystem::path>& repositories) {
+    XciRepositoryIndex index;
+    index.repositories = repositories;
+    for (const auto& repo : repositories) {
         std::error_code ec;
-        const std::string key = std::filesystem::weakly_canonical(repo, ec).string();
-        std::vector<ComponentEntry> found;
-        bool cached = false;
-        {
-            std::lock_guard lock(mutex);
-            if (auto it = cache.find(key); it != cache.end()) {
-                found = it->second;
-                cached = true;
+        std::filesystem::recursive_directory_iterator it(repo, std::filesystem::directory_options::skip_permission_denied, ec),
+            end;
+        for (; !ec && it != end; it.increment(ec)) {
+            if (it.depth() > 8) {
+                it.disable_recursion_pending();
+                continue;
             }
+            if (it->path().filename() != "component.xml" || !it->is_regular_file(ec))
+                continue;
+            auto t = readSourceText(it->path(), &index.files);
+            if (!t)
+                continue;
+            // the component's own VLNV: before the first bus interface or model
+            const std::string head = t->utf8.substr(0, t->utf8.find("<spirit:busInterfaces"));
+            XciRepositoryIndex::Entry entry{it->path(), firstTag(head, "vendor"), firstTag(head, "library"),
+                                            firstTag(head, "name"), firstTag(head, "version")};
+            if (!entry.name.empty())
+                index.entries.push_back(std::move(entry));
         }
-        if (!cached) {
-            std::filesystem::recursive_directory_iterator it(repo, std::filesystem::directory_options::skip_permission_denied, ec),
-                end;
-            for (; !ec && it != end; it.increment(ec)) {
-                if (it.depth() > 8) {
-                    it.disable_recursion_pending();
-                    continue;
-                }
-                if (it->path().filename() != "component.xml" || !it->is_regular_file(ec))
-                    continue;
-                auto t = readSourceText(it->path());
-                if (!t)
-                    continue;
-                // the component's own VLNV: before the first bus interface or model
-                const std::string head = t->utf8.substr(0, t->utf8.find("<spirit:busInterfaces"));
-                ComponentEntry e{it->path(), firstTag(head, "vendor"), firstTag(head, "library"), firstTag(head, "name"),
-                                 firstTag(head, "version")};
-                if (!e.name.empty())
-                    found.push_back(std::move(e));
-            }
-            std::lock_guard lock(mutex);
-            cache[key] = found;
-        }
-        all.insert(all.end(), found.begin(), found.end());
     }
-    return all;
+    return index;
 }
 
 /// A parameter value from the .xci as a Verilog expression, by the type the
@@ -2399,8 +2514,8 @@ std::string parameterValue(std::string value, const std::string& dataType) {
     return "\"" + value + "\"";
 }
 
-Result<XciModel> userIp(const XciInfo& info, const ComponentEntry& comp) {
-    const auto text = readSourceText(comp.file);
+Result<XciModel> userIp(const XciInfo& info, const XciRepositoryIndex::Entry& comp, SourceFileReads* reads) {
+    const auto text = readSourceText(comp.file, reads);
     if (!text)
         return unsupported("IP '" + info.instance + "': cannot read " + toUtf8(comp.file));
     const std::string& c = text->utf8;
@@ -2828,18 +2943,18 @@ Result<XciInfo> parseXci(std::string_view text) {
 
 /// `dir`: the folder of the .xci, where files the configuration refers to are
 /// looked up (the memory interface's XML_INPUT_FILE).
-Result<XciModel> dispatchModelled(const XciInfo& info, const std::filesystem::path* dir);
+Result<XciModel> dispatchModelled(const XciInfo& info, const std::filesystem::path* dir, SourceFileReads* reads);
 
 /// An IP known only by the clocks of its interfaces (below).
 Result<XciModel> interfaceModel(const XciInfo& info);
 
 /// A file of an IP's output products that an analysis cannot use: missing,
 /// or encrypted (IEEE 1735 / Xilinx `protect blocks).
-std::optional<std::string> unusableFile(const std::filesystem::path& f) {
+std::optional<std::string> unusableFile(const std::filesystem::path& f, SourceFileReads* reads) {
     std::error_code ec;
     if (!std::filesystem::exists(f, ec))
         return "missing: " + toUtf8(f);
-    const auto t = readSourceText(f);
+    const auto t = readSourceText(f, reads);
     if (!t)
         return "cannot be read: " + toUtf8(f);
     if (t->utf8.find("protect begin_protected") != std::string::npos ||
@@ -2853,7 +2968,7 @@ std::optional<std::string> unusableFile(const std::filesystem::path& f) {
 /// wrapper in synth/ and the IP's sources in ipshared/), or else its
 /// simulation netlist (<instance>_sim_netlist.v), as Vivado synthesizes or
 /// simulates it. nullopt with the reason when neither can be used.
-Result<XciModel> generatedIp(const XciInfo& info, const std::filesystem::path& dir) {
+Result<XciModel> generatedIp(const XciInfo& info, const std::filesystem::path& dir, SourceFileReads* reads) {
     const std::string vlnv = info.vendor + ":" + info.library + ":" + info.name + ":" + info.version;
     std::vector<std::filesystem::path> where = {dir};
     if (const auto gen = generatedProductsDir(dir))
@@ -2861,7 +2976,7 @@ Result<XciModel> generatedIp(const XciInfo& info, const std::filesystem::path& d
     std::filesystem::path compFile;
     std::string c;
     for (const auto& d : where)
-        if (const auto t = readSourceText(d / (info.instance + ".xml"))) {
+        if (const auto t = readSourceText(d / (info.instance + ".xml"), reads)) {
             compFile = d / (info.instance + ".xml");
             c = t->utf8;
             break;
@@ -2906,7 +3021,7 @@ Result<XciModel> generatedIp(const XciInfo& info, const std::filesystem::path& d
     std::string why;
     if (!wrapperSet.empty() && !hdl.empty()) {
         for (const auto& [f, lib] : hdl)
-            if (const auto u = unusableFile(f)) {
+            if (const auto u = unusableFile(f, reads)) {
                 why = *u;
                 break;
             }
@@ -2928,7 +3043,7 @@ Result<XciModel> generatedIp(const XciInfo& info, const std::filesystem::path& d
     }
     // the simulation netlist
     const auto netlist = base / (info.instance + "_sim_netlist.v");
-    if (const auto u = unusableFile(netlist)) {
+    if (const auto u = unusableFile(netlist, reads)) {
         return unsupported("IP '" + info.instance + "' (" + vlnv + ") is not modelled, and its output products cannot "
                            "be used (" + why + "; simulation netlist " + *u + ")",
                            {"add the IP's generated HDL to the sources instead, or set the project option "
@@ -3015,6 +3130,7 @@ std::map<std::string, std::string> clockAssociations(const std::string& text) {
 }
 
 Result<XciModel> dispatch(XciInfo info, const std::filesystem::path* dir, const XciContext* context = nullptr) {
+    auto* reads = context ? context->ipInputs : nullptr;
     // XML .xci: the port list from the component file next to it, when present,
     // otherwise from a VHDL component declaration of the IP in the design
     if (!info.json && info.ports.empty() && dir) {
@@ -3022,7 +3138,7 @@ Result<XciModel> dispatch(XciInfo info, const std::filesystem::path* dir, const 
         if (const auto gen = generatedProductsDir(*dir))
             where.push_back(*gen); // Vivado 2020.2+: <project>.gen
         for (const auto& d : where)
-            if (auto t = readSourceText(d / (info.instance + ".xml")))
+            if (auto t = readSourceText(d / (info.instance + ".xml"), reads))
                 if (auto ports = parseComponentPorts(t->utf8)) {
                     info.ports = std::move(*ports);
                     info.busClock = clockAssociations(t->utf8);
@@ -3035,7 +3151,7 @@ Result<XciModel> dispatch(XciInfo info, const std::filesystem::path* dir, const 
                 }
         // the synthesis stub, when Vivado wrote one, has the ports synthesis sees
         for (const auto& d : where)
-            if (auto t = readSourceText(d / (info.instance + "_stub.v")))
+            if (auto t = readSourceText(d / (info.instance + "_stub.v"), reads))
                 if (auto ports = parseStubPorts(t->utf8, info.instance)) {
                     info.ports = std::move(*ports);
                     break;
@@ -3047,21 +3163,25 @@ Result<XciModel> dispatch(XciInfo info, const std::filesystem::path* dir, const 
             info.ports = it->second.ports;
             fromComponent = it->second.where;
         }
-    auto r = dispatchModelled(info, dir);
+    auto r = dispatchModelled(info, dir, reads);
     if (r && !fromComponent.empty())
         r.value().notes.push_back("ports from the VHDL component declaration at " + fromComponent);
     if (r || r.error().code != "FE-XCI-UNSUPPORTED")
         return r;
     // not modelled: the IP itself, from an IP repository
-    if (context)
-        for (const auto& comp : componentsIn(context->ipRepositories))
+    if (context && !context->ipRepositories.empty()) {
+        const auto& index = context->repositoryIndex();
+        if (reads)
+            reads->insert(index.files.begin(), index.files.end());
+        for (const auto& comp : index.entries)
             if (lower(comp.vendor) == lower(info.vendor) && lower(comp.library) == lower(info.library) &&
                 comp.name == info.name && comp.version == info.version)
-                return userIp(info, comp);
+                return userIp(info, comp, reads);
+    }
     // or its own output products (generated HDL, simulation netlist)
     std::string why;
     if (dir && !info.json) {
-        auto g = generatedIp(info, *dir);
+        auto g = generatedIp(info, *dir, reads);
         if (g)
             return g;
         why = g.error().message;
@@ -3341,7 +3461,7 @@ Result<XciModel> gtWizard(const XciInfo& info) {
             outputs = outputs || (p.out && domainOf(p.name) == d);
         if (inputs.empty() && !outputs)
             return;
-        v << "  reg oc_" << tag << " = 1'b0;\n  always @(posedge " << clk << ") oc_" << tag << " <= "
+        v << kModeledActivity << "oc_" << tag << " = 1'b0;\n  always @(posedge " << clk << ") oc_" << tag << " <= "
           << (inputs.empty() ? std::string("~oc_" + tag) : "^{" + inputs + "}") << ";\n";
         for (const auto& p : ports)
             if (p.out && domainOf(p.name) == d)
@@ -3549,7 +3669,7 @@ Result<XciModel> gtWizard7(const XciInfo& info) {
             return;
         }
         const std::string c = clk->name + "[0]";
-        v << "  reg oc_" << tag << " = 1'b0;\n  always @(posedge " << c << ") oc_" << tag << " <= "
+        v << kModeledActivity << "oc_" << tag << " = 1'b0;\n  always @(posedge " << c << ") oc_" << tag << " <= "
           << (inputs.empty() ? std::string("~oc_" + tag) : "^{" + inputs + "}") << ";\n";
         for (const auto& p : ports)
             if (p.out && p.d == d && (p.channel == ch || (d == D::Sys && ch == -1)))
@@ -5161,7 +5281,7 @@ Result<XciModel> zynqUltraPs(const XciInfo& info) {
     return r;
 }
 
-Result<XciModel> dispatchModelled(const XciInfo& info, const std::filesystem::path* dir) {
+Result<XciModel> dispatchModelled(const XciInfo& info, const std::filesystem::path* dir, SourceFileReads* reads) {
     if (info.name == "fifo_generator")
         return fifoGenerator(info);
     if (info.name == "axis_data_fifo")
@@ -5174,7 +5294,7 @@ Result<XciModel> dispatchModelled(const XciInfo& info, const std::filesystem::pa
         const std::string prjName = text(info.user, "XML_INPUT_FILE", "mig_a.prj");
         std::optional<std::string> prj;
         if (dir)
-            if (auto t = readSourceText(*dir / std::filesystem::path(prjName)))
+            if (auto t = readSourceText(*dir / std::filesystem::path(prjName), reads))
                 prj = t->utf8;
         return memoryInterface(info, prj, prjName);
     }
@@ -5301,12 +5421,12 @@ namespace {
 /// A Vivado .xcix (core container: a ZIP archive of the IP directory with the
 /// .xci and its output products) unpacked into a directory of its own; the
 /// path of the .xci in it, or an error.
-Result<std::filesystem::path> unpackXcix(const std::filesystem::path& file) {
+Result<std::filesystem::path> unpackXcix(const std::filesystem::path& file, SourceFileReads* reads) {
     const auto fail = [&](const std::string& why) {
         return Diagnostic{"FE-XCI-PARSE", Severity::Warning, "cannot read the IP container (.xcix): " + why,
                           SourceLocation{toUtf8(file), 0, 0}, {}};
     };
-    auto zip = readZipFile(file);
+    auto zip = readZipFile(file, reads);
     if (!zip)
         return fail("not a readable ZIP archive (stored or deflated entries)");
     const std::string stem = file.stem().string();
@@ -5347,10 +5467,16 @@ Result<std::filesystem::path> unpackXcix(const std::filesystem::path& file) {
 
 } // namespace
 
+const XciRepositoryIndex& XciContext::repositoryIndex() const {
+    if (!repositoryIndex_ || repositoryIndex_->repositories != ipRepositories)
+        repositoryIndex_ = std::make_shared<const XciRepositoryIndex>(indexRepositories(ipRepositories));
+    return *repositoryIndex_;
+}
+
 Result<XciModel> modelFromXci(const std::filesystem::path& original, const XciContext& context) {
     std::filesystem::path file = original;
     if (lower(original.extension().string()) == ".xcix") {
-        auto unpacked = unpackXcix(original);
+        auto unpacked = unpackXcix(original, context.ipInputs);
         if (!unpacked)
             return std::move(unpacked).error();
         file = unpacked.value();
@@ -5363,7 +5489,7 @@ Result<XciModel> modelFromXci(const std::filesystem::path& original, const XciCo
         r.value().notes.push_back("from the IP container " + toUtf8(original.filename()));
         return r;
     }
-    auto text = readSourceText(file);
+    auto text = readSourceText(file, context.ipInputs);
     if (!text)
         return Diagnostic{"FE-XCI-PARSE", Severity::Warning, "cannot read IP configuration file",
                           SourceLocation{toUtf8(file), 0, 0}, {}};
@@ -5414,9 +5540,93 @@ Result<IpcFields> parseGowinIpc(std::string_view text) {
     return fields;
 }
 
+std::string withoutVerilogComments(const std::string& source) {
+    static const std::regex comments(R"(//[^\n]*|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)");
+    return std::regex_replace(source, comments, " ");
+}
+
+std::vector<std::string> gowinWrapperTokens(const std::string& source) {
+    static const std::regex token(R"(\\\S+|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|\S)");
+    const auto plain = withoutVerilogComments(source);
+    std::vector<std::string> result;
+    for (std::sregex_iterator it(plain.begin(), plain.end(), token), last; it != last; ++it)
+        result.push_back(it->str());
+    return result;
+}
+
+// Inspect only the plaintext around the protected body.
+std::optional<std::string> protectedGowinWrapper(const std::string& hdl) {
+    static const std::regex envelopeStart(R"((^|\n)[ \t]*`pragma protect begin_protected[ \t\r]*\n)");
+    static const std::regex envelopeEnd(R"((^|\n)[ \t]*`pragma protect end_protected[ \t\r]*\n)");
+    static const std::regex header(R"(\s*(?:`timescale[ \t]+[0-9]+[ \t]*[a-z]+[ \t]*/[ \t]*[0-9]+[ \t]*[a-z]+\s*)?)");
+    std::smatch begin, end;
+    if (!std::regex_search(hdl, begin, envelopeStart) ||
+        !std::regex_search(begin[0].second, hdl.cend(), end, envelopeEnd) ||
+        !std::regex_match(withoutVerilogComments(begin.prefix().str()), header) ||
+        end.suffix().length() > 4096)
+        return std::nullopt;
+    return end.suffix().str();
+}
+
+bool matchGowinFifoWrapper(const std::string& wrapper, FifoSpec& spec) {
+    const auto tokens = gowinWrapperTokens(wrapper);
+    auto next = tokens.begin();
+    auto take = [&](std::initializer_list<std::string_view> expected) {
+        for (const auto token : expected) {
+            if (next == tokens.end() || *next != token)
+                return false;
+            ++next;
+        }
+        return true;
+    };
+    auto takePort = [&](const std::vector<Port>& ports) -> const Port* {
+        if (next == tokens.end())
+            return nullptr;
+        const auto it = std::ranges::find(ports, *next++, &Port::name);
+        return it == ports.end() ? nullptr : &*it;
+    };
+    auto takeRange = [&](const Port& port) {
+        return !port.vector || take({"[", std::to_string(port.width - 1), ":", "0", "]"});
+    };
+    if (!take({"module", spec.module, "("}))
+        return false;
+    std::vector<Port> ordered;
+    std::set<std::string> names;
+    for (std::size_t i = 0; i < spec.ports.size(); ++i) {
+        const Port* port = takePort(spec.ports);
+        if (!port || !names.insert(port->name).second || !take({i + 1 == spec.ports.size() ? ")" : ","}))
+            return false;
+        ordered.push_back(*port);
+    }
+    if (!take({";"}))
+        return false;
+    for (const auto& port : ordered) {
+        if (!take({port.output ? "output" : "input"}) || !takeRange(port) || !take({port.name, ";"}))
+            return false;
+    }
+    if (!take({"wire", "VCC", ";", "wire", "GND", ";", "\\~fifo." + spec.module, "fifo_inst", "("}))
+        return false;
+    names.clear();
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+        if (!take({"."}))
+            return false;
+        const Port* port = takePort(ordered);
+        if (!port || !names.insert(port->name).second || !take({"(", port->name}) ||
+            !takeRange(*port) || !take({")", i + 1 == ordered.size() ? ")" : ","}))
+            return false;
+    }
+    if (!take({";", "VCC", "VCC_cZ", "(", ".", "V", "(", "VCC", ")", ")", ";",
+               "GND", "GND_cZ", "(", ".", "G", "(", "GND", ")", ")", ";",
+               "GSR", "GSR", "(", ".", "GSRI", "(", "VCC", ")", ")", ";", "endmodule"}) ||
+        next != tokens.end())
+        return false;
+    spec.ports = std::move(ordered);
+    return true;
+}
+
 } // namespace
 
-Result<XciModel> modelFromGowinFifoText(std::string_view text) {
+Result<XciModel> modelFromGowinFifo(std::string_view text, const std::string& stem, const std::string& hdl) {
     const auto parsed = parseGowinIpc(text);
     if (!parsed)
         return parsed.error();
@@ -5426,45 +5636,81 @@ Result<XciModel> modelFromGowinFifoText(std::string_view text) {
     };
     const std::map<std::string, std::string> required = {
         {"type", "fifo"}, {"version", "3.0"}, {"STANDARD_FIFO", "true"}, {"FWFT", "false"},
-        {"OUTPUT_REG", "false"}, {"RDEN_CTRL", "false"}, {"RESET", "true"}, {"RESET_SYNC", "true"},
-        {"COUNT_R", "false"}, {"COUNT_W", "false"}, {"ECC", "false"},
-        {"EN_ALEMPTY", "false"}, {"EN_ALFULL", "false"}, {"Read_Write_Check_on_RAM", "true"}};
+        {"RESET", "true"}, {"RESET_SYNC", "true"},
+        {"ECC", "false"}, {"EN_ALFULL", "false"}, {"Read_Write_Check_on_RAM", "true"}};
     for (const auto& [key, value] : required)
         if (!fields.contains(key) || fields.at(key) != value) return reject(key);
+    for (const std::string key : {"COUNT_R", "COUNT_W", "EN_ALEMPTY", "OUTPUT_REG", "RDEN_CTRL"})
+        if (!fields.contains(key) || (fields.at(key) != "true" && fields.at(key) != "false"))
+            return reject(key);
+    const bool almostEmpty = fields.at("EN_ALEMPTY") == "true";
+    const bool registeredOutput = fields.at("OUTPUT_REG") == "true";
+    const bool readEnableControl = fields.at("RDEN_CTRL") == "true";
+    if (readEnableControl && !registeredOutput)
+        return reject("RDEN_CTRL requires OUTPUT_REG");
+    if (registeredOutput && (!fields.contains("IMPL") || fields.at("IMPL") != "0"))
+        return reject("registered Q requires the B-SRAM implementation (IMPL=0)");
     const std::set<std::string> metadata = {"ipc_version", "file", "module", "target_device", "ALEMPTY", "ALFULL",
+        "ALEMPTY_SET", "COUNT_R", "COUNT_W", "EN_ALEMPTY", "OUTPUT_REG", "RDEN_CTRL",
         "DEPTH_R", "DEPTH_W", "SIZE_W", "IMPL", "IO_INSERTION", "LANG", "Synthesis_tool"};
     for (const auto& [key, value] : fields) {
         (void)value;
         if (!required.contains(key) && !metadata.contains(key)) return reject("unknown option " + key);
     }
-    if (!fields.contains("module") || !std::regex_match(fields.at("module"), std::regex("[A-Za-z_][A-Za-z0-9_]*")))
+    static const std::regex identifier("[A-Za-z_][A-Za-z0-9_]*");
+    if (!fields.contains("module") || fields.at("module") != stem || !std::regex_match(stem, identifier))
         return reject("module name");
-    auto integer = [&](const std::string& key) -> unsigned {
-        if (!fields.contains(key)) return 0;
+    auto integer = [&](const std::string& key) -> std::optional<unsigned> {
+        if (!fields.contains(key)) return std::nullopt;
         const auto& value = fields.at(key);
-        if (value.empty() || value.size() > 6 || value.find_first_not_of("0123456789") != std::string::npos) return 0;
+        if (value.empty() || value.size() > 6 || value.find_first_not_of("0123456789") != std::string::npos)
+            return std::nullopt;
         return static_cast<unsigned>(std::stoul(value));
     };
-    const auto depth = integer("DEPTH_W"), width = integer("SIZE_W");
-    if (depth < 2 || depth > 16 || integer("DEPTH_R") != depth || width < 1 || width > 1024)
+    const auto depthIndex = integer("DEPTH_W").value_or(0), width = integer("SIZE_W").value_or(0);
+    if (depthIndex < 2 || depthIndex > 16 || integer("DEPTH_R") != depthIndex || width < 1 || width > 1024)
         return reject("depth or width");
     FifoSpec spec;
-    spec.module = fields.at("module");
-    spec.depthBits = depth;
+    spec.module = stem;
+    // FIFO 3.0 encodes a depth selection index. For example, DEPTH_W=9
+    // generates WDEPTH=1024 and ASIZE=10.
+    spec.depthBits = depthIndex + 1;
     spec.memWidth = width;
+    spec.registeredOccupancy = true;
+    if (registeredOutput)
+        spec.readOutput = readEnableControl ? FifoReadOutput::ReadEnableRegistered : FifoReadOutput::Registered;
     spec.ports = {scalar("WrClk", false, Role::WrClk), scalar("RdClk", false, Role::RdClk),
                   scalar("Reset", false, Role::RstAsyncHigh), vectorPort("Data", false, width, Role::Din),
                   scalar("WrEn", false, Role::WrEn), scalar("RdEn", false, Role::RdEn),
                   vectorPort("Q", true, width, Role::Dout), scalar("Full", true, Role::Full),
                   scalar("Empty", true, Role::Empty)};
+    const unsigned depth = 1U << spec.depthBits;
+    if (fields.at("COUNT_W") == "true")
+        spec.ports.push_back(vectorPort("Wnum", true, spec.depthBits + 1, Role::WrCount));
+    if (fields.at("COUNT_R") == "true")
+        spec.ports.push_back(vectorPort("Rnum", true, spec.depthBits + 1, Role::RdCount));
+    if (almostEmpty) {
+        const auto threshold = integer("ALEMPTY_SET");
+        if (!fields.contains("ALEMPTY") || fields.at("ALEMPTY") != "0" || !threshold || *threshold >= depth)
+            return reject("expected an in-range single constant Almost_Empty threshold");
+        spec.progEmpty = *threshold;
+        spec.ports.push_back(scalar("Almost_Empty", true, Role::ProgEmpty));
+    }
+    const auto wrapper = protectedGowinWrapper(hdl);
+    if (!wrapper || !matchGowinFifoWrapper(*wrapper, spec))
+        return reject("public wrapper does not match the supported interface and wiring");
     XciModel model;
     model.module = spec.module;
     model.ip = "Gowin FIFO 3.0";
-    model.summary = "independent clocks, " + std::to_string(width) + " bits, depth " + std::to_string(1U << depth);
+    model.summary = "independent clocks, " + std::to_string(width) + " bits, depth " + std::to_string(depth);
     model.verilog = generate(spec, model.notes);
     model.verilog.erase(0, model.verilog.find('\n') + 1);
     model.verilog.insert(0, "// Generated by OpenCDC from a Gowin IPC: CDC model, not a functional model.\n");
     model.notes.push_back("CDC abstraction from IPC: Gray pointer synchronization and synchronized reset release; not a functional or implementation equivalence model");
+    if (registeredOutput)
+        model.notes.push_back(readEnableControl
+                                  ? "Q is registered in RdClk and advances on a successful read"
+                                  : "Q is registered in RdClk and advances one cycle after a successful read");
     return model;
 }
 
@@ -5476,9 +5722,15 @@ Result<XciModel> modelFromGowinDviTx(std::string_view text, const std::string& s
     auto reject = [](const std::string& why) -> Result<XciModel> {
         return Diagnostic{"FE-GOWIN-IP", Severity::Error, "Gowin DVI TX configuration not modelled: " + why, {}, {}};
     };
-    const IpcFields required = {{"ipc_version", "4"}, {"type", "dvi_tx"}, {"version", "1.0"},
-                                {"file", stem}, {"DISABLE_IO_INSERTION", "true"}, {"ELVDS", "false"},
-                                {"TLVDS", "true"}, {"LANG", "0"}, {"Synthesis_tool", "GowinSynthesis"}};
+    IpcFields required = {{"ipc_version", "4"}, {"type", "dvi_tx"}, {"version", "1.0"},
+                          {"file", stem}, {"DISABLE_IO_INSERTION", "true"}, {"ELVDS", "false"},
+                          {"TLVDS", "true"}, {"LANG", "0"}, {"Synthesis_tool", "GowinSynthesis"}};
+    // The Cam2DVI generator emits these two fields together. Its serializer
+    // uses the connected clocks, with the same public wrapper as the base mode.
+    if (fields.contains("USING_EXTERNAL_CLOCK") || fields.contains("RX_CLOCK_IN_FREQUENCY")) {
+        required.emplace("USING_EXTERNAL_CLOCK", "true");
+        required.emplace("RX_CLOCK_IN_FREQUENCY", "40");
+    }
     for (const auto& [key, value] : required)
         if (!fields.contains(key) || fields.at(key) != value)
             return reject(key);
@@ -5493,14 +5745,8 @@ Result<XciModel> modelFromGowinDviTx(std::string_view text, const std::string& s
     // Only substitute the known standalone generated wrapper. A stale IPC
     // must not replace a file with user logic, a different interface, or other
     // modules. Match the plaintext header and wrapper, never the encrypted body.
-    static const std::regex envelopeStart(R"((^|\n)[ \t]*`pragma protect begin_protected[ \t\r]*\n)");
-    static const std::regex envelopeEnd(R"((^|\n)[ \t]*`pragma protect end_protected[ \t\r]*\n)");
-    static const std::regex comments(R"(//[^\n]*|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)");
-    static const std::regex header(R"(\s*(?:`timescale[ \t]+[0-9]+[ \t]*[a-z]+[ \t]*/[ \t]*[0-9]+[ \t]*[a-z]+\s*)?)");
-    std::smatch begin, end;
-    if (!std::regex_search(hdl, begin, envelopeStart) ||
-        !std::regex_search(begin[0].second, hdl.cend(), end, envelopeEnd) ||
-        !std::regex_match(std::regex_replace(begin.prefix().str(), comments, ""), header))
+    const auto publicWrapper = protectedGowinWrapper(hdl);
+    if (!publicWrapper)
         return reject("expected a standalone protected source");
     static const std::pair<std::string_view, std::string_view> ports[] = {
         {"I_rst_n", "input"}, {"I_serial_clk", "input"}, {"I_rgb_clk", "input"}, {"I_rgb_vs", "input"},
@@ -5526,15 +5772,7 @@ Result<XciModel> modelFromGowinDviTx(std::string_view text, const std::string& s
                ".I_rgb_g(I_rgb_g[7:0]),.I_rgb_b(I_rgb_b[7:0]),.O_tmds_clk_p(O_tmds_clk_p),"
                ".O_tmds_clk_n(O_tmds_clk_n),.O_tmds_data_p(O_tmds_data_p[2:0]),.O_tmds_data_n(O_tmds_data_n[2:0]));"
                "VCC VCC_cZ(.V(VCC));GND GND_cZ(.G(GND));GSR GSR(.GSRI(VCC));endmodule";
-    auto tokens = [](const std::string& source) {
-        static const std::regex token(R"(\\\S+|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|\S)");
-        const auto plain = std::regex_replace(source, comments, " ");
-        std::vector<std::string> result;
-        for (std::sregex_iterator it(plain.begin(), plain.end(), token), last; it != last; ++it)
-            result.push_back(it->str());
-        return result;
-    };
-    if (end.suffix().length() > 4096 || tokens(end.suffix().str()) != tokens(wrapper))
+    if (gowinWrapperTokens(*publicWrapper) != gowinWrapperTokens(wrapper))
         return reject("public wrapper does not match the supported interface and wiring");
 
     XciModel model;

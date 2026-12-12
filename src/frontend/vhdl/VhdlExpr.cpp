@@ -157,17 +157,13 @@ SVal Elaborator::opaque(const Type* t, std::vector<ir::SigSpec> inputs, const st
     return makeBits(t, body->ed->addUnique(std::move(c)));
 }
 
-namespace {
-
-bool closelyRelatedArrays(const Type& a, const Type& b) {
+bool Elaborator::closelyRelatedArrays(const Type& a, const Type& b) {
     if (!a.isArray() || !b.isArray() || a.indexTypes.size() != b.indexTypes.size())
         return false;
     return &a.element->baseType() == &b.element->baseType() ||
            (a.element->isLogicScalar() && b.element->isLogicScalar() &&
             a.element->baseTag() == b.element->baseTag());
 }
-
-} // namespace
 
 SVal Elaborator::convert(const SVal& v, const Type* to, Ctx& ctx, Loc l, bool implicit) {
     if (!v.valid() || !to || v.type == to)
@@ -219,6 +215,21 @@ SVal Elaborator::convert(const SVal& v, const Type* to, Ctx& ctx, Loc l, bool im
          (from.element && to->element && from.baseTag() == TypeTag::StdUlogicVector &&
           to->baseTag() == TypeTag::StdUlogicVector))) {
         // same values, new bounds (or the target's bounds when constrained)
+        if (to->indexRanges.size() > 1) {
+            if (from.indexRanges.size() != to->indexRanges.size()) {
+                error("VHDL-LENGTH", "array rank does not match subtype '" + to->name + "'", l);
+                return {};
+            }
+            for (std::size_t d = 0; d < to->indexRanges.size(); ++d) {
+                const auto& actual = from.indexRanges[d];
+                const auto& constraint = to->indexRanges[d];
+                if (!actual || (constraint && constraint->length() != actual->length())) {
+                    error("VHDL-LENGTH", "array length does not match dimension " + std::to_string(d + 1) +
+                                             " of '" + to->name + "'", l);
+                    return {};
+                }
+            }
+        }
         const auto fl = from.indexRanges.empty() || !from.indexRanges.front() ? 0
                                                                                : from.indexRanges.front()->length();
         const Type* rt = to;
@@ -345,8 +356,10 @@ SVal Elaborator::readObject(int idx, Ctx& ctx, Loc l) {
         o.readInitial = true;
     }
     if (o.storage.empty()) {
-        error("VHDL-NO-HARDWARE", "'" + o.name + "' has no hardware representation here", l);
-        return SVal{o.type, std::nullopt, ir::SigSpec::allX(bitWidth(*o.type).value_or(1))};
+        const auto width = bitWidth(*o.type).value_or(1);
+        if (width != 0)
+            error("VHDL-NO-HARDWARE", "'" + o.name + "' has no hardware representation here", l);
+        return SVal{o.type, std::nullopt, ir::SigSpec::allX(width)};
     }
     if (ctx.constOnly) {
         error("VHDL-NOT-STATIC", "'" + o.name + "' is not a constant", l);
